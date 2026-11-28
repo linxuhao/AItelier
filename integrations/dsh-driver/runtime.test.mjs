@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { shownWithExcerpt } from './steward-host.mjs';
 import { DriverRuntime, IdleReview, stateRequest, endsDormancy, dormancyRefusal, watchRefusal, Continuation, continueSource, continuationQuestion, reviewInstruction, NOTHING_LEFT, MAX_AUTO_CONTINUE, processSession, processAlive, backgroundProcesses, StateInjection, stateInjectionSource, runtimeEventSource, eventCarriesSomething, ownEchoOnly, grepHistory, connectionErrorMessage, driverGoal, projectInboxDigest, listProjectInbox, INBOX_EXCERPT_CHARS, INBOX_SUPERSEDED_EXCERPT_CHARS, INBOX_CEILING_CHARS } from './runtime.mjs';
 import { bindDriverGoal, driverGoalSection } from './goal.mjs';
 
@@ -591,17 +592,11 @@ test('twenty four-kilobyte bodies cost one stated, enforced ceiling', () => {
     `project_inbox is ${text.length} chars, over its ${INBOX_CEILING_CHARS} ceiling`);
 
   // The page states itself: a director can tell "I am seeing 20 of 91" from "there are 20".
-  assert.equal(digest.page.window, 'newest 20 of 91');
-  assert.equal(digest.page.items, 20);
-  assert.equal(digest.page.matched_total, 91);
-  assert.equal(digest.page.scanned, 91);
-  assert.equal(digest.page.scan_complete, true);
-  assert.equal(digest.page.has_more, true);
-  assert.equal(digest.page.next_after, 91);
-  assert.equal(digest.page.items_omitted, 0, 'nothing was dropped at this size, so nothing may be claimed as dropped');
-  assert.equal(digest.page.bodies_withheld, 0);
-  assert.equal(digest.page.excerpt_chars, INBOX_EXCERPT_CHARS);
-  assert.equal(digest.page.ceiling_chars, INBOX_CEILING_CHARS);
+  // Wake slim: only what is not a default or a constant (no window sentence, no item count,
+  // no excerpt/ceiling settings, no zero counters, scan fields only for a truncated scan).
+  assert.deepEqual(digest.page, { project_id: 'aitelier', matched_total: 91, has_more: true, next_after: 91 },
+    'nothing was dropped at this size, so nothing may be claimed as dropped');
+  assert.equal(digest.items.length, 20);
 
   // Everything acknowledge_director_message(project_id, delivery_id,
   // expected_version, request_key) needs is on the payload it was given: without
@@ -610,15 +605,16 @@ test('twenty four-kilobyte bodies cost one stated, enforced ceiling', () => {
   assert.equal(digest.page.project_id, 'aitelier');
   for (const [i, entry] of digest.items.entries()) {
     const seq = 91 - i;   // newest first
-    assert.equal(entry.message_id, `dm_${String(seq).padStart(4, '0')}`);
+    assert.equal(entry.message_id, undefined, 'acknowledging and replying take the delivery, not the message');
     assert.equal(entry.delivery_id, `dlv_${String(seq).padStart(4, '0')}`);
+    assert.equal(entry.delivery_seq, seq);
     assert.equal(entry.version, 1);
     assert.equal(entry.subject, `Synthetic subject ${seq}`);
     assert.equal(entry.sender_project_id, 'other-project');
-    assert.match(entry.created_at, /^2026-11-0/);
-    assert.equal(entry.status, 'unread');
-    assert.equal(entry.acked_by_me, false);
-    assert.equal(entry.body_chars, 4096);
+    assert.match(entry.created_at, /^2026-11-0\dT10:00:00Z$/, 'to the second, UTC');
+    assert.equal(entry.status, undefined, 'unread is the default');
+    assert.equal(entry.acked_by_me, undefined, 'every listed delivery is unsettled');
+    assert.equal(entry.body_chars, 4096, 'stated because the excerpt was cut');
     assert.equal(entry.body_excerpt.length, INBOX_EXCERPT_CHARS, 'the excerpt is capped, not the body');
     assert.equal(entry.body_excerpt, fatBody(seq - 71).slice(0, INBOX_EXCERPT_CHARS), 'the excerpt is the body\'s own opening');
     assert.equal(entry.excerpt_truncated, true);
@@ -631,7 +627,37 @@ test('twenty four-kilobyte bodies cost one stated, enforced ceiling', () => {
   assert.equal(ownEchoOnly({ events: [{ payload: { actor: 'driver:dsh-me' } }], project_inbox: digest }, 'dsh-me'), false);
 });
 
-test('an acknowledged delivery carries identity only and a superseded one a short excerpt', () => {
+test('a letter already shown with its excerpt comes back as identity only until it is acknowledged', () => {
+  const items = [1, 2, 3].map(seq => inboxItem({ seq, body: fatBody(seq) }));
+  const first = projectInboxDigest(inboxPage(items));
+  assert.deepEqual(shownWithExcerpt(first), ['dlv_0003', 'dlv_0002', 'dlv_0001']);
+  // The next wake: a fourth letter arrived; the three earlier ones are still unread.
+  const shown = new Set(shownWithExcerpt(first));
+  const next = projectInboxDigest(inboxPage([...items, inboxItem({ seq: 4, body: fatBody(4) })]), { shown });
+  assert.equal(next.items[0].delivery_id, 'dlv_0004');
+  assert.equal(next.items[0].body_excerpt, fatBody(4).slice(0, INBOX_EXCERPT_CHARS));
+  for (const entry of next.items.slice(1)) {
+    assert.deepEqual(Object.keys(entry).sort(), ['already_shown', 'delivery_id', 'delivery_seq', 'subject', 'version'],
+      'identity enough to acknowledge it or read it whole, and no body');
+  }
+  assert.equal(next.page.unread_already_shown, 3);
+  assert.deepEqual(shownWithExcerpt(next), ['dlv_0004'], 'an identity line is not shown again as an excerpt');
+  // A restart forgets what was shown: one full replay, nothing lost.
+  assert.equal(projectInboxDigest(inboxPage(items)).items.filter(entry => entry.body_excerpt).length, 3);
+  // A body the ceiling withheld was never shown, so it is not remembered as shown.
+  const tight = projectInboxDigest(inboxPage(items.map(item => ({ ...item, message: { ...item.message, subject: 's'.repeat(160) } }))), { ceiling: 900 });
+  assert.ok(tight.items.every(entry => entry.body_withheld === 'ceiling'), JSON.stringify(tight));
+  assert.deepEqual(shownWithExcerpt(tight), []);
+});
+
+test('an inbox whose letters are all acknowledged lists nothing and only counts them', () => {
+  const digest = projectInboxDigest(inboxPage([1, 2].map(seq => inboxItem({ seq, body: 'b', status: 'acknowledged', acked_by_me: true }))));
+  assert.deepEqual(digest.items, []);
+  assert.deepEqual(digest.page, { project_id: 'aitelier', matched_total: 2, has_more: false, next_after: 0, acknowledged_omitted: 2 });
+  assert.equal(eventCarriesSomething({ project_inbox: digest }), false, 'the runtime judges a tick on the listed page, not on this digest');
+});
+
+test('an acknowledged delivery is only counted and a superseded one carries a short excerpt', () => {
   const settled = inboxItem({ seq: 1, body: 'S'.repeat(2000), status: 'acknowledged', acked_by_me: true, thread: 'thr_a' });
   // Quorum-acknowledged by another member: settled for the project, not by me.
   const quorum = inboxItem({ seq: 2, body: 'Q'.repeat(2000), status: 'acknowledged', acked_by_me: false, thread: 'thr_b' });
@@ -640,33 +666,26 @@ test('an acknowledged delivery carries identity only and a superseded one a shor
   const digest = projectInboxDigest(inboxPage([settled, quorum, ...thread]));
   const text = JSON.stringify(digest);
 
-  const byId = Object.fromEntries(digest.items.map(entry => [entry.message_id, entry]));
-  for (const id of ['dm_0001', 'dm_0002']) {
-    const entry = byId[id];
-    assert.equal(entry.body_excerpt, undefined, `acknowledged ${id} must not re-inject a body`);
-    assert.equal(entry.body_withheld, 'acknowledged');
-    assert.equal(entry.body_chars, 2000);
-    assert.equal(entry.status, 'acknowledged');
-  }
-  assert.equal(byId.dm_0001.acked_by_me, true);
-  assert.equal(byId.dm_0002.acked_by_me, false, 'the cheap ack truth still says who settled it');
+  const byId = Object.fromEntries(digest.items.map(entry => [entry.delivery_id, entry]));
+  // Settled by me or by the project's quorum: neither is listed, both are counted.
+  assert.equal(byId.dlv_0001, undefined);
+  assert.equal(byId.dlv_0002, undefined);
+  assert.ok(!text.includes('SSSS') && !text.includes('QQQQ'), 'an acknowledged body never comes back');
 
-  for (const id of ['dm_0004', 'dm_0005']) {
+  for (const id of ['dlv_0004', 'dlv_0005']) {
     const entry = byId[id];
     assert.ok(entry.body_excerpt.length <= INBOX_SUPERSEDED_EXCERPT_CHARS,
       `${id} is superseded by a later message on the page and must not arrive at the full excerpt`);
-    assert.equal(entry.superseded_by, 'dm_0006');
+    assert.equal(entry.superseded_by_seq, 6);
     assert.equal(entry.thread_id, 'thr_t');
   }
-  assert.equal(byId.dm_0006.body_excerpt.length, INBOX_EXCERPT_CHARS);
-  assert.equal(byId.dm_0006.superseded_by, undefined);
+  assert.equal(byId.dlv_0006.body_excerpt.length, INBOX_EXCERPT_CHARS);
+  assert.equal(byId.dlv_0006.superseded_by_seq, undefined);
   assert.ok(text.length <= INBOX_CEILING_CHARS);
 
   // Everything thinned out is still counted, and nothing vanished.
-  assert.equal(digest.page.items, 5);
-  assert.equal(digest.page.matched_total, 5);
-  assert.equal(digest.page.items_omitted, 0);
-  assert.equal(digest.page.bodies_withheld, 2);
+  assert.equal(digest.items.length, 3);
+  assert.deepEqual(digest.page, { project_id: 'aitelier', matched_total: 5, has_more: false, next_after: 0, acknowledged_omitted: 2 });
 });
 
 test('when the ceiling cannot be met by withholding bodies, the oldest items are omitted and counted', () => {
@@ -675,17 +694,18 @@ test('when the ceiling cannot be met by withholding bodies, the oldest items are
   const text = JSON.stringify(digest);
 
   assert.ok(text.length <= 4000, `project_inbox is ${text.length} chars against a 4000 ceiling`);
-  assert.ok(digest.page.items < 20, 'this ceiling cannot carry twenty identity lines');
-  assert.equal(digest.page.items + digest.page.items_omitted, 20, 'an omitted item is counted, never dropped');
+  assert.ok(digest.items.length < 20, 'this ceiling cannot carry twenty identity lines');
+  assert.equal(digest.items.length + digest.page.items_omitted, 20, 'an omitted item is counted, never dropped');
   assert.equal(digest.page.matched_total, 91, 'omission never rewrites what matched');
-  assert.equal(digest.page.excerpt_chars, 0);
+  assert.equal(digest.page.bodies_withheld, digest.items.length);
   assert.equal(digest.items.filter(entry => entry.body_excerpt).length, 0);
   for (const entry of digest.items) {
-    assert.ok(entry.message_id && entry.subject && entry.sender_project_id && entry.created_at);
+    assert.ok(entry.delivery_id && entry.subject && entry.sender_project_id && entry.created_at);
     assert.equal(entry.body_withheld, 'ceiling');
+    assert.equal(entry.body_chars, 4096);
   }
   // Newest survive: the omitted tail is the oldest end of the page.
-  assert.equal(digest.items[0].message_id, 'dm_0020');
+  assert.equal(digest.items[0].delivery_id, 'dlv_0020');
 });
 
 test('an injected item carries everything acknowledging its delivery needs', () => {
@@ -700,11 +720,10 @@ test('an injected item carries everything acknowledging its delivery needs', () 
   assert.equal(entry.delivery_id, 'dlv_0007');
   assert.ok(Number.isInteger(entry.version), 'version is the expected_version the call takes');
   assert.equal(entry.version, 1);
-  assert.equal(entry.message_id, 'dm_0007');
-  // A settled (already acknowledged) item keeps them too: it still has to be resolvable.
-  const settled = projectInboxDigest(inboxPage([inboxItem({ seq: 8, status: 'acknowledged', acked_by_me: true })]));
-  assert.equal(settled.items[0].delivery_id, 'dlv_0008');
-  assert.equal(settled.items[0].version, 1);
+  // An identity line (already shown) keeps them too: it still has to be resolvable.
+  const again = projectInboxDigest(inboxPage([inboxItem({ seq: 7, body: 'x'.repeat(1000) })]), { shown: new Set(['dlv_0007']) });
+  assert.equal(again.items[0].delivery_id, 'dlv_0007');
+  assert.equal(again.items[0].version, 1);
 });
 
 // The API pages by delivery_seq ascending and has no newest-first option, so the
@@ -734,15 +753,14 @@ test('the message that just arrived is on the injected page, wherever the cursor
   const digest = projectInboxDigest(await listProjectInbox(request, 'alpha', { limit: 10 }));
 
   assert.deepEqual(asked, [0, 10, 20, 30], 'the collector followed next_after to the end of the matches');
-  assert.equal(digest.page.window, 'newest 20 of 40');
-  assert.equal(digest.page.scanned, 40);
-  assert.equal(digest.page.scan_complete, true);
+  assert.equal(digest.page.matched_total, 40);
+  assert.equal(digest.page.scan_complete, undefined, 'a complete scan is the default');
   assert.equal(digest.items.length, 20);
   assert.equal(digest.items[0].delivery_id, 'dlv_0040', 'the newest delivery is the first thing read');
-  assert.equal(digest.items[0].message_id, 'dm_0040');
+  assert.equal(digest.items[0].delivery_seq, 40);
   assert.equal(digest.items[0].body_excerpt, fatBody(40).slice(0, INBOX_EXCERPT_CHARS));
   assert.equal(digest.items[0].excerpt_truncated, true);
-  assert.ok(!digest.items.some(entry => entry.message_id === 'dm_0001'),
+  assert.ok(!digest.items.some(entry => entry.delivery_id === 'dlv_0001'),
     'returning the first page as the API served it is the bug: the oldest 20 are not the page');
 });
 
@@ -756,12 +774,10 @@ test('a walk past one page still states the whole match set, not the last remain
 
   assert.deepEqual(asked, [0, 100], 'two pages: 100 then the remainder');
   assert.equal(digest.page.matched_total, 101, 'the last page answers 1; it is a remainder, not the match set');
-  assert.equal(digest.page.window, 'newest 20 of 101');
-  assert.equal(digest.page.scanned, 101);
-  assert.equal(digest.page.scan_complete, true);
+  assert.equal(digest.page.scan_complete, undefined);
   assert.equal(digest.page.has_more, true);
-  assert.equal(digest.page.items, 20);
-  assert.equal(digest.items[0].message_id, 'dm_0101', 'the 101st delivery is on the second page and is still carried');
+  assert.equal(digest.items.length, 20);
+  assert.equal(digest.items[0].delivery_id, 'dlv_0101', 'the 101st delivery is on the second page and is still carried');
   assert.equal(digest.items[0].delivery_seq, 101);
   assert.ok(digest.items[0].body_excerpt.length > 0);
 });
@@ -775,8 +791,6 @@ test('a scan that cannot reach the end of the matches says so instead of guessin
   assert.equal(digest.page.matched_total, 600);
   assert.equal(digest.page.scanned, 100);
   assert.equal(digest.page.scan_complete, false, 'a truncated scan is not the whole match set');
-  assert.equal(digest.page.window, 'newest 20 of the 100 scanned (600 matched, 500 unscanned)',
-    'a truncated scan carries the newest of the slice it saw, not of the match set');
   assert.equal(digest.page.has_more, true);
   assert.equal(digest.items[0].delivery_id, 'dlv_0100', 'newest of what the scan could see');
 });

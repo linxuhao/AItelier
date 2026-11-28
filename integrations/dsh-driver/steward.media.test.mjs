@@ -394,9 +394,10 @@ test('a wake\'s id is the digest of the batch as State answered it: with or with
   assert.ok(read.text.includes('m_3f9a000000000000') && !failed.text.includes('m_3f9a000000000000'));
   assert.equal(read.id, failed.id, 'the read succeeding once and failing once is still one wake');
   assert.match(read.id, /^state:[0-9a-f]{40}$/);
-  // Without a media library the wake is the one it always was (text and id).
+  // Without a media library the wake is the one it always was (text and id); an empty
+  // project inbox is not shown (wake slim).
   const plain = stateWake(result, inbox);
-  assert.equal(plain.text, 'AItelier runtime event:\n' + JSON.stringify({ ...result, project_inbox: inbox }));
+  assert.equal(plain.text, 'AItelier runtime event:\n' + JSON.stringify(result));
   assert.equal(plain.id, read.id);
   // A batch that grew is a new wake.
   assert.notEqual(stateWake({ ...result, events: [...result.events, { event_type: 'x' }] }, inbox).id, plain.id);

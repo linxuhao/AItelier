@@ -21,7 +21,7 @@ import { roles as aitelierRoles } from './aitelier-roles.mjs';
 import { autoReplyBody, boundGroupsSection, catalogOps, confirmOps, forwardFinalText, mediaOps, openProposals, openThreads, OwnerQuestionsTimer, OWNER_QUESTION_EVENTS, recordAutoReply, relayAnswer,
   replyToLetter, stateWake, stewardHostTexts, stewardOps, syncConversation, textOf, turnWatcher, unansweredOwnerMessages, withAttachmentLines,
   mediaRootFrom, ingestDashboardAttachments, ingestDirectorAttachments, sendUserMessageTool, uploadBody, mediaLine, wakeMedia, createPdfReader,
-  basicsFlag, ownerLanguageSetting } from './steward-host.mjs';
+  basicsFlag, ownerLanguageSetting, toSecond, shownWithExcerpt } from './steward-host.mjs';
 import { createMediaLibrary } from '../dsh-director/lib/media.mjs';
 import { createOfficeRunner } from './office.mjs';
 import { createCalcRunner } from './calc.mjs';
@@ -106,11 +106,11 @@ export function ownEchoOnly(result, driverId) {
  *
  *  What a director needs from a wake is only: which messages, what they are about
  *  (identity), enough body to decide whether to read the whole thing (an excerpt),
- *  and how large a page this is (`items` vs `matched_total`, `has_more`). So the
- *  projection keeps identity, clips the body, and states the page. Nothing is
- *  dropped silently: an item that carries no body still carries its identity and is
- *  still counted, `bodies_withheld` says why, and `items_omitted` counts anything
- *  the ceiling kept out.
+ *  and how large a page this is (the items listed vs `matched_total`, `has_more`). So
+ *  the projection keeps identity, clips the body, and states the page. Nothing is
+ *  dropped silently: an item that carries no body still carries its identity,
+ *  `bodies_withheld` counts those, `acknowledged_omitted` the settled ones it does not
+ *  list, and `items_omitted` anything the ceiling kept out.
  */
 export const INBOX_EXCERPT_CHARS = 240;
 export const INBOX_SUPERSEDED_EXCERPT_CHARS = 96;
@@ -168,19 +168,22 @@ export async function listProjectInbox(request, project, {
     scanned: items.length, scan_complete: !more } };
 }
 
-/** One bounded, self-describing view of a `list_director_messages` page.
+/** One bounded view of a `list_director_messages` page, for a wake (wake slim, 2026-11-28).
  *
- *  Per item: `message_id`, `subject`, `sender_project_id`, `created_at`, delivery
- *  `status`, `delivery_id`, `delivery_seq` and `version` (exactly what
- *  acknowledge_director_message needs - so the director can settle a delivery from
- *  the payload it was given - and the cursor to re-read that delivery's page),
- *  cheap ack truth, `body_chars`, and a body excerpt of at most `excerpt`
- *  characters (`excerpt` is 240: a few hundred is enough to recognise a message,
- *  and it is under the 320 the server itself uses for standing guidance).
- *  A delivery this project has already acknowledged (status acknowledged, or
- *  `acked_by_me`) is settled - it arrives as identity only, never a body. When a
- *  later message in the same thread is on the page, the earlier one is superseded
- *  and carries a shorter excerpt (`superseded_excerpt`).
+ *  Only unsettled deliveries are listed. A delivery this project has already acknowledged
+ *  (status acknowledged, or `acked_by_me`) is only counted (`acknowledged_omitted`): its body
+ *  was withheld anyway, and portfolio_inbox reads it. An unsettled delivery whose id is in
+ *  `shown` (it was in an earlier wake with its excerpt) comes back as identity only -
+ *  delivery_id, delivery_seq, version, subject - and is counted (`unread_already_shown`), so a
+ *  letter the director leaves unacknowledged is not replayed whole on every wake. A new one
+ *  carries `sender_project_id`, `created_at` (to the second) and a body excerpt of at most
+ *  `excerpt` characters (`excerpt` is 240: a few hundred is enough to recognise a message,
+ *  and it is under the 320 the server itself uses for standing guidance). When a later
+ *  message in the same thread is on the page, the earlier one is superseded
+ *  (`superseded_by_seq`) and carries a shorter excerpt (`superseded_excerpt`). Fields that
+ *  only restate a default are left out: `status` unless it is not unread, `body_chars`
+ *  unless the excerpt was cut, `thread_id` unless the thread has another message here.
+ *  delivery_id and version are always there: they are what acknowledge_director_message needs.
  *
  *  The whole payload is capped at `ceiling` characters (JSON). The ceiling is
  *  enforced by shrinking every excerpt together (so a message that just arrived
@@ -189,11 +192,13 @@ export async function listProjectInbox(request, project, {
  *  was counted as matched.
  *
  *  @param page - the `list_director_messages` response (`{result}` or the result).
+ *  @param options.shown - delivery ids already shown with an excerpt (the runtime's memory;
+ *    empty after a restart, which only means one full replay).
  *  @returns {{page: object, items: object[]}} never larger than `ceiling` chars.
  */
 export function projectInboxDigest(page, {
   excerpt = INBOX_EXCERPT_CHARS, superseded_excerpt = INBOX_SUPERSEDED_EXCERPT_CHARS,
-  subject_chars = INBOX_SUBJECT_CHARS, ceiling = INBOX_CEILING_CHARS,
+  subject_chars = INBOX_SUBJECT_CHARS, ceiling = INBOX_CEILING_CHARS, shown = new Set(),
 } = {}) {
   const result = page?.result ?? page ?? {};
   const items = Array.isArray(result.items) ? result.items : [];
@@ -203,7 +208,7 @@ export function projectInboxDigest(page, {
     const thread = item?.message?.thread_id;
     if (!thread) continue;
     const prior = latest.get(thread);
-    if (!prior || sequence(item) > prior.seq) latest.set(thread, { seq: sequence(item), message_id: item.message?.message_id ?? null });
+    if (!prior || sequence(item) > prior.seq) latest.set(thread, { seq: sequence(item) });
   }
   const perThread = new Map();
   for (const item of items) {
@@ -213,7 +218,7 @@ export function projectInboxDigest(page, {
   // Newest first: the page arrives oldest-first (ORDER BY delivery_seq), so the
   // first thing a director reads today is seven-week-old news. Newest first also
   // means a ceiling that has to omit something omits the oldest.
-  const records = items.map((item, index) => ({ item, index }))
+  const all = items.map((item, index) => ({ item, index }))
     .sort((a, b) => sequence(b.item) - sequence(a.item) || a.index - b.index)
     .map(({ item }) => {
       const message = item?.message ?? {}, delivery = item?.delivery ?? {};
@@ -222,58 +227,55 @@ export function projectInboxDigest(page, {
       return { message, delivery, thread, seq, body: inboxText(message.body),
         status: delivery.status ?? null, acked: item?.acked_by_me === true,
         thread_size: thread ? perThread.get(thread) ?? 1 : 0,
-        superseded_by: newer && newer.seq > seq ? newer.message_id : null };
+        superseded_by: newer && newer.seq > seq ? newer.seq : null };
     });
   const settled = record => record.status === 'acknowledged' || record.acked;
-  const capOf = (record, excerptLen) => settled(record) ? 0
-    : record.superseded_by ? Math.min(excerptLen, superseded_excerpt) : excerptLen;
+  const records = all.filter(record => !settled(record));
+  const acknowledged_omitted = all.length - records.length;
+  const seen = record => record.delivery.delivery_id != null && shown.has(record.delivery.delivery_id);
+  const capOf = (record, excerptLen) => record.superseded_by != null ? Math.min(excerptLen, superseded_excerpt) : excerptLen;
   const project = (record, excerptLen) => {
-    const cap = capOf(record, excerptLen);
     const identity = {
-      message_id: record.message.message_id ?? null,
-      subject: clip(record.message.subject, subject_chars),
-      sender_project_id: record.message.sender_project_id ?? null,
-      created_at: record.message.created_at ?? null,
-      status: record.status,
-      acked_by_me: record.acked,
       delivery_id: record.delivery.delivery_id ?? null,
       delivery_seq: record.seq >= 0 ? record.seq : null,
       version: record.delivery.version ?? null,
-      body_chars: record.body.length,
-      ...(record.thread_size > 1 ? { thread_id: record.thread } : {}),
-      ...(record.superseded_by ? { superseded_by: record.superseded_by } : {}),
+      subject: clip(record.message.subject, subject_chars),
     };
-    if (settled(record)) return { ...identity, ...(record.body.length ? { body_withheld: 'acknowledged' } : {}) };
-    if (cap <= 0) return { ...identity, ...(record.body.length ? { body_withheld: 'ceiling' } : {}) };
-    return { ...identity, ...(record.body.length
-      ? { body_excerpt: clip(record.body, cap), ...(record.body.length > cap ? { excerpt_truncated: true } : {}) }
-      : {}) };
+    if (seen(record)) return { ...identity, already_shown: true };
+    const cap = capOf(record, excerptLen);
+    const full = {
+      ...identity,
+      sender_project_id: record.message.sender_project_id ?? null,
+      created_at: toSecond(record.message.created_at),
+      ...(record.status && record.status !== 'unread' ? { status: record.status } : {}),
+      ...(record.thread_size > 1 ? { thread_id: record.thread } : {}),
+      ...(record.superseded_by != null ? { superseded_by_seq: record.superseded_by } : {}),
+    };
+    if (!record.body.length) return full;
+    if (cap <= 0) return { ...full, body_chars: record.body.length, body_withheld: 'ceiling' };
+    return { ...full, body_excerpt: clip(record.body, cap),
+      ...(record.body.length > cap ? { excerpt_truncated: true, body_chars: record.body.length } : {}) };
   };
   // A page that only saw part of the matches must say so; `listProjectInbox` sets
   // these, a caller handing in one raw page means "this page is what I scanned".
   const scanned = Number.isInteger(result.scanned) ? result.scanned : items.length;
   const scan_complete = typeof result.scan_complete === 'boolean' ? result.scan_complete : result.has_more !== true;
-  // A truncated scan cannot claim the newest of the match set - it only saw a slice
-  // of it - so its window names the slice it saw and what it never reached.
   const assemble = (carried, excerptLen, omitted = 0) => {
     const projected = carried.map(record => project(record, excerptLen));
+    const already = projected.filter(item => item.already_shown).length;
+    const withheld = projected.filter(item => item.body_withheld).length;
     return {
       page: {
         project_id: result.project_id ?? null,
-        order: 'newest_first',
-        window: scan_complete ? `newest ${projected.length} of ${matched_total}`
-          : `newest ${projected.length} of the ${scanned} scanned (${matched_total} matched, ${Math.max(0, matched_total - scanned)} unscanned)`,
-        items: projected.length,
         matched_total,
-        scanned,
-        scan_complete,
-        has_more: matched_total > projected.length,
+        has_more: matched_total > projected.length + acknowledged_omitted,
         next_after: result.next_after ?? null,
-        items_omitted: omitted,
-        bodies_withheld: projected.filter(item => item.body_withheld).length,
-        excerpt_chars: excerptLen,
-        superseded_excerpt_chars: superseded_excerpt,
-        ceiling_chars: ceiling,
+        // A truncated scan cannot claim the newest of the match set - it only saw a slice.
+        ...(scan_complete ? {} : { scan_complete: false, scanned }),
+        ...(acknowledged_omitted ? { acknowledged_omitted } : {}),
+        ...(already ? { unread_already_shown: already } : {}),
+        ...(omitted ? { items_omitted: omitted } : {}),
+        ...(withheld ? { bodies_withheld: withheld } : {}),
       },
       items: projected,
     };
@@ -1151,7 +1153,16 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
       // listProjectInbox / projectInboxDigest). An injection is re-sent on every
       // director-message wake, so it must not grow with project history - and it must
       // be the page a message that just arrived is on, not the oldest one.
-      const projectInbox = async () => projectInboxDigest(await listProjectInbox(request, project));
+      // Wake slim (2026-11-28): a letter already shown with its excerpt comes back as identity
+      // only until it is acknowledged. The memory is this process's: a restart replays once.
+      const inboxShown = new Set();
+      const projectInbox = async () => {
+        const listed = await listProjectInbox(request, project);
+        const present = new Set((listed.result.items ?? []).map(item => item?.delivery?.delivery_id));
+        for (const id of inboxShown) if (!present.has(id)) inboxShown.delete(id);
+        return { listed, digest: projectInboxDigest(listed, { shown: inboxShown }) };
+      };
+      const markShown = digest => { for (const id of shownWithExcerpt(digest)) inboxShown.add(id); };
       runtime.onConnectionError = async error => {
         const message = connectionErrorMessage(error);
         ctx.logger.warn(message);
@@ -1199,14 +1210,18 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
         // Steering starts an idle agent or queues input at the next active step.
         // Queue into the durable DSH inbox before committing the State cursor. An
         // interrupted delivery is replayed, never silently skipped.
-        const inbox = result.events?.some(e => e.event_type === 'director_message_received') ? await projectInbox() : undefined;
+        const fetched = result.events?.some(e => e.event_type === 'director_message_received') ? await projectInbox() : undefined;
+        const inbox = fetched?.digest;
+        // Whether the tick carries anything is judged on the whole listed page, as before the
+        // wake slim (it lists acknowledged and already-shown letters the digest leaves out).
+        const listed = fetched && { items: fetched.listed.result.items ?? [] };
         // A tick that carries nothing is not worth a turn. Steering it still wakes
         // the driver (the message exists, so the harness reports pending input), and
         // a driver woken with an empty payload either spins or learns to
         // ignore wakes - both are worse than not being woken.
-        if (!eventCarriesSomething({ ...result, project_inbox: inbox })) return;
+        if (!eventCarriesSomething({ ...result, project_inbox: listed })) return;
         // Its own writes coming back: the director already knows; a turn on them is waste.
-        if (ownEchoOnly({ ...result, project_inbox: inbox }, env.AITELIER_DRIVER_ID)) return;
+        if (ownEchoOnly({ ...result, project_inbox: listed }, env.AITELIER_DRIVER_ID)) return;
         await sync();
         // The id is the payload's digest (plugin step 7): a replay from the same cursor that
         // returns the same batch is recognised and not delivered twice; a batch that grew
@@ -1229,10 +1244,11 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
           shown = await withAttachmentLines(request, result, undefined, { dashboard, sources: steward, line: media.line });
           images = media.images;
         }
-        const { text, id } = stateWake(result, inbox, shown);
+        const { text, id } = stateWake(result, inbox, shown, { idInbox: fetched?.listed });
         await notify(text, images.length ? { id, images } : { id });
+        markShown(inbox);
       };
-      const inbox = await projectInbox();
+      const { digest: inbox } = await projectInbox();
       // Native goal rounds start/continue the director; bootstrap is not a human
       // message and must not manufacture human authority for goal tools.
       const pendingInbox = inbox.items.length;
@@ -1240,6 +1256,7 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
       const deliverInbox = () => {
         removeInboxHook();
         agent.steer(eventMessage('Pending project inbox:\n' + JSON.stringify(inbox)));
+        markShown(inbox);
       };
       // Legacy project messages must not win the first-turn race and strand an
       // armed goal inside a non-goal wait turn before its first round is admitted.

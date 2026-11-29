@@ -91,6 +91,20 @@ def scan(store, project_id, after, node_keys, attempt_ids, note_after_revision,
     return events, cursor
 
 
+RIDE_ALONG = 5
+
+
+def _inbox_fields(include, inbox_after, inbox, riding):
+    """The private inbox part of a wait's answer: none when it is off; the cursor and the page; and,
+    for a caller that did not ask for it and holds no cursor (`riding`), how many are unread in all
+    (driver_inbox_unread) - the page shows at most RIDE_ALONG of them."""
+    if not include:
+        return {}
+    page = inbox["messages"] if inbox else []
+    return {"next_inbox_after": inbox_after, "driver_inbox": page,
+            **({"driver_inbox_unread": inbox["matched_total"] if inbox else 0} if riding else {})}
+
+
 def _wait_inbox(service, inbox_after, limit):
     """The private inbox part of one wait (owner 2026-11-29): UNREAD deliveries only - one already
     acknowledged or resolved is never handed back as news - and, for a caller with no cursor yet
@@ -139,6 +153,9 @@ async def _wait_for_state_change(service, project_id, after=0, node_keys=None, a
     # identity); an owner, admin or external caller without one waits as before, unrefused.
     defaulted = include_driver_inbox is None
     initial_inbox_after, wake_floor = inbox_after, None
+    # A caller that did not ask for the inbox and holds no cursor gets a SHORT ride-along page and
+    # the count (platform director 199: the newest 100 rode along at 216 KB on every return).
+    riding = defaulted and inbox_after == 0
     if defaulted:
         # Never the shared public reader identity (every external token waits as it): its inbox is
         # nobody's own, and a default must not start handing it out (platform director 193).
@@ -166,7 +183,7 @@ async def _wait_for_state_change(service, project_id, after=0, node_keys=None, a
             inbox = None
             if include_driver_inbox:
                 try:
-                    inbox = await asyncio.to_thread(_wait_inbox, service, 0 if wake_floor is not None else inbox_after, min(limit, 100))
+                    inbox = await asyncio.to_thread(_wait_inbox, service, 0 if riding else inbox_after, min(limit, RIDE_ALONG if riding else 100))
                 except (StateGraphError, sqlite3.OperationalError):
                     # A defaulted inbox never fails a wait: a caller that cannot read one (not an
                     # active recipient, or a store without the driver registry) waits as before.
@@ -184,7 +201,7 @@ async def _wait_for_state_change(service, project_id, after=0, node_keys=None, a
             inbox_wakes = bool(inbox and inbox["messages"]) and (
                 wake_floor is None or any(m["seq"] > wake_floor for m in inbox["messages"]))
             if events or inbox_wakes:
-                return {"events": events, "next_after": cursor, **({"next_inbox_after": inbox_after, "driver_inbox": inbox["messages"]} if include_driver_inbox else {}), "timed_out": False}
+                return {"events": events, "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": False}
             recovery_ok = True
             if timeout_seconds > 0 and (service.sf is not None or service.runtime_factory is not None):
                 # One bounded page per observation cycle; rotated to prevent
@@ -204,7 +221,7 @@ async def _wait_for_state_change(service, project_id, after=0, node_keys=None, a
                                 recover_page, service, project_id, recovery_after, node_keys,
                                 attempt_ids, filter_mode), timeout=remaining)
                         except asyncio.TimeoutError:
-                            return {"events": [], "next_after": cursor, **({"next_inbox_after": inbox_after, "driver_inbox": inbox["messages"]} if include_driver_inbox else {}), "timed_out": True}
+                            return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": True}
             observed = True
 
             if args.return_when_idle and recovery_ok is False:
@@ -214,8 +231,8 @@ async def _wait_for_state_change(service, project_id, after=0, node_keys=None, a
                     scan, service.store, project_id, cursor, node_keys, attempt_ids,
                     note_after_revision, filter_mode, actionable_only, limit, include_lease_events)
                 if events:
-                    return {"events": events, "next_after": cursor, **({"next_inbox_after": inbox_after, "driver_inbox": inbox["messages"]} if include_driver_inbox else {}), "timed_out": False}
-                return {"events": [], "next_after": cursor, **({"next_inbox_after": inbox_after, "driver_inbox": inbox["messages"]} if include_driver_inbox else {}), "timed_out": False,
+                    return {"events": events, "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": False}
+                return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": False,
                         "reason": "observation_unavailable"}
             # Recovery may have committed an actionable event; read it before sleeping.
             if signal.is_set():
@@ -224,7 +241,7 @@ async def _wait_for_state_change(service, project_id, after=0, node_keys=None, a
             # In particular a resumed checkpoint may still be projected paused.
             if recovery_after and recovery_ok is not None:
                 if loop.time() >= deadline:
-                    return {"events": [], "next_after": cursor, **({"next_inbox_after": inbox_after, "driver_inbox": inbox["messages"]} if include_driver_inbox else {}), "timed_out": True}
+                    return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": True}
                 continue
             if args.return_when_idle and recovery_ok is not None:
                 outcome = await asyncio.to_thread(
@@ -233,10 +250,10 @@ async def _wait_for_state_change(service, project_id, after=0, node_keys=None, a
                 if outcome == "rescan":
                     continue
                 if outcome is not None:
-                    return {"events": [], "next_after": cursor, **({"next_inbox_after": inbox_after, "driver_inbox": inbox["messages"]} if include_driver_inbox else {}), "timed_out": False, **outcome}
+                    return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": False, **outcome}
             remaining = deadline - loop.time()
             if remaining <= 0:
-                return {"events": [], "next_after": cursor, **({"next_inbox_after": inbox_after, "driver_inbox": inbox["messages"]} if include_driver_inbox else {}), "timed_out": True}
+                return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": True}
             try:
                 # Other processes do not share the notification registry. This
                 # bounded server-side fallback also replays commits after restart.

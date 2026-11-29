@@ -126,3 +126,19 @@ def test_a_defaulted_inbox_that_cannot_be_read_never_fails_the_wait_but_an_asked
     assert "driver_inbox" not in result
     with pytest.raises(Exception, match="not_inbox_recipient"):
         asyncio.run(ghost.wait_for_state_change("beta", after=0, include_driver_inbox=True, timeout_seconds=0))
+
+
+def test_a_caller_that_did_not_ask_gets_a_short_page_and_the_count(peers):
+    """Platform director 199: a bare wait carried the newest 100 unread, whole, at 216 KB on every
+    return. The ride-along page is RIDE_ALONG long and says how many are unread in all."""
+    from core.state_changes import RIDE_ALONG
+    _, s = peers
+    letters(s, 8)
+    bare = wait(s["bob"])
+    assert [m["subject"] for m in bare["driver_inbox"]] == [f"letter {n}" for n in range(8 - RIDE_ALONG, 8)]
+    assert bare["driver_inbox_unread"] == 8
+    # A caller that asked (or holds a cursor) gets its page as before, and no count.
+    asked = wait(s["bob"], include_driver_inbox=True)
+    assert len(asked["driver_inbox"]) == 8 and "driver_inbox_unread" not in asked
+    forward = wait(s["bob"], inbox_after=2)
+    assert len(forward["driver_inbox"]) == 6 and "driver_inbox_unread" not in forward

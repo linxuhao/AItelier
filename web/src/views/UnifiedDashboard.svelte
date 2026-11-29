@@ -101,9 +101,9 @@
   let connected = $derived($connectionStore.connectionOk);
 
   let filteredRepos = $derived<RepoItem[]>(
-    searchQuery.trim()
-      ? repos.filter(r => matchesSearch(r, searchQuery))
-      : repos,
+    repos
+      .filter(r => typeof r.repo_path === 'string')
+      .filter(r => !searchQuery.trim() || matchesSearch(r, searchQuery)),
   );
 
   // ── Repo-less content, search-filtered once here rather than per section ──

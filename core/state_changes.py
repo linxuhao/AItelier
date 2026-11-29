@@ -140,7 +140,11 @@ async def _wait_for_state_change(service, project_id, after=0, node_keys=None, a
     defaulted = include_driver_inbox is None
     initial_inbox_after, wake_floor = inbox_after, None
     if defaulted:
-        include_driver_inbox = bool(getattr(service, "driver_id", None))
+        # Never the shared public reader identity (every external token waits as it): its inbox is
+        # nobody's own, and a default must not start handing it out (platform director 193).
+        from core.drivers import PUBLIC_DRIVER_ID
+        driver_id = getattr(service, "driver_id", None)
+        include_driver_inbox = bool(driver_id) and driver_id != PUBLIC_DRIVER_ID
     loop = asyncio.get_running_loop()
     deadline = loop.time() + args.timeout_seconds
     cursor = after

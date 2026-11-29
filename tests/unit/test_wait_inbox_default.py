@@ -104,3 +104,25 @@ async def test_a_caller_that_did_not_ask_is_woken_by_a_new_letter_not_by_old_unr
     # A caller that asked for the inbox (it keeps the cursor) is answered at once, as before.
     asked = await s["bob"].wait_for_state_change("beta", after=after, include_driver_inbox=True, timeout_seconds=5)
     assert asked["timed_out"] is False and len(asked["driver_inbox"]) == 3
+
+
+def test_the_shared_public_reader_identity_never_gets_its_inbox_by_default(peers):
+    db, s = peers
+    DriverRegistry(db, "test-only-pepper-not-a-production-secret").seed(None)  # creates the active public row
+    s["ada"].driver_inbox.send_driver_message("pub", "to the shared identity", "body", target_driver_id="public")
+    public = StateService(db, actor="driver:public", driver_id="public", project_read_trusted=True)
+    # It IS a readable recipient (so the default below is the exclusion, not a failed read)...
+    asked = asyncio.run(public.wait_for_state_change("beta", after=0, include_driver_inbox=True, timeout_seconds=0))
+    assert [m["subject"] for m in asked["driver_inbox"]] == ["to the shared identity"]
+    # ...and the default leaves its inbox out.
+    default = asyncio.run(public.wait_for_state_change("beta", after=0, timeout_seconds=0))
+    assert "driver_inbox" not in default
+
+
+def test_a_defaulted_inbox_that_cannot_be_read_never_fails_the_wait_but_an_asked_one_does(peers):
+    db, _ = peers
+    ghost = StateService(db, actor="driver:ghost", driver_id="ghost", project_read_trusted=True)
+    result = asyncio.run(ghost.wait_for_state_change("beta", after=0, timeout_seconds=0))
+    assert "driver_inbox" not in result
+    with pytest.raises(Exception, match="not_inbox_recipient"):
+        asyncio.run(ghost.wait_for_state_change("beta", after=0, include_driver_inbox=True, timeout_seconds=0))

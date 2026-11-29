@@ -54,6 +54,9 @@ TODAY = {
     # ... core/state_steward_confirmations.py confirmation_text ...
     "confirm_header": lambda v: (f"请确认（{v['code']}，10 分钟内有效）：用「{v['label']}」执行 {v['tool']}。"
                                  f"回复「{v['at']}{'确认 '}{v['code']}」执行，「{v['at']}{'取消 '}{v['code']}」作废。"),
+    # Owner 2026-11-29 (design owner-group-send r3): the host tool's header - a file into a group.
+    "confirm_host_header": lambda v: (f"请确认（{v['code']}，10 分钟内有效）：把文件《{v['file']}》发到群「{v['group']}」，"
+                                      f"群里的人都会看到。回复「{v['confirm']}{v['code']}」发送，「{v['cancel']}{v['code']}」作废。"),
     "confirm_phrase": lambda v: "确认 ",
     "cancel_phrase": lambda v: "取消 ",
     "confirm_short": lambda v: f"{v['key']}：{v['text']}",
@@ -87,10 +90,10 @@ TODAY = {
 VALUES = [
     {"n": 3, "count": "3 个新问题", "first": 12, "code": 12, "title": "alpha", "line": "用哪个方案？", "label": "Q12",
      "items": "Q1（a）、Q2（b）", "text": "｜第一行\n｜第二行", "context": "｜背景", "reason": "不需要了", "when": "11-20 11:00",
-     "tool": "send_message", "at": "", "key": "to", "confirm": "确认 ", "cancel": "取消 ", "group": "家庭群"},
+     "tool": "send_message", "at": "", "key": "to", "confirm": "确认 ", "cancel": "取消 ", "group": "家庭群", "file": "销户信.pdf"},
     {"n": 0, "count": "", "first": 1, "code": "K7Q2A", "title": "{x} 带括号 {0}", "line": "", "label": "Q1", "items": "",
      "text": "", "context": "", "reason": "", "when": "", "tool": "{tool}", "at": "<@管家> ", "key": "{k}",
-     "confirm": "确认 ", "cancel": "取消 ", "group": "{group} 老家"},
+     "confirm": "确认 ", "cancel": "取消 ", "group": "{group} 老家", "file": "{file}.pdf"},
 ]
 
 

@@ -193,6 +193,9 @@ def test_the_steward_write_whitelist_is_exactly_these_actions():
         # Step 24.2 (design-steward 7.8.12): the host records one send_media file into the group of
         # the turn it recorded (group_send_budget, caption exit-checked; tests/unit/test_steward_media.py).
         "post_group_media",
+        # Owner 2026-11-29 (design owner-group-send r3): the host records one owner-CONFIRMED file into
+        # a bound group from an owner turn (the confirmation consumed; tests/unit/test_owner_group_send.py).
+        "post_owner_group_media",
         # Step 24.2b (design-steward 7.8.12a, 7.8.18 "名单"): the host acknowledges one dashboard
         # upload it fetched and stored; the store comes from its token
         # (tests/unit/test_conversation_upload_ack.py).

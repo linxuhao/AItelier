@@ -202,7 +202,9 @@ class Events(Project):
 
 
 class WaitForStateChange(Project):
-    include_driver_inbox: bool = False
+    # Owner 2026-11-29: a driver's private inbox is part of every wait unless the caller turns it
+    # off; None (the default) means "on for a caller that has a driver identity" (core/state_changes.py).
+    include_driver_inbox: bool | None = None
     inbox_after: int = Field(default=0, ge=0)
     after: int = Field(default=0, ge=0, le=2**63-1)
     node_keys: list[str] | None = Field(default=None, min_length=1, max_length=100)

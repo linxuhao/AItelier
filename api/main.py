@@ -34,6 +34,7 @@ from core.source_identity import (SOURCE_IDENTITY_MODULES,  # noqa: F401
 from api import _read_cache
 from api import authz
 from starlette.routing import Route as _StarletteRoute
+from starlette.middleware.gzip import GZipMiddleware
 from api.mcp_router import MCPEndpoint
 from api.routers import router as tasks_router
 from api.project_routers import router as projects_router
@@ -716,6 +717,19 @@ async def write_gate(request: Request, call_next):
     if not code:
         return await call_next(request)
     return JSONResponse(authz.denial_body(code), status_code=403)
+
+
+# HTTP response compression (iss-24ae65c31d234c3a). Starlette's middleware owns
+# every one of the decisions here — the 500-byte floor, the `text/event-stream`
+# and image/font/video exclusions, leaving 206 identity, and never re-compressing
+# a body that already declares `content-encoding`. Registered with DEFAULTS and
+# nothing else: no second encoder, no duplicate exclusion list that could drift.
+# Placement is load-bearing: `add_middleware` inserts at index 0 and the stack is
+# built in reverse, so a LATER add is OUTER. This goes in BEFORE the steward port
+# guard below, which is still the outermost middleware — a request the guard
+# refuses (e.g. a gateway path on the API port) never reaches compression, so its
+# rejection bytes and headers stay exactly as they were.
+app.add_middleware(GZipMiddleware)
 
 
 # Step 24.1a (director 487): the steward's gateway answers on its own listener alone

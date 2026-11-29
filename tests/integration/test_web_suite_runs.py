@@ -42,7 +42,9 @@ and ``StateProjectsQuestions.test.ts`` reads
 from ``<stage>/web/src/__tests__/views`` - and bare imports only resolve if the importing
 module really lives in the stage. Copied: ``web/src``, ``web/__tests__``,
 ``web/vitest.config.js``, ``web/package.json``, ``web/svelte.config.js`` (the svelte
-plugin reads it: ``runes: true``), ``web/index.html`` and ``tests/fixtures``. Not copied:
+plugin reads it: ``runes: true``), ``web/index.html``, ``web/public`` (the build copies it
+verbatim into ``dist``, and ``web/src/__tests__/indexHtmlAssets.test.ts`` asserts the icon
+``index.html`` names really ships from there) and ``tests/fixtures``. Not copied:
 ``web/node_modules`` (taken from the image, see below) and ``web/dist`` (built by the
 frontend stage; the suite never touches it). The checkout is only ever read: a run leaves
 ``git status --porcelain`` unchanged, and the row fails if the run creates
@@ -97,6 +99,7 @@ STAGED = (
     "web/package.json",
     "web/svelte.config.js",
     "web/index.html",
+    "web/public",
     "tests/fixtures",
 )
 VITEST_ARGS = ["run", "--no-file-parallelism", "--no-coverage", "--reporter=default"]

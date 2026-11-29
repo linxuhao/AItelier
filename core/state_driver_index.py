@@ -194,6 +194,57 @@ def index_line(row) -> str:
     return " ".join(parts)
 
 
+# The startup / post-compaction snapshot lists the newest this many informational
+# entries; the rest are a read away (driver_note_index force="informational",
+# search_driver_note_entries). Measured 2026-11-29 on the platform director: 1-11
+# new informational entries on an ordinary day, 30-34 in a burst week, so this is
+# about two ordinary days - the bridge across a compaction, not an archive.
+INFORMATIONAL_NEWEST = 20
+_FORCE_MARK = {"in_force": " [in force]", "informational": " [informational]"}
+
+
+def snapshot_line(line: str, force: str) -> str:
+    """``index_line`` without the force mark ``index_line`` placed after the assertion.
+
+    A current, listed line is ``assertion + mark`` or ``assertion + mark + " [landed: L]"``,
+    so the mark is at the end, or else it is the one directly before the LAST
+    ``" [landed: "`` (an assertion that itself quotes "[in force] [landed: " keeps
+    its text). Only that one mark goes; an assertion that quotes a mark keeps it.
+    """
+    mark = _FORCE_MARK[force]
+    if line.endswith(mark):
+        return line[:-len(mark)]
+    at = line.rfind(mark + " [landed: ")
+    return line if at < 0 else line[:at] + line[at + len(mark):]
+
+
+def snapshot_notebook(note: dict, address_prefix: str) -> dict:
+    """The snapshot's form of a get_driver_note answer: same counts, slimmer catalogue.
+
+    Every in-force line is under ``rules``; informational lines are a count plus the
+    INFORMATIONAL_NEWEST newest (the index is ordered by created_at, entry_id, so
+    those are its last lines) and where to read the others. Each line is
+    ``{id, line}``: ``address_prefix + id`` is its address, and the force mark,
+    lifecycle, superseded_by and position the read answer carries say nothing
+    the grouping and the default view (current, listed) do not already say.
+    """
+    rows = note["index"]
+    pick = lambda r: {"id": r["address"][len(address_prefix):], "line": snapshot_line(r["index_line"], r["force"])}
+    informational = [r for r in rows if r["force"] == "informational"]
+    out = {k: v for k, v in note.items() if k != "index"}
+    out["address_prefix"] = address_prefix
+    out["rules"] = [pick(r) for r in rows if r["force"] == "in_force"]
+    out["informational_count"] = len(informational)
+    if informational:
+        out["informational_newest"] = [pick(r) for r in informational[-INFORMATIONAL_NEWEST:]]
+        out["informational_reader"] = (
+            f"The newest {min(INFORMATIONAL_NEWEST, len(informational))} of {len(informational)} "
+            "informational entries are listed. Read the others with driver_note_index("
+            "force=\"informational\", limit<=500; oldest first) or search_driver_note_entries "
+            "(paged by after), in this notebook's scope.")
+    return out
+
+
 def entry_summary(row) -> dict:
     return {
         "address": address_of(row["project_id"], row["entry_id"]),

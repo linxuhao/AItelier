@@ -739,6 +739,10 @@ class ProjectDriverNote(Project):
 
 class DriverNoteIndex(GetDriverNote):
     limit: int = Field(default=100, ge=1, le=MAX_INDEX_LIMIT)
+    force: Literal["in_force", "informational"] | None = Field(
+        default=None, description=(
+            "Only entries of this force. Omitted, every force is listed. The startup snapshot "
+            "lists only the newest informational entries; this reads the others."))
 
 
 class SearchDriverNoteEntries(GetDriverNote):

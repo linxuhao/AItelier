@@ -636,3 +636,85 @@ def test_the_shipped_keepalive_is_inside_the_client_timeouts():
     assert 0 < value < 300, (
         f"a {value}s keepalive is no keepalive: the client's headersTimeout "
         f"and bodyTimeout are both 300 s")
+
+
+# ── witness d: the compressor is told not to touch these two streams ─────────
+
+def _stub_answering_generate_native():
+    """The model call answered at once: these arms are about the HEADERS."""
+    from core.ai_router import NativeTurn
+
+    def generate_native(self, messages, *, tools=None, tool_choice="auto"):
+        self.last_usage = dict(USAGE)
+        self.active_model = ROOT_ENDPOINT
+        return NativeTurn(text=TEXT, tool_calls=[dict(call) for call in TOOL_CALLS],
+                          reasoning_content=REASONING, truncated=False)
+
+    return generate_native
+
+
+async def _raw_stream(client, path, payload, headers):
+    """Status, start headers and the untouched wire bytes of one POST."""
+    async with client.stream("POST", path, json=payload, headers=headers,
+                             timeout=_TIMEOUT) as response:
+        status = response.status_code
+        seen = dict(response.headers)
+        body = b""
+        async for chunk in response.aiter_raw():
+            body += chunk
+    return status, seen, body
+
+
+async def test_both_keepalive_streams_opt_out_of_compression(stream_world, monkeypatch):
+    """`Content-Encoding: identity` on the response itself, with gzip offered.
+
+    Starlette's excluded-content-type list names text/event-stream and
+    application/zip but NOT application/json, which is what both keepalive
+    streams declare. Without the stamp the middleware compresses them: on
+    2a4152d3 five arms of this file failed with the gzip magic byte where the
+    one JSON object belongs, and a caller that does not transparently gunzip
+    would receive a gzip block instead of that object. The assertion below
+    reads the START HEADERS, so it cannot be satisfied by the body merely
+    happening to parse.
+    """
+    world = stream_world
+    monkeypatch.setattr(world.gateway_class, "generate_native",
+                        _stub_answering_generate_native())
+    gzip_offered = {**world.headers, "accept-encoding": "gzip"}
+    async with _client(world.app) as client:
+        status, seen, body = await _raw_stream(
+            client, "/api/dsh-drivers/alpha/completion", world.completion, gzip_offered)
+
+    assert status == 200
+    assert seen.get("content-encoding") == "identity", (
+        "the completion stream is compressed on the wire: its media type is "
+        "application/json, which the middleware does not exclude on its own")
+    assert body[:2] != b"\x1f\x8b", f"gzip magic on the wire: {body[:40]!r}"
+    assert set(json.loads(body)) == {"text", "tool_calls", "reasoning_content",
+                                     "truncated", "usage", "served_by"}
+
+
+async def test_the_work_stream_opts_out_of_compression_too(stream_world, monkeypatch):
+    """The sibling keepalive route: same body contract, same opt-out.
+
+    `/work` streams one whitespace keepalive and then one JSON object, so a
+    compressor must leave it alone for exactly the same reason. The work itself
+    is stubbed: this arm measures the response the route builds.
+    """
+    import core.dsh_work as dsh_work
+
+    world = stream_world
+    monkeypatch.setattr(dsh_work, "project_work", lambda *a, **k: {"ok": True})
+    payload = {"session_id": ROOT_SESSION, "attempt_id": "attempt-fixture",
+               "fence": 1, "action": "read", "arguments": {}}
+    gzip_offered = {**world.headers, "accept-encoding": "gzip"}
+    async with _client(world.app) as client:
+        status, seen, body = await _raw_stream(
+            client, "/api/dsh-drivers/alpha/work", payload, gzip_offered)
+
+    assert status == 200, body[:200]
+    assert seen.get("content-encoding") == "identity", (
+        "the /work stream is compressed on the wire: its media type is "
+        "application/json, which the middleware does not exclude on its own")
+    assert body[:2] != b"\x1f\x8b", f"gzip magic on the wire: {body[:40]!r}"
+    assert json.loads(body) == {"ok": True}

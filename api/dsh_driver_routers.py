@@ -499,7 +499,13 @@ async def project_work(project_id: str, body: ProjectWork, request: Request,
             yield json.dumps(task.result())
         except Exception as exc:
             yield json.dumps({"error": str(exc), "status": "unavailable"})
-    return StreamingResponse(stream(), media_type="application/json")
+    # As the stored-byte routes above: this body IS the contract - one whitespace
+    # keepalive, then one JSON object - so a compressor must not re-encode it.
+    # Starlette's excluded-type list names text/event-stream and application/zip
+    # but not application/json, so a caller that does not transparently gunzip
+    # would receive a gzip block where the object should be.
+    return StreamingResponse(stream(), media_type="application/json",
+                             headers={"Content-Encoding": "identity"})
 
 
 @router.post("/{project_id}/completion", dependencies=[Depends(authz.require_writer)])
@@ -632,4 +638,8 @@ async def completion(project_id: str, body: Completion, request: Request, runtim
                               "reasoning_content": turn.reasoning_content,
                               "truncated": turn.truncated, "usage": gateway.last_usage,
                               "served_by": gateway.active_model})
-    return StreamingResponse(stream(), media_type="application/json")
+    # Same opt-out as the /work sibling above, for the same reason: the kept-alive
+    # stream ends in one JSON object, and application/json is not on Starlette's
+    # excluded-type list.
+    return StreamingResponse(stream(), media_type="application/json",
+                             headers={"Content-Encoding": "identity"})

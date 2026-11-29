@@ -2090,16 +2090,16 @@ test('24.2b: the steward\'s send_user_message has no attachments parameter and n
   assert.equal(sendUserMessageTool({ steward: false, library }).attachments, true, 'a director with the same library has them');
 });
 
-test('overfit review 2026-11-24 (重-10, 重-11): on the AItelier host the steward\'s prompt is steward.md as at 5f2073062c, byte for byte, and the plugin records no turn of its own', async () => {
+test('overfit review 2026-11-24 (重-10, 重-11): on the AItelier host the steward\'s prompt is steward.md as at 393363fe36, byte for byte, and the plugin records no turn of its own', async () => {
   const { createHash } = await import('node:crypto');
   const { stewardPromptFor, stewardPromptFeatures } = await import('../dsh-director/lib/steward-prompt.mjs');
   const { turnRecorderFor } = await import('../dsh-director/lib/memory/turns.mjs');
   const sha = text => createHash('sha256').update(text, 'utf8').digest('hex');
   // What index.mjs assembles for a zh steward: steward.md read whole. The fixture is that file from the
   // commit whose tree carries the gateway-written-error and turn-marking rules together with their prose
-  // corrections and the browser-screenshot guidance (`git show 5f2073062c:integrations/dsh-director/steward.md`); the pin is the file, not the assembly.
-  const base = readFileSync(new URL('./test-fixtures/steward.md.5f2073062c', import.meta.url), 'utf8');
-  assert.equal(sha(base), '569fd40852b2198b53ca2e2242e4fcdaa47066bf36f5ff6dd2f367f5c36e4469', 'the fixture is 5f2073062c\'s steward.md');
+  // corrections and the browser-screenshot guidance (`git show 393363fe36:integrations/dsh-director/steward.md`); the pin is the file, not the assembly.
+  const base = readFileSync(new URL('./test-fixtures/steward.md.393363fe36', import.meta.url), 'utf8');
+  assert.equal(sha(base), '6cd765776191dabed84ba9ee15af05e0439e4643c81d5626401af83f0b776f78', 'the fixture is 393363fe36\'s steward.md');
   const now = readFileSync(new URL('../dsh-director/steward.md', import.meta.url), 'utf8');
   // With and without the media library (the only part of the steward's capability list an environment changes).
   // A 'zh' owner (AITELIER_OWNER_LANGUAGE=zh, the language steward.md is written for); the test names it, never reading a .env.

@@ -165,10 +165,10 @@ test('the approval phrase line is kept whole in either language: the Chinese phr
 });
 
 const STEWARD_MD = new URL('../steward.md', import.meta.url);
-test('steward prompt: zh is steward.md byte for byte (as at 5f2073062c); en names the English phrases and brief lines', () => {
+test('steward prompt: zh is steward.md byte for byte (as at 393363fe36); en names the English phrases and brief lines', () => {
   const md = readFileSync(STEWARD_MD, 'utf8');
   assert.equal(createHash('sha256').update(stewardPromptInLanguage(md, 'zh')).digest('hex'),
-    '569fd40852b2198b53ca2e2242e4fcdaa47066bf36f5ff6dd2f367f5c36e4469', 'steward.md as at 5f2073062c');
+    '6cd765776191dabed84ba9ee15af05e0439e4643c81d5626401af83f0b776f78', 'steward.md as at 393363fe36');
   assert.equal(stewardPromptInLanguage(md, 'zh'), md);
   // Each passage as often as steward.md has it today: the withheld sentence three times (group
   // turns, list_add, request_confirmation), every other once.

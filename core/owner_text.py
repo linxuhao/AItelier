@@ -101,6 +101,7 @@ TEXTS = MappingProxyType({
         "relayed": "已转达 {label} → {title}：{line}",
         "relayed_further": "已转达 {label}（补充回答）→ {title}：{line}",
         # core.state_steward_confirmations: the confirmation a requester answers
+        "confirm_host_header": "请确认（{code}，10 分钟内有效）：把文件《{file}》发到群「{group}」，群里的人都会看到。回复「{confirm}{code}」发送，「{cancel}{code}」作废。",
         "confirm_header": "请确认（{code}，10 分钟内有效）：用「{label}」执行 {tool}。回复「{at}{confirm}{code}」执行，「{at}{cancel}{code}」作废。",
         "confirm_phrase": "确认 ",
         "cancel_phrase": "取消 ",
@@ -171,6 +172,9 @@ TEXTS = MappingProxyType({
         "no_recipients": "{label} not passed on: this project has no director now",
         "relayed": "Passed on {label} → {title}: {line}",
         "relayed_further": "Passed on {label} (a further answer) → {title}: {line}",
+        "confirm_host_header": ("Please confirm ({code}, valid for 10 minutes): post the file \"{file}\" into the group "
+                                "\"{group}\" - everyone in it will see it. Reply \"{confirm}{code}\" to send it, "
+                                "\"{cancel}{code}\" to drop it."),
         "confirm_header": ("Please confirm ({code}, valid for 10 minutes): run {tool} with \"{label}\". "
                            "Reply \"{at}{confirm}{code}\" to run it, \"{at}{cancel}{code}\" to drop it."),
         "confirm_phrase": "confirm ",

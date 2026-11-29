@@ -820,7 +820,7 @@ const OCR = 'mcp__sw__media__ocr_image', DRAW = 'mcp__sw__media__generate_image'
 function toolWorld({ audience = { kind: 'owner' }, requester = 'msg-1', channels, mediaKinds, sendFile } = {}) {
   const w = channelWorld({ ...(mediaKinds ? { mediaKinds } : {}), ...(sendFile === false ? { sendFile } : {}) });
   const turn = { audience, turn: 't1' };
-  const executed = [], fetched = [], posted = [], checked = [], messages = [];
+  const executed = [], fetched = [], posted = [], checked = [], messages = [], ownerPosts = [];
   let out;
   const ledger = new UrlLedger();
   const catalog = { rootSession: 'root', requester,
@@ -830,6 +830,10 @@ function toolWorld({ audience = { kind: 'owner' }, requester = 'msg-1', channels
     postGroup: async request => {
       if (request.checkOnly) { checked.push(request); return out?.postAnswer?.refused ? out.postAnswer : { may_post: true }; }
       posted.push(request); return out?.postAnswer ?? { posted: true, message_id: 'gm1', channel: 'wechat', group_ref: 'r1', ...(request.caption ? { caption: request.caption } : {}) }; },
+    // Owner 2026-11-29: the host's post_owner_group_media (the backend consumes the confirmation).
+    postOwnerGroup: async request => { ownerPosts.push(request); return out?.ownerGroupAnswer
+      ?? { posted: true, message_id: 'gm9', channel: 'wechat', group_ref: 'r1', group: request.group, code: 'K7Q2A',
+        ...(request.caption ? { caption: request.caption } : {}) }; },
     // Step 24.2b: the steward host's half (steward-host.mjs sendMediaToOwner) - one message with
     // the ref, then the plugin's own mirror with the file. ownerAnswer: the backend refused it.
     sendToOwner: async request => {
@@ -846,7 +850,7 @@ function toolWorld({ audience = { kind: 'owner' }, requester = 'msg-1', channels
   registerMediaTools({ tools: { register: t => tools.set(t.name, t) } }, { ctx, defineTool: t => t, jsonOutput: {}, HarnessError,
     media, catalog, turns: { audience: () => turn.audience, open: () => turn }, channels: channels ?? w.handle, ledger });
   const run = (name, args, session = 'root') => tools.get(name).execute(args, { agent: { session: { id: session } }, callId: 'c1', rootCallId: 'r1', token: 'tok' });
-  out = { ...w, media, turn, executed, fetched, posted, checked, messages, ledger, tools, run };
+  out = { ...w, media, turn, executed, fetched, posted, checked, messages, ownerPosts, ledger, tools, run };
   return out;
 }
 
@@ -1257,4 +1261,37 @@ test('(b)(ii) purgeKept: a file whose unlink fails throws purge_incomplete and k
     assert.ok(existsSync(lib.lookup(kept.ref).path), 'the file is still there, and so is its row');
   } finally { chmodSync(month, 0o700); }
   assert.deepEqual(await lib.purgeKept('group:wechat:A'), { rows_before: 1, rows_after: 0, files_unlinked: 1, files_shared: 0, bytes_freed: 33 });
+});
+
+// Owner 2026-11-29 (design owner-group-send r3 section 4): send_media with group - only run_confirmed's
+// call (it carries the code), only in an owner turn, only an owner file; the backend consumes.
+test('send_media with group: an owner file goes to the named group through the backend, with the code run_confirmed set', async () => {
+  const t = toolWorld();
+  const { ref } = await t.library.ingest({ ...owner, messageRef: 'p', index: 0 }, async () => png());
+  const answer = await t.run('send_media', { ref, group: '家', caption: '销户信', confirmation_code: 'K7Q2A' });
+  assert.equal(answer.sent, true);
+  assert.equal(answer.group, '家');
+  assert.match(answer.receipt, /K7Q2A/);
+  assert.deepEqual(t.ownerPosts, [{ turn: 't1', kind: 'image', group: '家', ref, caption: '销户信' }]);
+  assert.equal(t.calls.files.length, 1);
+  assert.equal(t.calls.files[0].groupRef, 'r1');
+  assert.equal(t.messages.length, 0, 'nothing went to the owner\'s own chat');
+});
+
+test('send_media with group refusals: no code, a group turn, a group\'s file, a url', async () => {
+  const t = toolWorld();
+  const mine = await t.library.ingest({ ...owner, messageRef: 'p', index: 0 }, async () => png());
+  const theirs = await t.library.ingest({ channel: 'generated', audience: 'group:wechat:r1', source: 'generated' }, async () => png(9, 9));
+  assert.equal((await t.run('send_media', { ref: mine.ref, group: '家' })).refused, 'confirmation_required');
+  assert.equal((await t.run('send_media', { ref: theirs.ref, group: '家', confirmation_code: 'K7Q2A' })).refused, 'not_owner_file');
+  assert.equal((await t.run('send_media', { url: 'https://x.example/a.png', group: '家', confirmation_code: 'K7Q2A' })).refused, 'invalid_request');
+  const g = toolWorld({ audience: { kind: 'group', channel: 'wechat', group_ref: 'r1' } });
+  const gmine = await g.library.ingest({ ...owner, messageRef: 'p', index: 0 }, async () => png());
+  assert.equal((await g.run('send_media', { ref: gmine.ref, group: '家', confirmation_code: 'K7Q2A' })).refused, 'group_param_owner_turn_only');
+  assert.equal(t.ownerPosts.length + g.ownerPosts.length, 0);
+  // The backend's refusal reaches the model as it is, and nothing is sent.
+  t.ownerGroupAnswer = { refused: 'confirmation_required', reason: 'not armed' };
+  assert.deepEqual(await t.run('send_media', { ref: mine.ref, group: '家', confirmation_code: 'K7Q2A' }),
+    { refused: 'confirmation_required', reason: 'not armed' });
+  assert.equal(t.calls.files.length, 0);
 });

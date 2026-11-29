@@ -19,7 +19,7 @@ const CACHE = {
 const wake = (...ids) => 'EVENT:\n' + JSON.stringify({ events: [], driver_inbox: ids.map(id => ({ message_id: id, sender_kind: 'user' })) });
 const userMessage = text => ({ type: 'user/message', data: { message: { content: [{ type: 'text', text }] } } });
 
-function fixture({ stateDir, turn = { kind: 'owner' }, questions, openTurn = () => '5', replyToRef } = {}) {
+function fixture({ stateDir, turn = { kind: 'owner' }, questions, openTurn = () => '5', replyToRef, fileNameOf } = {}) {
   const calls = [];
   const dir = stateDir ?? mkdtempSync(join(tmpdir(), 'confirm-'));
   const host = {
@@ -45,7 +45,7 @@ function fixture({ stateDir, turn = { kind: 'owner' }, questions, openTurn = () 
   const ctx = { tools: { execute: async request => { executed.push(request); return { value: { sent: true }, content: [{ type: 'text', text: 'sent' }] }; } } };
   class HarnessError extends Error { constructor(message, code) { super(message); this.code = code; } }
   registerConfirmTools(scope, { ctx, defineTool: t => t, jsonOutput: {}, HarnessError, confirm, catalog, groupQuestions: () => questions?.ids,
-    currentTurn: openTurn });
+    currentTurn: openTurn, ...(fileNameOf ? { fileNameOf } : {}) });
   const run = (name, args, session = 'root') => tools.get(name).execute(args, { agent: { session: { id: session } }, signal: undefined,
     callId: 'c1', rootCallId: 'r1', token: 'tok-1' });
   return { catalog, calls, record, run, executed, dir, delivery, tools };
@@ -245,4 +245,37 @@ test('request_confirmation in a Slack group turn (D8): the text answers the aske
   await f.run('request_confirmation', { name: SEND, arguments: { to: 'a@example.com' } });
   assert.deepEqual(f.calls.find(c => c[0] === 'deliver')[1], { code: 'K7Q2A', text: 'TEXT', replyTo: 'gq-2', channel: 'wechat',
     groupRef: 'room1', replyToRef: 'room1:1763481600.000300' });
+});
+
+// Owner 2026-11-29 (design owner-group-send r3 2.1): send_media into a bound group is the one host
+// tool that is confirmed - asked in an owner turn, no catalog entry needed; run_confirmed runs the
+// stored call with its code, which the backend consumes.
+test('request_confirmation: send_media with group in an owner turn asks for a host-tool confirmation naming the file', async () => {
+  const f = fixture({ fileNameOf: async ref => (ref === 'm_0123456789abcdef' ? '销户信.pdf' : undefined) });
+  await f.catalog.preStep();
+  f.catalog.observe({ type: 'turn/start', seq: 1 });
+  f.catalog.observe(userMessage(wake('m-1')));
+  const args = { ref: 'm_0123456789abcdef', group: '家' };
+  assert.deepEqual(await f.run('request_confirmation', { name: 'send_media', arguments: args }), { code: 'K7Q2A', status: 'pending', expires_at: 'e' });
+  assert.deepEqual(f.calls[0], ['create', { name: 'send_media', arguments: args, requesterMessageId: 'm-1', audience: 'owner', fileName: '销户信.pdf' }]);
+  // Without group it is not a host-tool confirmation: send_media is not a catalog tool.
+  assert.equal((await f.run('request_confirmation', { name: 'send_media', arguments: { ref: 'm_0123456789abcdef' } })).refused, 'not_visible_in_this_turn');
+});
+
+test('request_confirmation: a group turn never asks to send an owner file into a group', async () => {
+  const f = fixture({ turn: { kind: 'group', channel: 'wechat', group_ref: 'room1' }, questions: { ids: ['q-1'] } });
+  await f.catalog.preStep();
+  f.catalog.observe({ type: 'turn/start', seq: 1 });
+  assert.equal((await f.run('request_confirmation', { name: 'send_media', arguments: { ref: 'm_0123456789abcdef', group: '家' } })).refused,
+    'not_visible_in_this_turn');
+  assert.equal(f.calls.length, 0);
+});
+
+test('run_confirmed runs a confirmed group send with its code and the stored arguments', async () => {
+  const f = fixture();
+  f.record.name = 'send_media';
+  f.record.arguments = { ref: 'm_0123456789abcdef', group: '家' };
+  await f.run('run_confirmed', { code: 'K7Q2A' });
+  assert.equal(f.executed[0].name, 'send_media');
+  assert.deepEqual(f.executed[0].arguments, { ref: 'm_0123456789abcdef', group: '家', confirmation_code: 'K7Q2A' });
 });

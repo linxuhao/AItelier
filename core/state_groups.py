@@ -303,6 +303,9 @@ def _initialize_schema(db) -> None:
         add_column_if_missing(conn, "state_group_messages", "turn", "TEXT")
         # r44w (7.7.7): a withheld reply's row names the owner-conversation line it caused.
         add_column_if_missing(conn, "state_group_messages", "owner_notice", "TEXT")
+        # Owner 2026-11-29 (design owner-group-send r3): a file the owner confirmed in the private
+        # chat into this group names the owner's confirming reply (its message id).
+        add_column_if_missing(conn, "state_group_messages", "owner_authorized_by", "TEXT")
         # design/steward-group-media.md section 1 (owner 2026-11-23): the group's media switch,
         # default off; the epoch (media_keep_at) notices and purges name; the failed sends of
         # this epoch; why it waits or fell back; the purge this switch still owes a receipt for
@@ -790,7 +793,7 @@ class StateGroups:
                     # A kept medium of the last day shows as its sender and placeholder; never its ref.
                     group["messages"] = [dict(m) for m in conn.execute(
                         "SELECT message_id,direction,kind,accepted,sender_ref,sender_role,body,original,withheld_reason,"
-                        "reply_to,answered_by,at FROM state_group_messages WHERE channel=? AND group_ref=? "
+                        "reply_to,answered_by,owner_authorized_by,at FROM state_group_messages WHERE channel=? AND group_ref=? "
                         "AND NOT (kind='kept_media' AND at<=?) ORDER BY at DESC, rowid DESC LIMIT 500", (*key, cutoff))]
                     for m in group["messages"]:
                         m["sender_label"] = (self._label_of(conn, *key, m["sender_ref"], m["sender_role"])
@@ -1280,6 +1283,72 @@ class StateGroups:
                       row["target_group_ref"] if row is not None else None, None)
         else:
             self._log("notice posted", channel, group, None, len(body.encode("utf-8")))
+        return out
+
+    # Exit-check reasons an owner-confirmed file's caption is exempt from (design owner-group-send r3
+    # section 3 item 4): crossing out of the private conversation is what the owner confirmed. A
+    # live code is still refused - and retired by exit_check itself.
+    OWNER_EXEMPT_REASONS = frozenset({"private_project", "host_path"})
+
+    def post_owner_group_media(self, project_id, request_key, turn, kind, group, ref, caption=None):
+        """Owner 2026-11-29 (design owner-group-send r3): one file of the owner's library the owner
+        CONFIRMED in the private chat (request_confirmation of send_media with group, then
+        run_confirmed) goes into the bound group named `group`. In one transaction: the recorded
+        turn is this owner turn (else owner_turn_only); `group` names exactly one bound group
+        (group_unbound / group_ambiguous); the caption passes the exit check except
+        OWNER_EXEMPT_REASONS (a live code: withheld, and retired); the group's send budget and the
+        account's cap allow one more; and the confirmed host record of exactly this call (ref,
+        group, caption), armed in this turn, is consumed (else confirmation_required). Then one
+        outbound row of kind 'media' naming the owner's confirming reply (owner_authorized_by).
+        The host sends the file through the channel after this answer. Answered once per
+        request_key."""
+        from core import state_steward_confirmations as confirmations
+        if kind not in media_types.KINDS:
+            raise StateGraphError("invalid_request: kind is image, voice or file")
+        for name, value in (("group", group), ("ref", ref)):
+            if not isinstance(value, str) or not value:
+                raise StateGraphError(f"invalid_request: {name} is required")
+        if caption is not None:
+            _require_utf8("caption", caption, "invalid_request")
+            caption = caption.strip() or None
+        arguments = {"ref": ref, "group": group, **({"caption": caption} if caption is not None else {})}
+        request_hash = _hash([turn, kind, group, ref, caption])
+        moment = _now()
+        with self.store.transaction(write=True) as conn:
+            self.steward._steward(conn, project_id)
+            replay = self.steward._replay(conn, "post_owner_group_media", request_key, request_hash)
+            if replay is not None:
+                return {**replay, "duplicate": True}
+            recorded = conn.execute("SELECT * FROM state_steward_turn_audience WHERE id=1").fetchone()
+            if recorded is None or recorded["audience"] != "owner" or not isinstance(turn, str) or recorded["turn"] != turn:
+                raise StateGraphError("owner_turn_only: a file goes to a group from the owner's own conversation turn only")
+            rows = conn.execute("SELECT channel, group_ref FROM state_owner_groups WHERE label=? AND revoked_at IS NULL",
+                                (group,)).fetchall()
+            if len(rows) != 1:
+                raise StateGraphError("group_unbound: no bound group has this name" if not rows
+                                      else "group_ambiguous: several bound groups have this name")
+            channel, group_ref = rows[0]["channel"], rows[0]["group_ref"]
+            reason = self.exit_check(conn, caption, moment) if caption else None
+            if reason in self.OWNER_EXEMPT_REASONS:
+                reason = None
+            refused = "withheld" if reason else self.send_refusal(conn, channel, group_ref, moment)
+            taken = None if refused else confirmations.consume_host(conn, "send_media", arguments)
+            if refused is not None:
+                result = {"refused": refused, **({"reason": reason} if reason else {})}
+            elif taken is None:
+                result = {"refused": "confirmation_required",
+                          "reason": "no confirmed and armed send_media of exactly this file, group and caption in this turn"}
+            else:
+                body = caption or {"image": "[图片]", "voice": "[语音]", "file": "[文件]"}[kind]
+                message_id = self._out_row(conn, channel, group_ref, "media", body, moment, request_key=request_key)
+                conn.execute("UPDATE state_group_messages SET owner_authorized_by=? WHERE message_id=?",
+                             (taken["confirm_message_ref"], message_id))
+                self._retain(conn, moment)
+                result = {"posted": True, "message_id": message_id, "channel": channel, "group_ref": group_ref,
+                          "group": group, "code": taken["code"], "owner_authorized_by": taken["confirm_message_ref"],
+                          **({"caption": caption} if caption else {})}
+            out = self.steward._record(conn, "post_owner_group_media", request_key, request_hash, result)
+        self._log("owner media " + (result.get("refused") or "posted"), channel, group_ref, None)
         return out
 
     def post_group_media(self, project_id, request_key, turn, kind=None, caption=None, check_only=False, text=None):

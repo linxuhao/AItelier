@@ -266,7 +266,7 @@
       <summary>{t('steward.connConfirmations')}</summary>
       {#each confirmations as item (item.code)}
         <details class="confirmation" data-confirmation={item.code}>
-          <summary><code>{item.code}</code> · {item.conn_id} · {item.raw_name} · {item.channel} · {item.status}
+          <summary><code>{item.code}</code> · {item.host_tool ? t('steward.connConfirmHostTool') : item.conn_id} · {item.raw_name} · {item.channel} · {item.status}
             · {new Date(item.created_at).toLocaleString()}</summary>
           <pre class="plain">{item.message_text}</pre>
         </details>

@@ -341,11 +341,14 @@ export function registerMediaTools(scope, { ctx, defineTool, jsonOutput, Harness
   }));
 
   scope.tools.register(defineTool({ name: 'send_media',
-    description: 'Send one file into THIS conversation (the chat of the person you are answering, or this family group) - never anywhere else: ref is an attachment ref (m_...), or url is a file address that one of your connection tools returned in this turn (e.g. a generated image). caption is an optional short text. To your owner it is one message from you with the file attached: the dashboard shows it, and their chat gets it too when they wrote from one.',
-    parameters: { ref: { type: 'string' }, url: { type: 'string' }, caption: { type: 'string' } },
+    description: 'Send one file into THIS conversation (the chat of the person you are answering, or this family group) - never anywhere else: ref is an attachment ref (m_...), or url is a file address that one of your connection tools returned in this turn (e.g. a generated image). caption is an optional short text. To your owner it is one message from you with the file attached: the dashboard shows it, and their chat gets it too when they wrote from one. The one exception: when your OWNER asks you to send a file of their conversation into one of their bound groups (groups_list names them), ask first with request_confirmation({name: "send_media", arguments: {ref, group, caption?}}); once they replied with the code, run_confirmed sends it - a call with group runs only that way.',
+    parameters: { ref: { type: 'string' }, url: { type: 'string' }, caption: { type: 'string' },
+      group: { type: 'string', description: 'Only through request_confirmation and run_confirmed: the bound group your owner named.' },
+      confirmation_code: { type: 'string', description: 'Set by run_confirmed; never write it yourself.' } },
     output: jsonOutput,
     async execute(args, exec) {
       if (!mine(exec)) return { refused: 'not_available', reason: 'only in your own conversation' };
+      if (args.group !== undefined || args.confirmation_code !== undefined) return sendToGroup(args, exec);
       const hasRef = typeof args.ref === 'string' && args.ref !== '', hasUrl = typeof args.url === 'string' && args.url !== '';
       if (hasRef === hasUrl) return { refused: 'invalid_request', reason: 'give exactly one of ref and url' };
       if (args.caption !== undefined && (typeof args.caption !== 'string' || args.caption.length > CAPTION_CHARS))
@@ -415,6 +418,38 @@ export function registerMediaTools(scope, { ctx, defineTool, jsonOutput, Harness
       return sent.sent ? { sent: true, ref: row.ref, kind: row.kind, channel: posted.channel } : sent;
     },
   }));
+
+  /** Owner 2026-11-29 (design owner-group-send r3): one file of the OWNER's library into a bound
+   *  group, from an owner turn, only as run_confirmed's call of a confirmed request (the backend's
+   *  post_owner_group_media consumes that confirmation, armed in this turn, for exactly this ref,
+   *  group and caption). The file must be the owner's own (row.audience 'owner': a group's row,
+   *  kept or not, never crosses to another group through this). */
+  async function sendToGroup(args, exec) {
+    const turn = audience();
+    if (turn.kind !== 'owner') return { refused: 'group_param_owner_turn_only', reason: 'a file goes to a group from your owner\'s conversation only; in a group turn send_media answers that group' };
+    if (typeof args.group !== 'string' || !args.group || typeof args.ref !== 'string' || args.url !== undefined)
+      return { refused: 'invalid_request', reason: 'a group send takes ref and group (no url)' };
+    if (typeof args.confirmation_code !== 'string' || !args.confirmation_code)
+      return { refused: 'confirmation_required', reason: 'ask your owner first: request_confirmation({name: "send_media", arguments: {ref, group, caption?}}); after they replied with the code, call run_confirmed with it' };
+    if (args.caption !== undefined && (typeof args.caption !== 'string' || args.caption.length > CAPTION_CHARS))
+      return { refused: 'invalid_request', reason: `caption is text of at most ${CAPTION_CHARS} characters` };
+    if (typeof media.postOwnerGroup !== 'function' || !channels) return { refused: 'channel_no_media' };
+    if (!REF_PATTERN.test(args.ref)) return { refused: 'unknown_ref' };
+    const row = await media.resolve(args.ref);
+    if (!row) return { refused: 'unknown_ref', reason: 'not in the media library (kept 30 days)' };
+    if (row.audience !== 'owner') return { refused: 'not_owner_file', reason: `${args.ref} is not a file of your owner's conversation` };
+    const posted = await media.postOwnerGroup({ turn: turns.open()?.turn, kind: row.kind, group: args.group, ref: row.ref,
+      ...(args.caption ? { caption: args.caption } : {}) }, exec.signal);
+    if (!posted || posted.refused || !posted.group_ref)
+      return { refused: posted?.refused ?? 'not_posted', ...(posted?.reason ? { reason: posted.reason } : {}) };
+    const named = row.source === 'generated' && validDocumentName(row.name, row.ext);
+    const sent = await channels.sendFile(posted.channel, { kind: row.kind, mime: row.mime, path: row.path,
+      name: named ? row.name : `${row.kind}-${row.ref.slice(2, 10)}.${row.ext}`, groupRef: posted.group_ref,
+      ...(posted.caption ? { caption: posted.caption } : {}) });
+    // The receipt the owner reads (design r3 section 4): which confirmation sent what where.
+    return sent.sent ? { sent: true, ref: row.ref, kind: row.kind, group: posted.group, channel: posted.channel, code: posted.code,
+      receipt: `tell your owner in one line: sent by their confirmation ${posted.code} into 「${posted.group}」` } : sent;
+  }
 
   // Step 24.2c (design-steward 7.8.12b): registered whatever the host has; a host without a
   // reader answers pdf_reader_unavailable at call time.

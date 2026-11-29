@@ -78,6 +78,14 @@ TABLES = ("state_steward_confirmations", "state_steward_dashboard_messages")
 # Step 23.1 (director 602 claim 7): run_confirmed's read arms a confirmed record for its turn.
 ARM_COLUMNS = (("armed_turn", "TEXT"), ("armed_at", "TEXT"), ("armed_owner", "INTEGER"))
 
+# Owner 2026-11-29 (design owner-group-send r3 2.1): ONE host tool can be confirmed too - send_media
+# into a bound group from an owner turn. Its records carry this sentinel instead of a connection: no
+# conn_id can be it (sc.CONN_ID starts with a letter and has no underscore), so the gateway's
+# consume never matches one, and only post_owner_group_media (consume_host) takes one.
+HOST_CONN = "_host"
+HOST_TOOLS = ("send_media",)
+HOST_ARGS = ("ref", "group", "caption")
+REF = re.compile(r"m_[0-9a-f]{16}")
 TTL = timedelta(minutes=10)             # to confirm, and from confirming to running
 ARMED = timedelta(minutes=2)            # from run_confirmed's read to the gateway's consumption
 CLOCK_SKEW = timedelta(minutes=2)       # a channel time this far ahead of now still counts
@@ -169,6 +177,18 @@ def confirmation_text(code: str, label: str, raw_name: str, arguments: dict, men
     header = t["confirm_header"].format(code=code, label=_shown(label), tool=_shown(raw_name), at=at,
                                         confirm=t["confirm_phrase"], cancel=t["cancel_phrase"])
     return "\n".join([header, *short, *long, t["confirm_footer"]])
+
+
+def host_confirmation_text(code: str, arguments: dict, file_name: str | None) -> str:
+    """The host tool's text (design owner-group-send r3 2.1), written by code: which file goes
+    to which group, the caption as it will be posted, and the reply phrase."""
+    t = owner_text.texts()
+    lines = [t["confirm_host_header"].format(code=code, group=_shown(arguments["group"]),
+                                             file=_shown(file_name or arguments["ref"]),
+                                             confirm=t["confirm_phrase"], cancel=t["cancel_phrase"])]
+    if arguments.get("caption"):
+        lines.append(t["confirm_long"].format(key="caption", text=_shown(arguments["caption"], keep_newlines=True)))
+    return "\n".join([*lines, t["confirm_footer"]])
 
 
 def _new_code(conn) -> str:
@@ -303,6 +323,8 @@ def consume(conn, connection, raw_name: str, arguments) -> str | None:
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_steward_turn_audience'"
                     ).fetchone() is None:
         return None  # no turn was ever recorded, so none armed a record
+    if connection["conn_id"] == HOST_CONN:  # cannot be (sc.CONN_ID); a host record is consume_host's alone
+        return None
     digest = args_hash(connection["conn_uid"], connection["generation"], raw_name, canonical_arguments(arguments))
     now = _utcnow()
     row = conn.execute("SELECT code FROM state_steward_confirmations WHERE conn_id=? AND raw_name=? AND args_sha256=? "
@@ -315,6 +337,31 @@ def consume(conn, connection, raw_name: str, arguments) -> str | None:
     taken = conn.execute("UPDATE state_steward_confirmations SET status='consumed', consumed_at=? WHERE code=? "
                          "AND status='confirmed'", (_iso(_utcnow()), row["code"])).rowcount
     return row["code"] if taken else None
+
+
+def consume_host(conn, name: str, arguments) -> dict | None:
+    """In post_owner_group_media's write transaction (design owner-group-send r3 2.1): the
+    confirmed host-tool record whose hash equals this call, armed by run_confirmed in the turn
+    recorded now and within ARMED, confirmed within TTL, becomes `consumed` - exactly one row;
+    {code, confirm_message_ref}, else None."""
+    if name not in HOST_TOOLS or not _has_tables(conn):
+        return None
+    _migrate(conn)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_steward_turn_audience'"
+                    ).fetchone() is None:
+        return None
+    digest = args_hash(HOST_CONN, 0, name, canonical_arguments(arguments))
+    now = _utcnow()
+    row = conn.execute("SELECT code, confirm_message_ref FROM state_steward_confirmations WHERE conn_id=? AND raw_name=? "
+                       "AND args_sha256=? AND status='confirmed' AND confirmed_at>=? AND armed_turn IS NOT NULL "
+                       "AND armed_at>=? AND armed_turn=(SELECT turn FROM state_steward_turn_audience WHERE id=1) "
+                       "ORDER BY armed_at DESC LIMIT 1",
+                       (HOST_CONN, name, digest, _iso(now - TTL), _iso(now - ARMED))).fetchone()
+    if row is None:
+        return None
+    taken = conn.execute("UPDATE state_steward_confirmations SET status='consumed', consumed_at=? WHERE code=? "
+                         "AND status='confirmed'", (_iso(now), row["code"])).rowcount
+    return {"code": row["code"], "confirm_message_ref": row["confirm_message_ref"]} if taken == 1 else None
 
 
 def disarm_other_turns(conn, turn: str) -> int:
@@ -371,7 +418,7 @@ class StateStewardConfirmations:
             from core.state_schema_setup import once
             once(store.db, "steward_confirmations", ensure_schema, store.db)
 
-    def create(self, name, arguments, requester_message_id, audience="owner", question_ids=None):
+    def create(self, name, arguments, requester_message_id, audience="owner", question_ids=None, file_name=None):
         """The host's request for one confirmation: {code, text, channel, reply_to_message_id,
         expires_at} (a group's also group_ref and reply_to_ref, its question's channel ref).
         Refused: no_requester, ambiguous_requester, not an allowed outward tool of a connection
@@ -385,6 +432,8 @@ class StateStewardConfirmations:
         from core.state_steward import steward_project
         if audience not in ("owner", "group"):
             raise StateGraphError("invalid_request: audience is owner or group")
+        if name in HOST_TOOLS:
+            return self._create_host(name, arguments, requester_message_id, audience, file_name)
         if not isinstance(name, str) or not name.startswith(sc.PUBLIC_PREFIX):
             raise StateGraphError("not_outward: not a connection tool")
         parts = sc.split_name(name[len(sc.PUBLIC_PREFIX):])
@@ -483,6 +532,58 @@ class StateStewardConfirmations:
                 **({"group_ref": group["group_ref"], "reply_to_ref": reply_to_ref} if group is not None else {}),
                 "reply_to_message_id": requester_message_id, "expires_at": _iso(now + TTL)}
 
+    def _create_host(self, name, arguments, requester_message_id, audience, file_name):
+        """A host tool's confirmation (design owner-group-send r3 2.1): send_media of one owner-
+        library file into a bound group, asked from an OWNER turn by the owner's own message.
+        Its identity is HOST_CONN / generation 0 / the tool name, its arguments exactly {ref,
+        group, caption?}; the text is the host header with the file's name (display only, not
+        hashed). Refused: not_outward (a group turn), invalid_arguments, group_unbound,
+        no_requester, too_many_pending."""
+        from core.state_steward import steward_project
+        if audience != "owner":
+            raise StateGraphError("not_outward: a file goes to a group from your owner's conversation only")
+        if (not isinstance(arguments, dict) or not set(arguments) <= set(HOST_ARGS)
+                or not isinstance(arguments.get("ref"), str) or not REF.fullmatch(arguments["ref"])
+                or not isinstance(arguments.get("group"), str) or not arguments["group"].strip()
+                or len(arguments["group"]) > 120
+                or ("caption" in arguments and (not isinstance(arguments["caption"], str) or len(arguments["caption"]) > 1000))):
+            raise StateGraphError("invalid_arguments: send_media to a group takes ref, group and an optional caption")
+        if file_name is not None and (not isinstance(file_name, str) or len(file_name) > 200):
+            raise StateGraphError("invalid_arguments: file_name is at most 200 characters")
+        canonical = canonical_arguments(arguments)
+        home = steward_project()
+        now = _utcnow()
+        with self.store.transaction(write=True) as conn:
+            self.steward._steward(conn)
+            ensure_tables(conn)
+            from core import state_steward_connections as sc
+            if sc.audience_of(conn) != "owner":
+                raise StateGraphError("ambiguous_requester: this turn is not recorded as the owner's")
+            requester = requester_of(conn, requester_message_id, home)
+            bound = conn.execute("SELECT COUNT(*) FROM state_owner_groups WHERE label=? AND revoked_at IS NULL",
+                                 (arguments["group"],)).fetchone()[0]
+            if bound != 1:
+                raise StateGraphError("group_unbound: no bound group has this name" if bound == 0
+                                      else "group_ambiguous: several bound groups have this name")
+            conn.execute("DELETE FROM state_steward_confirmations WHERE created_at<?", (_iso(now - KEPT),))
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM state_steward_confirmations WHERE status='pending' AND created_at>=? AND channel=? "
+                "AND conversation_ref IS ? AND sender_ref IS ?",
+                (_iso(now - TTL), requester["channel"], requester["conversation_ref"], requester["sender_ref"])
+            ).fetchone()[0]
+            if pending >= PENDING_MAX:
+                raise StateGraphError(f"too_many_pending: at most {PENDING_MAX} confirmations wait for one person")
+            code = _new_code(conn)
+            text = host_confirmation_text(code, arguments, file_name)
+            conn.execute("INSERT INTO state_steward_confirmations(code,conn_id,raw_name,gw_name,args_json,args_sha256,"
+                         "requester_kind,channel,conversation_ref,sender_ref,requester_message_id,audience,message_text,"
+                         "status,created_at,result) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (code, HOST_CONN, name, name, canonical.decode("utf-8"), args_hash(HOST_CONN, 0, name, canonical),
+                          requester["kind"], requester["channel"], requester["conversation_ref"], requester["sender_ref"],
+                          requester_message_id, audience, text, "pending", _iso(now), None))
+        return {"code": code, "status": "pending", "text": text, "channel": requester["channel"],
+                "reply_to_message_id": requester_message_id, "expires_at": _iso(now + TTL)}
+
     def _group_requester(self, conn, message_id, question_ids):
         """(requester, group) of a group turn (7.8.9): the recorded audience is a group bound
         now; every sender of the turn - the record's and the turn's questions' - is ONE
@@ -567,7 +668,8 @@ class StateStewardConfirmations:
             status = "expired"
         if status == "confirmed" and _utcnow() - _parse(row["confirmed_at"]) > TTL:
             status = "expired"
-        return {"code": code, "status": status, "name": sc.public_name(row["conn_id"], row["gw_name"]),
+        return {"code": code, "status": status,
+                "name": row["raw_name"] if row["conn_id"] == HOST_CONN else sc.public_name(row["conn_id"], row["gw_name"]),
                 "arguments": json.loads(row["args_json"]), "created_at": row["created_at"],
                 "confirmed_at": row["confirmed_at"],
                 **({"group": group_label, "confirmed_by": confirmer} if group_label is not None else {})}
@@ -607,4 +709,7 @@ class StateStewardConfirmations:
                                 "FROM state_steward_confirmations "
                                 "WHERE created_at>=? ORDER BY created_at DESC LIMIT 200",
                                 (_iso(_utcnow() - KEPT),)).fetchall()
-        return {"confirmations": [{**dict(r), "result": json.loads(r["result"]) if r["result"] else None} for r in rows]}
+        # A host tool's record (design owner-group-send r3) is marked, never told apart by its conn_id.
+        return {"confirmations": [{**dict(r), "result": json.loads(r["result"]) if r["result"] else None,
+                                   **({"host_tool": True} if r["conn_id"] == HOST_CONN and r["raw_name"] in HOST_TOOLS else {})}
+                                  for r in rows]}

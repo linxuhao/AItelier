@@ -1467,6 +1467,8 @@ class CreateStewardConfirmation(Request):
     audience: str = Field(default="owner", min_length=1, max_length=260)
     question_ids: list[str] | None = Field(default=None, max_length=20, description=(
         "a group turn: every question the turn took (its requester is their one sender)"))
+    file_name: str | None = Field(default=None, max_length=200, description=(
+        "send_media into a group only: the file's name the confirmation text shows (not part of the call)"))
 
 
 class GetStewardConfirmation(Request):
@@ -1567,6 +1569,17 @@ class PostGroupMedia(Project):
     check_only: bool = False
     # Step 24.2d (7.8.12c "九"): a document's title and body, exit-checked with check_only only.
     text: str | None = Field(default=None, max_length=262144)
+
+
+class PostOwnerGroupMedia(Project):
+    # Owner 2026-11-29 (design owner-group-send r3): the HOST's record of one owner-confirmed file
+    # into a bound group, from an owner turn.
+    request_key: str = Field(min_length=1, max_length=320)
+    turn: str = Field(min_length=1, max_length=64)
+    kind: Literal["image", "voice", "file"]
+    group: str = Field(min_length=1, max_length=120)
+    ref: str = Field(min_length=1, max_length=64)
+    caption: str | None = Field(default=None, max_length=1000)
 
 
 class PostGroupReply(Project):
@@ -1875,7 +1888,8 @@ WRITE_REQUESTS = {
     "claim_channel_alert": ClaimChannelAlert, "record_channel_alert": RecordChannelAlert,
     "bind_owner_group": BindOwnerGroup, "relay_group_message": RelayGroupMessage,
     "post_group_reply": PostGroupReply, "set_steward_turn_audience": SetStewardTurnAudience,
-    "post_group_media": PostGroupMedia, "create_group_reminder": CreateGroupReminder,
+    "post_group_media": PostGroupMedia, "post_owner_group_media": PostOwnerGroupMedia,
+    "create_group_reminder": CreateGroupReminder,
     "group_media_notice": GroupMediaNotice, "record_group_media_purge": RecordGroupMediaPurge,
     "expire_group_media": ExpireGroupMedia,
     "note_family_memory": NoteFamilyMemory,
@@ -2279,6 +2293,7 @@ def _handlers(service) -> dict:
         "relay_group_message": service.groups.relay_group_message,
         "post_group_reply": service.groups.post_group_reply,
         "post_group_media": service.groups.post_group_media,
+        "post_owner_group_media": service.groups.post_owner_group_media,
         "group_media_notice": service.groups.group_media_notice,
         "record_group_media_purge": service.groups.record_group_media_purge,
         "expire_group_media": service.groups.expire_group_media,
@@ -2470,6 +2485,9 @@ STEWARD_WRITE_ACTIONS = frozenset({
     # the turn it recorded (budgeted with the confirmations, caption exit-checked); the file
     # itself goes out through the channel, never through State.
     "post_group_media",
+    # Owner 2026-11-29 (design owner-group-send r3): the HOST's record of one owner-confirmed file
+    # into a bound group from an owner turn (confirmation consumed, caption exit-checked).
+    "post_owner_group_media",
     # Step 24.2b (design-steward 7.8.12a "宿主入库"): the HOST's ack of one dashboard upload it
     # fetched with its token and stored (or refused); the store is derived from the token.
     "ack_conversation_upload",

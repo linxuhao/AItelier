@@ -1301,6 +1301,8 @@ export interface StewardConfirmation {
   code: string; conn_id: string; raw_name: string; gw_name: string; requester_kind: 'owner' | 'member';
   channel: string; status: string; created_at: string; confirmed_at: string | null; consumed_at: string | null;
   result: {error?: string} | null; message_text: string;
+  /** Owner 2026-11-29: a host tool's record (send_media into a group), not a connection's. */
+  host_tool?: boolean;
 }
 export function setStewardOAuthClient(connId: string, clientId: string | null, clientSecret: string | null): Promise<unknown> {
   return _put('/api/steward/connections/' + encodeURIComponent(connId) + '/oauth/client',

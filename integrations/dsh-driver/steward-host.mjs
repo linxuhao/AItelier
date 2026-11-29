@@ -1035,6 +1035,11 @@ export function mediaOps({ request, library, gatewayFetch, owner, reader, routeI
     // checkOnly (review F2): the same judgement as a dry run before the file is fetched -
     // {may_post: true} or {refused}; no budget used, no row, nothing recorded for the key.
     // text (step 24.2d, 7.8.12c "九"): a document's title and body, checked with checkOnly only.
+    // Owner 2026-11-29 (design owner-group-send r3): an owner-confirmed file into a bound group,
+    // from an owner turn; the backend consumes the confirmation run_confirmed armed.
+    postOwnerGroup: ({ turn, kind, group, ref, caption }, signal) => request('/api/state/commands/post_owner_group_media', {
+      request_key: `owner-group-media:${turn}:${randomUUID()}`, turn, kind, group, ref, ...(caption ? { caption } : {}) }, signal)
+      .then(r => r?.result ?? r, stateRefusal),
     postGroup: ({ turn, kind, caption, checkOnly, text }, signal) => request('/api/state/commands/post_group_media', {
       request_key: `group-media${checkOnly ? '-check' : ''}:${turn}:${randomUUID()}`, turn, ...(kind ? { kind } : {}),
       ...(caption ? { caption } : {}), ...(checkOnly ? { check_only: true } : {}), ...(checkOnly && typeof text === 'string' ? { text } : {}) }, signal)
@@ -1701,9 +1706,10 @@ export function stateRefusal(error) {
  *  answers under it. */
 export function confirmOps(request, { project, mirror = () => {}, groupSend }) {
   return {
-    create: ({ name, arguments: args, requesterMessageId, audience, questionIds }, signal) =>
+    create: ({ name, arguments: args, requesterMessageId, audience, questionIds, fileName }, signal) =>
       request('/api/state/commands/create_steward_confirmation', { name, arguments: args,
-        requester_message_id: requesterMessageId, audience, ...(questionIds ? { question_ids: questionIds } : {}) }, signal)
+        requester_message_id: requesterMessageId, audience, ...(questionIds ? { question_ids: questionIds } : {}),
+        ...(typeof fileName === 'string' && fileName ? { file_name: fileName.slice(0, 200) } : {}) }, signal)
         .then(r => r?.result ?? r, stateRefusal),
     async deliver({ code, text, replyTo, channel, groupRef, replyToRef }, signal) {
       if (groupRef) {

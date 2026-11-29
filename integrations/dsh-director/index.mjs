@@ -866,7 +866,9 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
       // A group turn's requester is one of its askers (7.8.9): the questions it took, newest last.
       groupQuestions: () => { const turn = groupTurns?.open(); return turn?.audience.kind === 'group' ? [...turn.questions] : undefined; },
       // run_confirmed reads a record for the turn open now (step 23.1, 7.8.9 step 5).
-      currentTurn: () => groupTurns?.open()?.turn });
+      currentTurn: () => groupTurns?.open()?.turn,
+      // Owner 2026-11-29: a group send's confirmation text names the file (display only).
+      fileNameOf: async ref => (mediaHost ? (await mediaHost.resolve(ref))?.name : undefined) });
     // Step 24.1c (design-steward 7.8.10a): the steward reads its connections and proposes
     // changes to them, when the host's catalog provides those operations.
     if (stewardCatalog && catalogHost.manage) registerConnectionTools(scope, { defineTool, jsonOutput,

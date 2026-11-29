@@ -212,12 +212,15 @@ async function ownerMessageById({ request, project, id, signal }) {
 /** A State refusal as a tool answer: the error text, bounded. */
 const refusedBy = error => ({ refused: 'state_refused', reason: String(error?.message ?? error).slice(0, 500) });
 
+/** The owner's bound family groups by name, read now (list_owner_groups; labels only). */
+export const boundGroupNames = (request, signal) => request('/api/state/query/list_owner_groups', {}, signal)
+  .then(r => ((r?.result ?? r)?.groups ?? []).map(g => g.label).filter(Boolean));
+
 /** The snapshot's line naming the owner's bound family groups (step 23.1, review P1): names only.
  *  A read that fails is said - 群名暂不可用 - never dropped as if no group were bound (director
  *  602 defect 4); schedule_set does not rely on this line (group_required names every bound group). */
 export async function boundGroupsSection(request, signal) {
-  const names = await request('/api/state/query/list_owner_groups', {}, signal).then(r => ((r?.result ?? r)?.groups ?? [])
-    .map(g => g.label).filter(Boolean)).catch(() => null);
+  const names = await boundGroupNames(request, signal).catch(() => null);
   if (names === null) return '\n\nYour owner\'s bound family groups (by name): 群名暂不可用 (could not be read just now; a reminder '
     + 'to a group still works - a group_required refusal names the bound groups)';
   return names.length ? '\n\nYour owner\'s bound family groups (by name):\n' + JSON.stringify(names) : '';

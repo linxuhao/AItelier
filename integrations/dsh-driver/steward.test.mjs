@@ -57,8 +57,8 @@ test('the steward is an optional role: loaded from roles.json, absent is fine, i
 test('presented_only: the steward has exactly its presented tools; everything else is refused, however it is called', () => {
   const steward = aitelierRoles(table).steward;
   assert.deepEqual(steward.presented, [...table.steward.presented, 'send_user_message', 'reply_to_director',
-    'schedule_list', 'schedule_set', 'schedule_delete', 'relay_answer'],
-    'the adapter adds only the owner message, the letter reply, the reminders and the answer relay');
+    'schedule_list', 'schedule_set', 'schedule_delete', 'relay_answer', 'groups_list'],
+    'the adapter adds only the owner message, the letter reply, the reminders, the answer relay and the bound groups\' names');
   assert.ok(table.steward.presented.includes('grep_chat_history'), 'the steward recovers exact words after compaction too');
   assert.ok(readFileSync(new URL('../dsh-director/steward.md', import.meta.url), 'utf8').includes('grep_chat_history(pattern) searches your own complete conversation log'),
     'steward.md tells the steward what grep_chat_history searches');

@@ -117,6 +117,19 @@ test('parseBody: links, images, html and code are printed as their text, nothing
   assert.deepEqual(inlineRuns('a * b * c'), [{ text: 'a * b * c' }]);
 });
 
+// 2026-11-29: a steward wrote `n° \*\*\*\*5514` (a masked account number) inside a bold line, and
+// the pdf printed the backslashes and lost the bold.
+test('inlineRuns: \\* is a star and \\\\ a backslash, inside or outside bold; any other backslash is printed', () => {
+  assert.deepEqual(inlineRuns('n° \\*\\*\\*\\*5514'), [{ text: 'n° ****5514' }]);
+  assert.deepEqual(inlineRuns('**Objet : compte n° \\*\\*\\*\\*5514 — départ**'), [{ text: 'Objet : compte n° ****5514 — départ', b: true }]);
+  assert.deepEqual(inlineRuns('C:\\Users\\x'), [{ text: 'C:\\Users\\x' }]);
+  assert.deepEqual(inlineRuns('a \\\\ b *it*'), [{ text: 'a \\ b ' }, { text: 'it', i: true }]);
+  assert.deepEqual(inlineRuns('\\*not italic\\*'), [{ text: '*not italic*' }]);
+  const { blocks } = parseBody('\\* not a list item');
+  assert.deepEqual(blocks, [{ t: 'p', runs: [{ text: '* not a list item' }] }]);
+  assert.equal(shownText(parseBody('n° \\*\\*\\*\\*5514').blocks), 'n° ****5514');
+});
+
 test('parseBody: the bounds, and the same input gives the same blocks', () => {
   assert.equal(parseBody('').refused, 'invalid_request');
   assert.equal(parseBody(42).refused, 'invalid_request');

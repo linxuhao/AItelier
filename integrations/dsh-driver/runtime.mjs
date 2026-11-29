@@ -21,7 +21,7 @@ import { roles as aitelierRoles } from './aitelier-roles.mjs';
 import { autoReplyBody, boundGroupsSection, catalogOps, confirmOps, forwardFinalText, mediaOps, openProposals, openThreads, OwnerQuestionsTimer, OWNER_QUESTION_EVENTS, recordAutoReply, relayAnswer,
   replyToLetter, stateWake, stewardHostTexts, stewardOps, syncConversation, textOf, turnWatcher, unansweredOwnerMessages, withAttachmentLines,
   mediaRootFrom, ingestDashboardAttachments, ingestDirectorAttachments, sendUserMessageTool, uploadBody, mediaLine, wakeMedia, createPdfReader,
-  basicsFlag, ownerLanguageSetting, toSecond, shownWithExcerpt } from './steward-host.mjs';
+  basicsFlag, ownerLanguageSetting, toSecond, shownWithExcerpt, boundGroupNames } from './steward-host.mjs';
 import { createMediaLibrary } from '../dsh-director/lib/media.mjs';
 import { createOfficeRunner } from './office.mjs';
 import { createCalcRunner } from './calc.mjs';
@@ -923,6 +923,13 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
             target: { type: 'string', enum: ['owner', 'family_group'] }, group: { type: 'string' },
             channel: { type: 'string', enum: ['wechat', 'slack'] } }, output: json,
           execute: (args, exec) => setSchedule(toolRequest, args, exec.signal).then(changed),
+        }));
+        // 2026-11-29: the snapshot's group line is as old as the session's last compaction (the
+        // steward told its owner a bound group was not bound); this reads the names now.
+        scope.tools.register(defineTool({ name: 'groups_list',
+          description: 'The family groups bound to you right now, by name (read from State on each call). Answer which groups are bound only from this - never from memory or the context snapshot, which can be days old. A group turn is where you answer and send into a group.',
+          parameters: {}, output: json,
+          execute: (_args, exec) => boundGroupNames(toolRequest, exec.signal).then(groups => ({ groups })),
         }));
         scope.tools.register(defineTool({ name: 'schedule_delete',
           description: 'Delete one reminder (schedule_id with the expected_version schedule_list showed).',

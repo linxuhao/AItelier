@@ -4,7 +4,7 @@
  *  operations map onto the step 23 commands. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { stewardOps, groupOps, publicProjectSummary, listWhoShown, boundGroupsSection } from './steward-host.mjs';
+import { stewardOps, groupOps, publicProjectSummary, listWhoShown, boundGroupsSection, boundGroupNames } from './steward-host.mjs';
 import { readFileSync } from 'node:fs';
 
 function recorder(answers = {}) {
@@ -192,6 +192,21 @@ test('step 23.1 (7.8.9 step 5): run_confirmed\'s read names the turn it runs in'
   await confirmOps(request, { project: 'aitelier-home' }).get('K7Q2A', undefined, {});
   await confirmOps(request, { project: 'aitelier-home' }).get('K7Q2A');
   assert.deepEqual(calls.slice(1).map(c => c.body), [{ code: 'K7Q2A' }, { code: 'K7Q2A' }]);
+});
+
+// 2026-11-29: the steward told its owner 「家」 was not bound - its snapshot predated the group line
+// (the session's last compaction was 11-18). groups_list reads the names now.
+test('groups_list reads the bound groups now, by name only, and is the steward\'s owner-turn tool', async () => {
+  const { request, calls } = recorder({ '/api/state/query/list_owner_groups': { result: { groups: [{ label: 'game legend', group_ref: 'r1' }, { label: '家', group_ref: 'r2' }, { group_ref: 'r3' }] } } });
+  assert.deepEqual(await boundGroupNames(request), ['game legend', '家'], 'labels only; a row with no label is not named');
+  assert.deepEqual(calls.map(c => c.path), ['/api/state/query/list_owner_groups']);
+  await assert.rejects(boundGroupNames(recorder({ '/api/state/query/list_owner_groups': new Error('AItelier: HTTP 503') }).request), /503/,
+    'a failed read is an error, never an empty list');
+  const runtime = readFileSync(new URL('./runtime.mjs', import.meta.url), 'utf8');
+  const description = runtime.match(/name: 'groups_list',\s*description: '((?:[^'\\]|\\.)*)'/)?.[1] ?? '';
+  assert.ok(description.includes('never from memory or the context snapshot'), description);
+  const { GROUP_TOOLS } = await import('../dsh-director/lib/group-turns.mjs');
+  assert.ok(!GROUP_TOOLS.has('groups_list'), 'not a group-turn tool');
 });
 
 test('director 602 defect 4: the snapshot says 群名暂不可用 when the group names cannot be read; schedule_set does not lean on it', async () => {

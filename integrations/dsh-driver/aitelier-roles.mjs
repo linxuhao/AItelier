@@ -36,6 +36,7 @@ export function roles(table) {
     // The steward (plugin step 12) talks to its owner through the same durable message;
     // it gets no State read or write tool (its reads are the portfolio tools).
     // relay_answer (step 22): your owner's chat answer to a pushed question, relayed by code.
+    // groups_list (2026-11-29): the bound groups' names, read now.
     ...(table.steward ? { steward: { ...table.steward, presented: [...table.steward.presented, 'send_user_message', 'reply_to_director',
-      'schedule_list', 'schedule_set', 'schedule_delete', 'relay_answer'] } } : {}) };
+      'schedule_list', 'schedule_set', 'schedule_delete', 'relay_answer', 'groups_list'] } } : {}) };
 }

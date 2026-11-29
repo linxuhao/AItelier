@@ -4,7 +4,7 @@
  *  - parseBody(body): the small markdown subset of a pdf or docx, parsed HERE (never by the
  *    converter's own markdown or html import, which fetches links and images and draws tables
  *    without borders): `#`, `##`, `###` headings; one paragraph per line; `**bold**` and
- *    `*italic*`; `- ` and `1. ` list items (one level); a GFM table (a header row, a `|---|`
+ *    `*italic*` (`\*` a star, `\\` a backslash); `- ` and `1. ` list items (one level); a GFM table (a header row, a `|---|`
  *    row, then rows; at most office_cols columns and office_table_rows rows); `---` a rule; a
  *    line of its own `\pagebreak` a page break; a line starting `-> ` is right-aligned (a
  *    signature, a date). Everything else - links, images, html tags, code - is printed as the
@@ -49,17 +49,25 @@ export function validDocumentName(name, ext) {
     && validTitle(name.slice(0, -(ext.length + 1)));
 }
 
-/** `**bold**` and `*italic*` in one line: runs [{text, b?, i?}]; an unmatched star is text. */
+// A backslash-escaped star or backslash stands for itself (2026-11-29: a steward wrote
+// `n° \*\*\*\*5514` for a masked account number and the file printed the backslashes). While
+// the runs are matched they are these private-use characters, so no star pattern sees them.
+const ESCAPED_STAR = '\uE000', ESCAPED_BACKSLASH = '\uE001';
+const unescape = text => text.replaceAll(ESCAPED_STAR, '*').replaceAll(ESCAPED_BACKSLASH, '\\');
+
+/** `**bold**` and `*italic*` in one line: runs [{text, b?, i?}]; an unmatched star is text, and
+ *  `\*` is a star and `\\` a backslash (any other backslash is printed as it is). */
 export function inlineRuns(line) {
   const runs = [];
   const pattern = /\*\*([^*]+?)\*\*|\*([^*\s][^*]*?)\*/g;
+  const marked = line.replace(/\\([\\*])/g, (_, ch) => (ch === '*' ? ESCAPED_STAR : ESCAPED_BACKSLASH));
   let at = 0;
-  for (const match of line.matchAll(pattern)) {
-    if (match.index > at) runs.push({ text: line.slice(at, match.index) });
-    runs.push(match[1] !== undefined ? { text: match[1], b: true } : { text: match[2], i: true });
+  for (const match of marked.matchAll(pattern)) {
+    if (match.index > at) runs.push({ text: unescape(marked.slice(at, match.index)) });
+    runs.push(match[1] !== undefined ? { text: unescape(match[1]), b: true } : { text: unescape(match[2]), i: true });
     at = match.index + match[0].length;
   }
-  if (at < line.length) runs.push({ text: line.slice(at) });
+  if (at < marked.length) runs.push({ text: unescape(marked.slice(at)) });
   return runs.length ? runs : [{ text: '' }];
 }
 

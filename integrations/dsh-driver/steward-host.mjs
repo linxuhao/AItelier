@@ -1582,14 +1582,69 @@ export function wakeMedia({ library, imageRoute = false, declared = false, attac
   return { line, images };
 }
 
-/** One State batch's wake (plugin step 7; step 24.2): its text - `shown`, the batch with its
- *  attachment lines, when given - and its id, the digest of the batch AS STATE ANSWERED IT.
- *  The id never depends on the lines (a separate read that may fail, and only a host with a
- *  media library adds them), so a replay of the same batch has the same id either way. */
-export function stateWake(result, inbox, shown = result) {
-  const payload = 'AItelier runtime event:\n' + JSON.stringify({ ...result, project_inbox: inbox });
-  const id = 'state:' + createHash('sha256').update(payload).digest('hex').slice(0, 40);
-  return { id, text: shown === result ? payload : 'AItelier runtime event:\n' + JSON.stringify({ ...shown, project_inbox: inbox }) };
+/** An ISO time cut to the second, in UTC (`2026-11-25T11:05:39Z`); anything else as it came. */
+export const toSecond = value => {
+  const ms = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? new Date(Math.floor(ms / 1000) * 1000).toISOString().replace('.000Z', 'Z') : value ?? null;
+};
+
+/** The delivery ids a wake's project inbox digest showed with their excerpt (never one the
+ *  ceiling withheld): the runtime remembers them, and the next digest gives them as identity. */
+export const shownWithExcerpt = digest => (digest?.items ?? [])
+  .filter(item => item.body_excerpt !== undefined && item.delivery_id).map(item => item.delivery_id);
+
+/** One driver_inbox row as a wake shows it (wake slim, 2026-11-28): the row less what only
+ *  restates where it is or a default - target_driver_id (always this driver), delivery_mode,
+ *  message_id unless the owner wrote it (requesterOf answers with it: the reply's reply_to),
+ *  thread_id when it is the message's own id, a null sender_driver_id, kind note, status
+ *  unread, an empty refs_json - and created_at to the second. delivery_id, seq, version,
+ *  sender_kind and project_id (which acknowledge tool settles it) always stay; a field this
+ *  does not know passes through. */
+export function wakeInboxRow(row) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
+  const out = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (key === 'target_driver_id' || key === 'delivery_mode') continue;
+    if (key === 'message_id' && row.sender_kind !== 'user') continue;
+    if (key === 'thread_id' && (value == null || value === row.message_id)) continue;
+    if (key === 'sender_driver_id' && value == null) continue;
+    if (key === 'kind' && value === 'note') continue;
+    if (key === 'status' && value === 'unread') continue;
+    if (key === 'refs_json' && (value == null || value === '' || value === '{}')) continue;
+    out[key] = key === 'created_at' ? toSecond(value) : value;
+  }
+  return out;
+}
+
+/** What a wake shows of one State batch: no cursors (the runtime keeps them), no `timed_out:
+ *  false`, no empty `events`, each driver_inbox row through wakeInboxRow, and the project
+ *  inbox digest only when it lists something. */
+export function wakeView(batch, inbox) {
+  const view = {};
+  for (const [key, value] of Object.entries(batch ?? {})) {
+    if (key === 'next_after' || key === 'next_inbox_after' || key === 'project_inbox') continue;
+    if (key === 'timed_out' && value === false) continue;
+    if (key === 'events' && Array.isArray(value) && !value.length) continue;
+    if (key === 'driver_inbox' && Array.isArray(value)) {
+      if (value.length) view.driver_inbox = value.map(wakeInboxRow);
+      continue;
+    }
+    view[key] = value;
+  }
+  if (inbox?.items?.length) view.project_inbox = inbox;
+  return view;
+}
+
+/** One State batch's wake (plugin step 7; step 24.2): its text - wakeView of `shown`, the
+ *  batch with its attachment lines, when given - and its id, the digest of the batch AS STATE
+ *  ANSWERED IT with `idInbox` (the runtime passes the listed inbox page, before the digest
+ *  that depends on what earlier wakes showed). The id never depends on the lines (a separate
+ *  read that may fail, and only a host with a media library adds them), so a replay of the
+ *  same batch has the same id either way. */
+export function stateWake(result, inbox, shown = result, { idInbox = inbox } = {}) {
+  const prefix = 'AItelier runtime event:\n';
+  const id = 'state:' + createHash('sha256').update(prefix + JSON.stringify({ ...result, project_inbox: idInbox })).digest('hex').slice(0, 40);
+  return { id, text: prefix + JSON.stringify(wakeView(shown, inbox)) };
 }
 
 /** Step 24.1a (design-steward 7.8.8): the line the host writes first into a letter the

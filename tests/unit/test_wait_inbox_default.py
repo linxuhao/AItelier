@@ -95,8 +95,10 @@ async def test_a_caller_that_did_not_ask_is_woken_by_a_new_letter_not_by_old_unr
     idle = await s["bob"].wait_for_state_change("beta", after=after, timeout_seconds=0.3)
     assert idle["timed_out"] is True and [m["subject"] for m in idle["driver_inbox"]] == ["letter 0", "letter 1"]
     # A letter that arrives during the wait ends it, and the answer holds the pending ones too.
-    waiting = asyncio.create_task(s["bob"].wait_for_state_change("beta", after=after, timeout_seconds=5))
-    await asyncio.sleep(0.05)
+    waiting = asyncio.create_task(s["bob"].wait_for_state_change("beta", after=after, timeout_seconds=10))
+    # The boundary is the wait's first read of the inbox: give it time to make that read first
+    # (under load 0.05 s was not always enough, and the letter then counted as already there).
+    await asyncio.sleep(1.0)
     letters(s, 1, start=2)
     woke = await waiting
     assert woke["timed_out"] is False
@@ -126,3 +128,19 @@ def test_a_defaulted_inbox_that_cannot_be_read_never_fails_the_wait_but_an_asked
     assert "driver_inbox" not in result
     with pytest.raises(Exception, match="not_inbox_recipient"):
         asyncio.run(ghost.wait_for_state_change("beta", after=0, include_driver_inbox=True, timeout_seconds=0))
+
+
+def test_a_caller_that_did_not_ask_gets_a_short_page_and_the_count(peers):
+    """Platform director 199: a bare wait carried the newest 100 unread, whole, at 216 KB on every
+    return. The ride-along page is RIDE_ALONG long and says how many are unread in all."""
+    from core.state_changes import RIDE_ALONG
+    _, s = peers
+    letters(s, 8)
+    bare = wait(s["bob"])
+    assert [m["subject"] for m in bare["driver_inbox"]] == [f"letter {n}" for n in range(8 - RIDE_ALONG, 8)]
+    assert bare["driver_inbox_unread"] == 8
+    # A caller that asked (or holds a cursor) gets its page as before, and no count.
+    asked = wait(s["bob"], include_driver_inbox=True)
+    assert len(asked["driver_inbox"]) == 8 and "driver_inbox_unread" not in asked
+    forward = wait(s["bob"], inbox_after=2)
+    assert len(forward["driver_inbox"]) == 6 and "driver_inbox_unread" not in forward

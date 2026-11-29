@@ -95,8 +95,10 @@ async def test_a_caller_that_did_not_ask_is_woken_by_a_new_letter_not_by_old_unr
     idle = await s["bob"].wait_for_state_change("beta", after=after, timeout_seconds=0.3)
     assert idle["timed_out"] is True and [m["subject"] for m in idle["driver_inbox"]] == ["letter 0", "letter 1"]
     # A letter that arrives during the wait ends it, and the answer holds the pending ones too.
-    waiting = asyncio.create_task(s["bob"].wait_for_state_change("beta", after=after, timeout_seconds=5))
-    await asyncio.sleep(0.05)
+    waiting = asyncio.create_task(s["bob"].wait_for_state_change("beta", after=after, timeout_seconds=10))
+    # The boundary is the wait's first read of the inbox: give it time to make that read first
+    # (under load 0.05 s was not always enough, and the letter then counted as already there).
+    await asyncio.sleep(1.0)
     letters(s, 1, start=2)
     woke = await waiting
     assert woke["timed_out"] is False

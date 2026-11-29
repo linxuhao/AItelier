@@ -74,10 +74,10 @@ const EN_PASSAGES = OWNER_TEXTS.en.stewardPrompt;
 const ALL = new Set(STEWARD_PROMPT_FEATURES);
 const sha = text => createHash('sha256').update(text, 'utf8').digest('hex');
 
-test('composed, every feature: zh is steward.md as at a4e5d9d6bc byte for byte; en is the language swap alone', () => {
+test('composed, every feature: zh is steward.md as at 5f2073062c byte for byte; en is the language swap alone', () => {
   const zh = stewardPromptFor(md, { features: ALL, language: 'zh' });
   assert.equal(zh, md);
-  assert.equal(sha(zh), '473efd3bf3e51b07642f874e5cc58fe8fdfd4e449372e8af49679bd928795ca7', 'steward.md as at a4e5d9d6bc');
+  assert.equal(sha(zh), '569fd40852b2198b53ca2e2242e4fcdaa47066bf36f5ff6dd2f367f5c36e4469', 'steward.md as at 5f2073062c');
   const en = stewardPromptFor(md, { features: ALL, language: 'en' });
   assert.equal(en, stewardPromptInLanguage(md, 'en'));
   assert.equal(stewardPromptFor(md, { features: ALL }), en, 'no language: English');

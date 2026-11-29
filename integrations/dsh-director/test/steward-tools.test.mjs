@@ -233,8 +233,12 @@ test('24.2b send_media, owner turn: one host.media.sendToOwner with the ref, the
   const bare = sendMediaWorld({ requester: 'dash-1', channels: null });
   assert.equal((await bare.run({ ref: REF })).sent, true);
   assert.deepEqual(bare.calls.owner, [{ ref: REF, replyTo: 'dash-1' }], 'no caption: none sent');
-  // The model cannot name where it goes: no such parameter.
-  assert.deepEqual(Object.keys(dashboard.tools.get('send_media').parameters), ['ref', 'url', 'caption']);
+  // The model cannot name where it goes on its own: the one destination parameter, group (owner
+  // 2026-11-29, design owner-group-send r3), runs only as run_confirmed's call with the code the
+  // owner confirmed - without it send_media answers confirmation_required (test/media.test.mjs).
+  assert.deepEqual(Object.keys(dashboard.tools.get('send_media').parameters), ['ref', 'url', 'caption', 'group', 'confirmation_code']);
+  assert.equal((await dashboard.run({ ref: REF, group: '家' })).refused, 'confirmation_required');
+  assert.equal(dashboard.calls.owner.length, 1, 'nothing more went anywhere');
   assert.doesNotMatch(dashboard.tools.get('send_media').description, /Not on the dashboard/);
 });
 

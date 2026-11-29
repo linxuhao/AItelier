@@ -335,7 +335,7 @@ class StateService:
     async def wait_for_state_change(self, project_id, after=0, node_keys=None, attempt_ids=None,
                                     note_after_revision=None, filter_mode="all", actionable_only=True,
                                     timeout_seconds=30.0, limit=100, return_when_idle=False,
-                                    include_lease_events=True, include_driver_inbox=False, inbox_after=0):
+                                    include_lease_events=True, include_driver_inbox=None, inbox_after=0):
         from core.state_changes import wait_for_state_change
         if note_after_revision is not None:
             from core.state_driver_notes import NOTE_AFTER_REVISION_RETIRED

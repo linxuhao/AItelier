@@ -13,15 +13,20 @@ async def test_combined_500_pages_keep_each_recipient_cursor(peers):
     for i in range(205):
         ada.driver_inbox.send_driver_message("page"+str(i),"row"+str(i),"",target_driver_id="bob")
     ada.driver_inbox.send_driver_message("other","foreign","",target_driver_id="carol")
-    seen=[]; after=0
-    for count in [100,100,5]:
+    # No cursor yet (owner 2026-11-29): the NEWEST unread page, oldest first, and the cursor at the head.
+    first=await bob.wait_for_state_change("beta",after=cursor,inbox_after=0,
+          include_driver_inbox=True,limit=500,timeout_seconds=0)
+    assert [row["seq"] for row in first["driver_inbox"]]==list(range(106,206)) and first["next_inbox_after"]==205
+    # A cursor reads forward page by page, each recipient's own.
+    seen=[]; after=1
+    for count in [100,100,4]:
         result=await bob.wait_for_state_change("beta",after=cursor,inbox_after=after,
               include_driver_inbox=True,limit=500,timeout_seconds=0)
         assert result["next_after"]==cursor
         assert len(result["driver_inbox"])==count
         seen += [row["seq"] for row in result["driver_inbox"]]
         after=result["next_inbox_after"]
-    assert seen==list(range(1,206)) and after==205
+    assert seen==list(range(2,206)) and after==205
     empty=await bob.wait_for_state_change("beta",after=cursor,inbox_after=after,
           include_driver_inbox=True,limit=500,timeout_seconds=0)
     assert empty["driver_inbox"]==[] and empty["next_inbox_after"]==205

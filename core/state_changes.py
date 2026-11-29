@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
 from contextlib import contextmanager
 
@@ -90,10 +91,23 @@ def scan(store, project_id, after, node_keys, attempt_ids, note_after_revision,
     return events, cursor
 
 
+def _wait_inbox(service, inbox_after, limit):
+    """The private inbox part of one wait (owner 2026-11-29): UNREAD deliveries only - one already
+    acknowledged or resolved is never handed back as news - and, for a caller with no cursor yet
+    (inbox_after 0), the NEWEST `limit` of them rather than the oldest, returned oldest first, with
+    the cursor at the head of the inbox so the next wait answers only what arrives after it. A caller
+    with a cursor reads forward from it as before (ascending, so a burst is caught up page by page),
+    the cursor moving past read rows too."""
+    page = service.driver_inbox.list_driver_messages(None, inbox_after, limit, newest=inbox_after == 0, statuses=["unread"])
+    if inbox_after == 0:
+        page = {**page, "messages": list(reversed(page["messages"]))}
+    return page
+
+
 async def wait_for_state_change(service, project_id, after=0, node_keys=None, attempt_ids=None,
                                 note_after_revision=None, filter_mode="all", actionable_only=True,
                                 timeout_seconds=30.0, limit=100, return_when_idle=False,
-                                include_lease_events=True, include_driver_inbox=False, inbox_after=0):
+                                include_lease_events=True, include_driver_inbox=None, inbox_after=0):
     # A driver blocked here is present (presence v2 wait marker, kept in the
     # database): online, and its offline declaration ends.
     from core import driver_presence
@@ -109,10 +123,10 @@ async def wait_for_state_change(service, project_id, after=0, node_keys=None, at
 async def _wait_for_state_change(service, project_id, after=0, node_keys=None, attempt_ids=None,
                                  note_after_revision=None, filter_mode="all", actionable_only=True,
                                  timeout_seconds=30.0, limit=100, return_when_idle=False,
-                                 include_lease_events=True, include_driver_inbox=False, inbox_after=0):
+                                 include_lease_events=True, include_driver_inbox=None, inbox_after=0):
     # Service callers receive the same strict contract as REST/MCP callers.
     from core.state_commands import WaitForStateChange
-    from core.state_graph import key
+    from core.state_graph import StateGraphError, key
     args = WaitForStateChange(project_id=project_id, after=after, node_keys=node_keys,
         attempt_ids=attempt_ids, note_after_revision=note_after_revision, filter_mode=filter_mode,
         actionable_only=actionable_only, timeout_seconds=timeout_seconds,
@@ -121,6 +135,16 @@ async def _wait_for_state_change(service, project_id, after=0, node_keys=None, a
     key(project_id, "project_id")
     for value in (node_keys or []) + (attempt_ids or []):
         key(value)
+    # Owner 2026-11-29: the private inbox is on by default - for a caller that has one (a driver
+    # identity); an owner, admin or external caller without one waits as before, unrefused.
+    defaulted = include_driver_inbox is None
+    initial_inbox_after, wake_floor = inbox_after, None
+    if defaulted:
+        # Never the shared public reader identity (every external token waits as it): its inbox is
+        # nobody's own, and a default must not start handing it out (platform director 193).
+        from core.drivers import PUBLIC_DRIVER_ID
+        driver_id = getattr(service, "driver_id", None)
+        include_driver_inbox = bool(driver_id) and driver_id != PUBLIC_DRIVER_ID
     loop = asyncio.get_running_loop()
     deadline = loop.time() + args.timeout_seconds
     cursor = after
@@ -141,9 +165,25 @@ async def _wait_for_state_change(service, project_id, after=0, node_keys=None, a
                 note_after_revision, filter_mode, actionable_only, limit, include_lease_events)
             inbox = None
             if include_driver_inbox:
-                inbox = await asyncio.to_thread(service.driver_inbox.list_driver_messages, None, inbox_after, min(limit, 100))
-                inbox_after = inbox["next_after"]
-            if events or (inbox and inbox["messages"]):
+                try:
+                    inbox = await asyncio.to_thread(_wait_inbox, service, 0 if wake_floor is not None else inbox_after, min(limit, 100))
+                except (StateGraphError, sqlite3.OperationalError):
+                    # A defaulted inbox never fails a wait: a caller that cannot read one (not an
+                    # active recipient, or a store without the driver registry) waits as before.
+                    if not defaulted:
+                        raise
+                    include_driver_inbox, inbox = False, None
+                else:
+                    inbox_after = inbox["next_after"]
+                    # A caller that did not ask for the inbox and holds no cursor (it never sends
+                    # inbox_after back) is woken only by a letter that arrives during this wait:
+                    # what was already unread rides along in the answer but does not end the wait,
+                    # or every wait of such a caller would return at once until it read them all.
+                    if wake_floor is None and defaulted and initial_inbox_after == 0:
+                        wake_floor = inbox["next_after"]
+            inbox_wakes = bool(inbox and inbox["messages"]) and (
+                wake_floor is None or any(m["seq"] > wake_floor for m in inbox["messages"]))
+            if events or inbox_wakes:
                 return {"events": events, "next_after": cursor, **({"next_inbox_after": inbox_after, "driver_inbox": inbox["messages"]} if include_driver_inbox else {}), "timed_out": False}
             recovery_ok = True
             if timeout_seconds > 0 and (service.sf is not None or service.runtime_factory is not None):

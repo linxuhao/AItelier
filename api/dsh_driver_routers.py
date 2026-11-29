@@ -243,7 +243,10 @@ async def staged_upload(project_id: str, upload_id: str, service=Depends(get_ser
                 yield data
 
     return StreamingResponse(chunks(), media_type=mime, headers={
-        "Content-Length": str(size), "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+        "Content-Length": str(size), "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+        # As in conversation_media below: a host takes the *staged bytes*, and the length is
+        # the file's own, so compression must not re-encode them or drop Content-Length.
+        "Content-Encoding": "identity"})
 
 
 @router.get("/{project_id}/conversation/media/{media_id}", dependencies=[Depends(authz.require_reader)])
@@ -279,6 +282,11 @@ async def conversation_media(project_id: str, media_id: str, service=Depends(get
     return StreamingResponse(chunks(), media_type=mime, headers={
         "Content-Length": str(size), "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+        # Load-bearing: these are the stored bytes, and the length above is the file's own.
+        # Compressing a stream drops Content-Length and re-encodes the file (a PDF gains
+        # nothing), so this route marks itself already-in-transfer-form: GZipMiddleware skips
+        # any response that carries a content-encoding, and `identity` is exactly "as stored".
+        "Content-Encoding": "identity",
         "Cache-Control": "private",
         "Content-Disposition": "inline" if kind in ("image", "voice") else "attachment"})
 

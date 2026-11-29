@@ -131,6 +131,11 @@ def test_a_project_reader_gets_the_bytes_with_each_header(world, client, media_r
     assert r.headers["cache-control"] == "private"
     assert r.headers["content-disposition"] == disposition
     assert r.headers["content-length"] == str(len(body))
+    # A stored download is served as stored: the length above is the FILE's own, so the
+    # transport must not re-encode it. The route says so with `identity`; the pdf arm is the
+    # one Starlette's own exclusion list does not cover, so deleting that marker (or the
+    # marker on the staged-upload route) turns this arm into gzip + no content-length.
+    assert r.headers["content-encoding"] == "identity"
 
 
 def test_the_library_mime_is_the_one_served(world, client, media_root):

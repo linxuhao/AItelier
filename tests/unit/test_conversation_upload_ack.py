@@ -56,6 +56,23 @@ def ack(client, token, upload_id, project="alpha", **outcome):
                        headers=token_headers(token))
 
 
+PAPER = b"%PDF-1.7\n" + b"staged bytes no gzip exclusion covers" * 40
+
+
+def test_the_target_gets_a_stored_pdf_with_its_own_length(world, client):
+    """`application/pdf` is outside Starlette's built-in gzip exclusion list, so this is the arm
+    that witnesses the route's own `identity` marker: without it the stream is gzipped and
+    `content-length` (the file's length, which this route promises) disappears."""
+    upload_id = uploaded(client, body=PAPER)
+    send(client, [upload_id])
+    r = fetch(client, world.tokens["director"], upload_id)
+    assert r.status_code == 200, r.text
+    assert r.content == PAPER
+    assert r.headers["content-type"] == "application/pdf"
+    assert r.headers["content-encoding"] == "identity"
+    assert r.headers["content-length"] == str(len(PAPER))
+
+
 def row(world, upload_id):
     return next(r for r in rows(world) if r["upload_id"] == upload_id)
 

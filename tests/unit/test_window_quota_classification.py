@@ -48,10 +48,11 @@ def clear_hold(monkeypatch):
     monkeypatch.setattr(sched, "_QUOTA_HOLD_REASON", "")
 
 
-@pytest.mark.parametrize("message", [OLLAMA, WEEKLY_SYNTHETIC, OLLAMA_WEEKLY],
-                         ids=["observed-ollama", "synthetic-weekly", "observed-ollama-weekly"])
+@pytest.mark.parametrize("message", [OLLAMA, WEEKLY_SYNTHETIC, OLLAMA_WEEKLY, "OPENCODE_GO_WEEKLY"],
+                         ids=["observed-ollama", "synthetic-weekly", "observed-ollama-weekly", "observed-opencode-go-weekly"])
 def test_first_window_error_fails_over_and_next_gateway_skips(wiring, monkeypatch, message):
     calls = []
+    message = OPENCODE_GO_WEEKLY if message == "OPENCODE_GO_WEEKLY" else message  # defined below
 
     def wire(**kwargs):
         calls.append(kwargs.get("api_key"))
@@ -64,8 +65,12 @@ def test_first_window_error_fails_over_and_next_gateway_skips(wiring, monkeypatc
     g.generate_native([{"role": "user", "content": "hi"}])
     assert calls == ["alpha-secret", "beta-secret"]
     assert g.active_model == "beta/m-1"
-    assert quota_reset_at(message) is None
-    assert endpoint_cooldowns() == {"alpha/m-1": pytest.approx(time.time() + 300, abs=5)}
+    if message == OPENCODE_GO_WEEKLY:
+        # It states its reset relative to now: parked until then, not for the fixed 300 s hold.
+        assert endpoint_cooldowns() == {"alpha/m-1": pytest.approx(time.time() + 4 * 3600 + 49 * 60, abs=5)}
+    else:
+        assert quota_reset_at(message) is None
+        assert endpoint_cooldowns() == {"alpha/m-1": pytest.approx(time.time() + 300, abs=5)}
     assert gw(wiring, "model_a").active_model == "beta/m-1"
 
 
@@ -140,3 +145,22 @@ async def test_actual_scheduler_error_path_holds_only_spent_windows(tmp_path, mo
     assert sf.get_run(run)["status"] == "running"
     rows = sf.trace_query(run, "SELECT status, retry_count FROM skillflow_steps WHERE run_id = ?", (run,))
     assert [tuple(row) for row in rows] == [("pending", 1)]
+
+
+# Observed 2026-11-29 (HTTP 429, GoUsageLimitError), as LiteLLM wraps it. Missed, it read as
+# burst throttling: every director and the steward failed from 18:05Z with the paid fallback
+# at the end of the steward's route never reached.
+OPENCODE_GO_WEEKLY = ("OpenAIException - OpenCode Go usage limit reached (weekly, resets in 4h 49m). "
+                      "To keep going now, turn on Extra Usage or upgrade to Go Plus at "
+                      "https://opencode.ai/console/org_x/go.")
+
+
+def test_opencode_go_weekly_limit_is_a_spent_window_parked_until_its_stated_reset():
+    err = rate_error(OPENCODE_GO_WEEKLY)
+    assert is_quota_exhausted(err)
+    reset = quota_reset_at(err)
+    left = reset.timestamp() - time.time()
+    assert 4 * 3600 + 48 * 60 <= left <= 4 * 3600 + 50 * 60, left
+    # A burst that only says when a per-minute window resets is still a burst.
+    assert not is_quota_exhausted(rate_error("Rate limit reached; resets in 20s"))
+    assert not is_quota_exhausted(rate_error("usage limit reached for this minute"))

@@ -34,7 +34,15 @@ _SPENT_WINDOW_RE = re.compile(
     # Ollama names the account: "you (linxuhao84) have reached your weekly
     # usage limit" (observed 2026-11-07), hence the optional parenthetical.
     r"\byou (?:\([^)]{1,64}\) )?(?:have )?(?:reached|exceeded) your (?:\w+ )?"
-    r"(?:\d+[- ]?hours?|hourly|daily|weekly|monthly)\s+(?:usage\s+)?limit\b")
+    r"(?:\d+[- ]?hours?|hourly|daily|weekly|monthly)\s+(?:usage\s+)?limit\b"
+    # OpenCode Go names the window in parentheses (observed 2026-11-29, HTTP 429
+    # GoUsageLimitError): "OpenCode Go usage limit reached (weekly, resets in 4h 49m)".
+    # Missed, it read as burst throttling: retried in place, never parked, and the
+    # step failed before the route's paid fallback was reached.
+    r"|\busage limit reached \((?:\d+[- ]?hours?|hourly|daily|weekly|monthly)\b")
+
+# A reset stated relative to now, as OpenCode Go does: "resets in 4h 49m", "resets in 37m".
+_QUOTA_RESET_IN_RE = re.compile(r"resets?\s+in\s+(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\b)?")
 
 # Observed Anthropic HTTP 400 wording (see `is_spend_limit_refusal`).
 _SPEND_LIMIT_RE = re.compile(r"\byou have reached your specified api usage limits?\b")
@@ -97,6 +105,10 @@ def quota_reset_at(err) -> "datetime.datetime | None":
     from datetime import datetime, timedelta, timezone
     text = str(err)
     m = _QUOTA_RESET_RE.search(text)
+    rel = None if m else _QUOTA_RESET_IN_RE.search(text)
+    if rel and any(rel.groups()):
+        days, hours, minutes = (int(g) if g else 0 for g in rel.groups())
+        return datetime.now(timezone.utc) + timedelta(days=days, hours=hours, minutes=minutes)
     if not m:
         # Anthropic spend limit: "You will regain access on 2026-11-01 at
         # 00:00 UTC." Only an explicitly stated UTC instant is parsed.

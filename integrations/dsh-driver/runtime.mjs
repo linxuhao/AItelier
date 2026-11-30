@@ -889,7 +889,7 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
         .map(n => 'mcp__aitelier__' + n).filter(n => scope.tools.get(n));
       if (hidden.length) scope.tools.restrict({ deny: hidden });
       if (!steward) scope.tools.register(defineTool({ name: 'state_read',
-        description: 'Query State. Use state_graph_help for action schemas. Current project_id is supplied when omitted. Runtime delivers event notifications automatically.',
+        description: 'Query State. This tool dispatches only the actions registered as State reads; anything else is refused. For the action names and their argument schemas call the MCP tool state_graph_help (call_tool name "mcp__aitelier__state_graph_help"), not this tool. Current project_id is supplied when omitted. Runtime delivers event notifications automatically.',
         parameters: { action: { type: 'string', required: true }, arguments: { type: 'object', additionalProperties: true } },
         output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         async execute(args, exec) {

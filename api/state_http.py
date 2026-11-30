@@ -462,8 +462,13 @@ def create_state_router(service_dependency, access_dependency, read_dependency=N
     _declare(router.get("/attempts/{attempt_id}")(attempt), "read", "get_attempt")
 
     async def query(action: str, arguments: dict, service=Depends(service_dependency)):
+        # DERIVED from READ_REQUESTS at call time, never typed out: a hand-typed copy drifts from the
+        # registry (iss-7118494f06d642fd; same principle as state_graph_tools.py's state_graph_read description).
         if action not in READ_REQUESTS:
-            raise HTTPException(422, "unknown or mutating query")
+            raise HTTPException(422, (
+                f"unknown or mutating query: {action!r} is not a registered read action. "
+                f"Read actions ({len(READ_REQUESTS)}): {', '.join(sorted(READ_REQUESTS))}. "
+                "Their argument schemas are documented by the MCP tool state_graph_help."))
         try:
             result = await to_thread.run_sync(partial(_call, service, action, arguments))
             return await result if inspect.isawaitable(result) else result

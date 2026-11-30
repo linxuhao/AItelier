@@ -35,6 +35,7 @@ The plugin's own tests of the same pieces are integrations/dsh-driver/runtime.gr
 integrations/dsh-director/test/group-turns.test.mjs."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -258,7 +259,16 @@ export function apply(ctx) {
 
 class Recorder:
     """The recording layer between the adapter and the backend: path, X-AItelier-Read-As,
-    request body, status and the answer's bytes of every HTTP request. It never changes one."""
+    request body, status, the content-encoding the answer travelled in, and the answer a CLIENT
+    would read - the body is decoded here, never on the wire.
+
+    Decoding is deliberate: api/main.py's GZipMiddleware sees every response as a STREAM,
+    because the write gate it wraps is a BaseHTTPMiddleware, and Starlette's small-body
+    passthrough only fires for a non-streaming one - so even a 52-byte 403 arrives gzipped for
+    a client that sends Accept-Encoding. A recorder that kept wire bytes would then be
+    comparing a transfer encoding with an answer: the anonymous-equality assertion below is
+    about the answer. The encoding itself is kept in `content_encoding`, so nothing the wire
+    did is lost."""
 
     def __init__(self, app):
         self.app, self.calls = app, []
@@ -267,7 +277,8 @@ class Recorder:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
-        body, answer = bytearray(), {"status": None, "bytes": bytearray()}
+        body = bytearray()
+        answer = {"status": None, "bytes": bytearray(), "content_encoding": ""}
 
         async def recv():
             message = await receive()
@@ -278,6 +289,9 @@ class Recorder:
         async def snd(message):
             if message["type"] == "http.response.start":
                 answer["status"] = message["status"]
+                for key, value in message.get("headers") or ():
+                    if key.lower() == b"content-encoding":
+                        answer["content_encoding"] = value.decode("latin-1")
             elif message["type"] == "http.response.body":
                 answer["bytes"].extend(message.get("body", b""))
             await send(message)
@@ -287,7 +301,20 @@ class Recorder:
         finally:
             self.calls.append({"path": scope["path"], "read_as": headers.get("x-aitelier-read-as"),
                                "token": "x-aitelier-driver-token" in headers, "body": bytes(body),
-                               "status": answer["status"], "answer": bytes(answer["bytes"])})
+                               "status": answer["status"],
+                               "content_encoding": answer["content_encoding"],
+                               "answer": self._decoded(answer)})
+
+    @staticmethod
+    def _decoded(answer):
+        """The answer a client reads: gunzipped when it said gzip, the bytes otherwise."""
+        raw = bytes(answer["bytes"])
+        if answer["content_encoding"].strip().lower() not in ("gzip", "x-gzip"):
+            return raw
+        try:
+            return gzip.decompress(raw)
+        except (OSError, EOFError):  # a truncated or empty body stays exactly as it arrived
+            return raw
 
 
 @pytest.fixture

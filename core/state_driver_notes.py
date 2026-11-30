@@ -659,16 +659,23 @@ class StateDriverNotes:
 
     @writer_only_read("driver_note_index")
     def entry_index(self, project_id: str, include_delisted: bool = False,
-                    limit: int = 100, include_superseded: bool = False) -> dict:
+                    limit: int = 100, include_superseded: bool = False,
+                    force: str | None = None) -> dict:
         project_id = key(project_id, "project_id")
         if type(limit) is not int or not 1 <= limit <= MAX_INDEX_LIMIT:
             raise StateGraphError(f"limit must be an integer between 1 and {MAX_INDEX_LIMIT}")
+        if force not in (None, "in_force", "informational"):
+            raise StateGraphError("force must be in_force or informational")
         clause = self._visible(include_superseded, include_delisted)
+        args: tuple = (project_id,)
+        if force is not None:
+            clause += " AND force=?"
+            args += (force,)
         with self._transaction(notebook=project_id) as conn:
             self._entity(conn, project_id)
             rows = self._execute(conn, 
                 "SELECT * FROM state_driver_note_entries WHERE project_id=?" + clause +
-                " ORDER BY created_at, entry_id LIMIT ?", (project_id, limit + 1)).fetchall()
+                " ORDER BY created_at, entry_id LIMIT ?", args + (limit + 1,)).fetchall()
             counts = self._counts(conn, project_id)
         return {"project_id": project_id, **counts,
                 "index_count": len(rows[:limit]), "truncated": len(rows) > limit,

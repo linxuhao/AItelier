@@ -253,6 +253,14 @@ async def test_real_http_context_is_own_private_scope_and_compact_payload_is_min
             assert "live State" in body["nodes_omitted"]["statement"]
             assert "Project standing rule" in json.dumps(body["project_note"])
             assert "Private standing rule" in json.dumps(body["private_note"])
+            # The snapshot form (snapshot-slim): rules as {id, line} under one prefix,
+            # informational as a count plus the newest; never the read answer's index.
+            assert "index" not in body["project_note"] and "index" not in body["private_note"]
+            assert body["project_note"]["address_prefix"] == "note://alpha/"
+            assert body["project_note"]["rules"][0]["line"] == "Project standing rule"
+            assert body["private_note"]["address_prefix"] == f"dnote://{driver_id}/"
+            assert body["private_note"]["informational_count"] == 1
+            assert body["private_note"]["informational_newest"][0]["line"] == "Private standing rule"
             assert "fetchable by address" not in json.dumps(body)
             assert "grep_chat_history" in body["runtime_skill"]
             assert client.post("/api/dsh-drivers/alpha/heartbeat").status_code == 200

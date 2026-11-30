@@ -19,6 +19,7 @@ from core.dsh_driver import DshDrivers, completion_route, input_measured, route_
 from core.state_commands import ProjectPrivate, execute
 from core.state_graph import CLOSED_STATUSES, StateGraphError, StateNotFound, StateWriteBusy
 from core.state_driver_guide import STATE_DRIVER_GUIDE_INDEX
+from core.state_driver_index import snapshot_notebook
 
 router = APIRouter(prefix="/api/dsh-drivers", tags=["DSH drivers"])
 
@@ -347,8 +348,13 @@ async def owned_off_loop(project_id, request, runtime):
 def context(project_id: str, request: Request, runtime=Depends(manager), service=Depends(get_service)):
     row = owned(project_id, request, runtime)
     graph = execute(service, "project_overview", {"project_id": project_id})
-    project_note = execute(service, "get_driver_note", {"project_id": project_id})
-    private_note = execute(service, "get_driver_note", {"driver_id": row["driver_id"]})
+    # The notebooks in their snapshot form (snapshot_notebook): every rule, the
+    # newest informational lines and where the rest are. On 2026-11-29 the full
+    # read answer was 98.5% of the platform director's 288,535-character snapshot.
+    project_note = snapshot_notebook(execute(service, "get_driver_note", {"project_id": project_id}),
+                                     f"note://{project_id}/")
+    private_note = snapshot_notebook(execute(service, "get_driver_note", {"driver_id": row["driver_id"]}),
+                                     f"dnote://{row['driver_id']}/")
     # VERIFIED nodes are closed history nobody acts on: they stay in live State
     # and the snapshot only counts them. Everything else is listed with its status.
     open_nodes = [n for n in graph["nodes"] if n["status"] != "VERIFIED"]

@@ -234,6 +234,8 @@ def snapshot_notebook(note: dict, address_prefix: str) -> dict:
     out = {k: v for k, v in note.items() if k != "index"}
     out["address_prefix"] = address_prefix
     out["rules"] = [pick(r) for r in rows if r["force"] == "in_force"]
+    # The size of what the rules cost in every snapshot, from the very lines listed (rule-review).
+    out["rules_chars"] = sum(len(r["line"]) for r in out["rules"])
     out["informational_count"] = len(informational)
     if informational:
         out["informational_newest"] = [pick(r) for r in informational[-INFORMATIONAL_NEWEST:]]

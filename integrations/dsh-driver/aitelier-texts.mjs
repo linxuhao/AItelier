@@ -51,6 +51,8 @@ export const texts = Object.freeze({
   workersResumed: 'AItelier workers resumed after a restart:\n',
   wakesOn: ['State event', 'inbox message', 'owner message', 'child message', 'wake_after_minutes running out'],
   triageNote: 'These open issues have no work item and no DAG node left to do (none, or only VERIFIED or SUPERSEDED ones), so nothing else brings them back. Before you sleep again, triage each one you can decide now: resolve_issue (fixed, duplicate, moot, rejected or observed, naming the State record that took it), start_issue_work, or a node that takes it (both are refused while the project\'s node budget is full). Closing one is a claim too: close only what you measured or already ruled on. Leave one you cannot decide yet; the next sleep names others. A decision only your user can make is an open question, not an open issue.',
+  ruleReviewNote: 'These are standing rules (force in_force) you have gone longest without being shown; every one is re-sent whole in each snapshot. For each you can decide now: still in force, leave it; replaced by a newer rule, supersede_driver_note_entry with that one; reading it can no longer change any decision, delist_driver_note_entry (its body stays readable at its address). Retire only what you know is obsolete; a rule that records your user\'s ruling stays until your user changes it. Leave one you cannot decide yet; the next review names others.',
+  ruleReviewHeading: '\n\nStanding rules to review:\n',
   tools: {
     search_tools: discoveryTexts.searchDescription,
     todo_status: 'Read the frozen todo plan of a State attempt: brief, goal, next item, done and remaining items. Call it first, and again whenever you lost track (for example after compaction).',

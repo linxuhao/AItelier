@@ -28,6 +28,7 @@ import { createCalcRunner } from './calc.mjs';
 import { MEMORY_REQUEST_EVENTS, processMemoryRequests } from './memory-requests.mjs';
 import { CHANNEL_LOGIN_EVENTS, processChannelLoginRequests } from './channel-login-requests.mjs';
 import { SCHEDULE_EVENTS, ScheduleTimer, deleteSchedule, listSchedules, setSchedule } from './schedules.mjs';
+import { standingRulesOf } from './standing-rules.mjs';
 import { appendGoalSeedRecord, bindDriverGoal, driverGoalSection, goalMdCommit, loadGoalTemplate } from './goal.mjs';
 import { labels, texts, stateInjectionSource, runtimeEventSource, todoBriefSource, continueSource,
   askTheUser, continuationQuestion, reviewInstruction } from './aitelier-texts.mjs';
@@ -720,7 +721,7 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
   const host = {
     version: '1.0.0',
     capabilities: ['progress', 'workState', 'heldWork', 'roles', 'install', 'setup', 'texts', 'labels', 'attention',
-      ...(steward ? ['memory', 'portfolio', 'handoff', 'proposals', 'channels', 'groups', 'catalog'] : ['openIssues']),
+      ...(steward ? ['memory', 'portfolio', 'handoff', 'proposals', 'channels', 'groups', 'catalog'] : ['openIssues', 'standingRules']),
       ...(library ? ['media'] : [])],
     config: { sessionId: env.AITELIER_DSH_SESSION, provider: env.AITELIER_DSH_PROVIDER, model: env.AITELIER_DSH_MODEL,
       projectId: project, stateDir: env.AITELIER_DSH_STATE_DIR, dshEntry: env.AITELIER_DSH_ENTRY, rolesFile,
@@ -1048,6 +1049,10 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
     },
     /** The project's open State issues, which idle_dormant reports (a director only: the steward has none). */
     ...(steward ? {} : { openIssues: signal => openIssues({ request, project, signal }) }),
+    /** The director's standing rules to review (rule-review); `cached` reads the snapshot the
+     *  latest context() fetched. The steward is not reviewed. */
+    ...(steward ? {} : { standingRules: async (signal, { cached = false } = {}) => standingRulesOf(cached
+      ? runtime.snapshot : await request(`/api/dsh-drivers/${encodeURIComponent(project)}/context`, undefined, signal)) }),
     /** The director's questions to its owner (plugin step 8) on State's conversation:
      *  ask is send_user_message with ONE question block whose id is the question id
      *  (a thin wrapper: askOwnerRequest is the whole mapping, and the bytes it stores

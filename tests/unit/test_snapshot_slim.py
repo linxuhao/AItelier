@@ -65,7 +65,7 @@ def test_snapshot_form_is_the_read_answer_minus_redundant_columns(ada):
     note = execute(service, "get_driver_note", {"project_id": "alpha"})
     snap = snapshot_notebook(note, "note://alpha/")
     assert "index" not in snap
-    assert {k: v for k, v in snap.items() if k not in ("address_prefix", "rules", "informational_count")} == \
+    assert {k: v for k, v in snap.items() if k not in ("address_prefix", "rules", "rules_chars", "informational_count")} == \
         {k: v for k, v in note.items() if k != "index"}, "every count and the revision stay as read"
     assert snap["informational_count"] == 0 and "informational_newest" not in snap and "informational_reader" not in snap
     assert len(snap["rules"]) == len(note["index"])
@@ -150,3 +150,17 @@ def test_driver_note_index_force_filter_and_unchanged_default(ada):
         execute(service, "driver_note_index", {**scope, "force": "superseded"})
     with pytest.raises(StateGraphError, match="force must be"):
         service.driver_notes.entry_index("alpha", force="bogus")
+
+
+def test_rules_chars_is_the_listed_rule_lines_and_zero_when_empty(ada):
+    """rule-review: what the rules cost in every snapshot, from the same lines it lists."""
+    _, service = ada
+    empty = snapshot_notebook(execute(service, "get_driver_note", {"project_id": "alpha"}), "note://alpha/")
+    assert empty["rules"] == [] and empty["rules_chars"] == 0
+    for n, text in enumerate(["first rule", "second rule with a landing"]):
+        write(service, {"project_id": "alpha"}, text, n, landed="driver.md" if n else "")
+    write(service, {"driver_id": "ada"}, "an informational note", 9, force="informational")
+    snap = snapshot_notebook(execute(service, "get_driver_note", {"project_id": "alpha"}), "note://alpha/")
+    assert snap["rules_chars"] == sum(len(r["line"]) for r in snap["rules"]) == len("first rule") + len("second rule with a landing [landed: driver.md]")
+    private = snapshot_notebook(execute(service, "get_driver_note", {"driver_id": "ada"}), "dnote://ada/")
+    assert private["rules_chars"] == 0, "informational lines are not rules"

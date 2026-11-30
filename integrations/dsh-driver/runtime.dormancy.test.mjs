@@ -183,7 +183,10 @@ async function scenario(t, floor, { minuteMs } = {}) {
           at('iss-done', 'defect', { nodes: [{ node_key: 'v', status: 'VERIFIED' }, { node_key: 's', status: 'SUPERSEDED' }] })], has_more: false, next_after: 9, status_counts: { open: 5, fixed: 9 } });
     }
     if (req.url.endsWith('/context')) return send({ project_id: 'alpha', driver_id: 'dsh-fixture', event_seq: 10,
-      nodes: [{ name: 'n', status: changed ? 'VERIFIED' : 'PENDING' }], project_note: { index: [] }, private_note: { index: [] }, driver_skill: 'fixture driver skill' });
+      nodes: [{ name: 'n', status: changed ? 'VERIFIED' : 'PENDING' }], driver_skill: 'fixture driver skill',
+      // The notebooks in their snapshot form: seven rules to review, the project's first.
+      project_note: { address_prefix: 'note://alpha/', rules: [0, 1, 2, 3].map(i => ({ id: `00000000000${i}`, line: `project rule ${i}` })), rules_chars: 56, informational_count: 0 },
+      private_note: { address_prefix: 'dnote://dsh-fixture/', rules: [4, 5, 6].map(i => ({ id: `00000000000${i}`, line: `private rule ${i}` })), rules_chars: 42, informational_count: 0 } });
     if (req.url.endsWith('/activity')) { phases.push({ phase: body.phase, at: Date.now(), events: events.length }); return send({ ok: true }); }
     if (req.url.endsWith('/heartbeat')) return send({ ok: true });
     if (req.url === '/api/state/query/wait_for_state_change') {
@@ -289,6 +292,12 @@ async function scenario(t, floor, { minuteMs } = {}) {
     assert.equal(entered.open_issues.untracked, 3);
     assert.deepEqual(entered.open_issues.triage.map(i => i.id), ['iss-old', 'iss-done', 'iss-new']);
     assert.match(entered.open_issues.note, /resolve_issue/);
+    // Standing rules to review: RULES_SHOWN (5) of every notebook, oldest first, with their addresses.
+    assert.deepEqual(entered.rule_review.rules.map(r => r.address), ['note://alpha/000000000000', 'note://alpha/000000000001',
+      'note://alpha/000000000002', 'note://alpha/000000000003', 'dnote://dsh-fixture/000000000004']);
+    assert.equal(entered.rule_review.rules[0].line, 'project rule 0');
+    assert.match(entered.rule_review.note, /supersede_driver_note_entry/);
+    assert.equal('heavy' in entered.rule_review, false);
     assert.equal(Date.parse(entered.until) - Date.parse(entered.since), 15 * (minuteMs ?? 60000));
     const enteredAt = Date.now();
     if (minuteMs) {

@@ -22,15 +22,17 @@ export function pickTriage(untracked, shown = {}, n = TRIAGE_SHOWN) {
 }
 
 export class TriageRotation {
-  constructor(stateDir) { this.dir = stateDir; this.file = join(stateDir, 'triage-shown.json'); }
+  /** `file`: the record's name in the state directory (lib/rule-review.mjs keeps its own). */
+  constructor(stateDir, file = 'triage-shown.json') { this.dir = stateDir; this.file = join(stateDir, file); }
 
-  /** Picks the issues to name now and records them as named at `now`. */
-  async next(untracked, now = Date.now(), n = TRIAGE_SHOWN) {
+  /** Picks the issues to name now and records them as named at `now`. The record keeps only
+   *  what is in `keep` (by default the candidates themselves). */
+  async next(untracked, now = Date.now(), n = TRIAGE_SHOWN, { keep = untracked } = {}) {
     let shown = {};
     try { shown = JSON.parse(await readFile(this.file, 'utf8')); } catch { shown = {}; }
     if (!shown || typeof shown !== 'object' || Array.isArray(shown)) shown = {};
     const picked = pickTriage(untracked, shown, n);
-    const open = new Set(untracked.map(issue => issue.id));
+    const open = new Set(keep.map(issue => issue.id));
     const kept = Object.fromEntries(Object.entries(shown).filter(([id]) => open.has(id)));
     for (const issue of picked) kept[issue.id] = now;
     await mkdir(this.dir, { recursive: true });

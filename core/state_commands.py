@@ -2711,7 +2711,25 @@ def execute(service, action: str, arguments: dict, *, allow_write: bool = False)
                                         message="; ".join(reasons)).as_dict()
         # Bounded validation errors without echoing whole inputs into logs.
         details = [{"field": ".".join(map(str, e["loc"])), "error": e["msg"]} for e in exc.errors(include_input=False)[:10]]
-        raise StateGraphError(str(details)) from exc
+        advice = ""
+        if not anonymous:
+            # iss-55b24e9f3bdb4d5a: the refusal named the field the caller got WRONG
+            # and never the vocabulary that would have been ACCEPTED, so a caller who
+            # meant `statuses` and typed `status` had to reconstruct the action's
+            # schema by hand. The names come from the request MODEL at call time, not
+            # from a list typed here, so a field added to, renamed in or removed from
+            # the model cannot leave this sentence stale. They are SCHEMA names only:
+            # nothing from `arguments` reaches this text (that is why the details above
+            # use include_input=False), and the count/required subset are the model's
+            # own. Only a TRUSTED caller sees it - an anonymous probe must never be
+            # bounced with a structural error that leaks the project's request shape
+            # (see the comment above `anonymous`).
+            vocabulary = REQUESTS[action].model_fields
+            required = sorted(name for name, field in vocabulary.items() if field.is_required())
+            advice = (f" Accepted arguments for {action!r} ({len(vocabulary)}): "
+                      f"{', '.join(sorted(vocabulary))}. "
+                      f"Required: {', '.join(required) or 'none'}.")
+        raise StateGraphError(str(details) + advice) from exc
     driver_id = getattr(service, "driver_id", None)
     if driver_id and "director_identity" in REQUESTS[action].model_fields:
         # A registered driver's self-declared identity is its id or a subagent

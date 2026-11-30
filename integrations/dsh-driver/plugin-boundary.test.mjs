@@ -56,6 +56,7 @@ import '../dsh-director/test/office.test.mjs';
 import '../dsh-director/test/make-document.test.mjs';
 import '../dsh-director/test/calc-tool.test.mjs';
 import '../dsh-director/test/triage.test.mjs';
+import '../dsh-director/test/rule-review.test.mjs';
 import { walk } from '../dsh-director/test/boundary.test.mjs';
 import { adapterVocabulary, adapterPattern } from './plugin-vocabulary.mjs';
 

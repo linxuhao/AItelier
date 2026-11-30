@@ -847,3 +847,16 @@ test('a State read that misses its deadline is retried once, a write and a calle
   assert.equal(both.length, 2, 'one retry, then the retry error is the one raised');
   assert.match(lines.at(-1), /^state read retry failed .*"retry_ms":\d+/);
 });
+
+test('standingRulesOf: each notebook\'s rules with their addresses and the rules_chars /context counted', async () => {
+  const { standingRulesOf } = await import('./standing-rules.mjs');
+  const snapshot = { project_note: { address_prefix: 'note://p/', rules: [{ id: 'aaaaaaaaaaaa', line: 'one' }], rules_chars: 3 },
+    private_note: { address_prefix: 'dnote://d/', rules: [{ id: 'bbbbbbbbbbbb', line: 'two' }, { id: 'cccccccccccc', line: 'three' }], rules_chars: 8 } };
+  assert.deepEqual(standingRulesOf(snapshot), { notebooks: [
+    { scope: 'project', rules_chars: 3, rules: [{ address: 'note://p/aaaaaaaaaaaa', line: 'one' }] },
+    { scope: 'private', rules_chars: 8, rules: [{ address: 'dnote://d/bbbbbbbbbbbb', line: 'two' }, { address: 'dnote://d/cccccccccccc', line: 'three' }] }] });
+  // One source: a notebook /context did not count is 0 (never heavy), not counted a second time here.
+  assert.equal(standingRulesOf({ project_note: { address_prefix: 'note://p/', rules: [{ id: 'a', line: 'x'.repeat(90000) }] } }).notebooks[0].rules_chars, 0);
+  // An older payload (the read answer's index) has no rules to review.
+  assert.deepEqual(standingRulesOf({ project_note: { index: [] }, private_note: { index: [] } }), { notebooks: [] });
+});

@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path';
 import { installToolDiscovery } from './lib/tool-discovery.mjs';
 import { nestedToolCaller } from './lib/nested-call.mjs';
 import { TriageRotation, openIssuesSummary } from './lib/triage.mjs';
+import { RuleReview, reviewRules, heavyRuleSection } from './lib/rule-review.mjs';
 import { StewardCatalog } from './lib/catalog.mjs';
 import { basicsSection } from './lib/basics.mjs';
 import { registerConfirmTools } from './lib/confirm.mjs';
@@ -573,8 +574,14 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
   }));
   // The host's context source, read for every startup / post-compaction snapshot.
   let contextText = '';
+  // Standing rules to review (lib/rule-review.mjs): a few at each idle_dormant, and after each
+  // compaction for a notebook whose rules are heavy. Never a failure of either.
+  const standingRules = op('standingRules');
+  let ruleReview;
+  const rules = { standingRules, review: () => (ruleReview ??= new RuleReview(config.stateDir)) };
   const contextSource = { refresh: async () => {
-    contextText = await host.context(rootRole) + (memory ? await profileSection(memory) : ''); }, render: () => contextText };
+    contextText = await host.context(rootRole) + (memory ? await profileSection(memory) : '') + await heavyRuleSection({ ...rules, texts, log: line => ctx.logger.warn(line) }); },
+    render: () => contextText };
   const setup = async (scope, subject) => {
     agentCtx = scope;
     // The host's director-scope pieces come first: its sections, model selection,
@@ -831,10 +838,15 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
           const answer = await openIssues(AbortSignal.any([exec.signal, AbortSignal.timeout(15000)]));
           if (answer) issues = openIssuesSummary(answer, await triage.next(Array.isArray(answer.untracked) ? answer.untracked : []), texts.triageNote);
         } catch (error) { issues = { unreadable: String(error?.message ?? error).slice(0, 300) }; }
+        // Standing rules to review: always RULES_SHOWN here, never the heavy count.
+        let ruleReviewed;
+        try { ruleReviewed = await reviewRules({ ...rules, note: texts.ruleReviewNote, signal: AbortSignal.any([exec.signal, AbortSignal.timeout(15000)]) }); }
+        catch (error) { ruleReviewed = { unreadable: String(error?.message ?? error).slice(0, 300) }; }
         const dormant = idleReview.enterDormancy(reason, wakeAfter * dormantMinuteMs);
         return { dormant: true, since: dormant.since, until: dormant.until, wake_after_minutes: wakeAfter, reason,
           ...(waitingOnOwner ? { waiting_on_owner: waitingOnOwner } : {}),
           ...(issues ? { open_issues: issues } : {}),
+          ...(ruleReviewed ? { rule_review: ruleReviewed } : {}),
           compaction: `once on the next idle if the context is at least ${compactFloor} tokens`,
           wakes_on: texts.wakesOn ?? ['host event', 'owner message', 'child message', 'wake_after_minutes running out'] };
       },

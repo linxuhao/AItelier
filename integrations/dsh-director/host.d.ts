@@ -166,7 +166,7 @@ export interface DirectorHost {
   /** semver; the director accepts ^1. */
   version: string;
   /** The optional operations this host implements; declared and implemented must match. */
-  capabilities: Array<'progress' | 'workState' | 'heldWork' | 'openIssues' | 'roles' | 'install' | 'setup' | 'texts' | 'labels' | 'attention' | 'memory'
+  capabilities: Array<'progress' | 'workState' | 'heldWork' | 'openIssues' | 'standingRules' | 'roles' | 'install' | 'setup' | 'texts' | 'labels' | 'attention' | 'memory'
     | 'portfolio' | 'handoff' | 'proposals' | 'channels' | 'groups' | 'catalog' | 'media'>;
   config: HostConfig;
 
@@ -195,6 +195,12 @@ export interface DirectorHost {
     untracked: Array<{ id: string; kind: string; title: string; created_at?: string }>;
     /** true: the host read only part of the list; by_kind and untracked cover that part. */
     truncated?: boolean } | undefined>;
+  /** The director's standing rules, which idle_dormant and (for a heavy notebook) each
+   *  post-compaction snapshot name a rotating few of to review (lib/rule-review.mjs). Per notebook,
+   *  oldest first; `rules_chars` is what its rules cost in every snapshot. `cached`: read what the
+   *  latest context() saw instead of asking again. undefined: nothing to review [none]. */
+  standingRules?(signal?: AbortSignal, options?: { cached?: boolean }): Promise<{ notebooks: Array<{ scope: string;
+    rules_chars: number; rules: Array<{ address: string; line: string }> }> } | undefined>;
   /** v1.1, plugin step 8: the director's questions to its owner, behind ask_owner /
    *  close_question [none: both tools refuse, naming that the host has no channel].
    *  - ask: one concrete question under the director's own id. The same id with the

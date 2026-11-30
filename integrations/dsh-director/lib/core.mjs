@@ -53,6 +53,8 @@ export function defaultTexts() {
     slotFree: 'Worker slot free:\n',
     workersResumed: 'Workers resumed after a restart:\n',
     triageNote: 'These open issues have no work item and no work left that would bring them back. Before you sleep again, triage each one you can decide now: close it with a reason (fixed, duplicate, moot or rejected), or turn it into work. Closing one is a claim too: close only what you measured or already ruled on. Leave one you cannot decide yet; the next sleep names others. Anything that needs your owner\'s decision is a question, not an open issue.',
+    ruleReviewNote: 'These are standing rules you have gone longest without being shown. Every one of them is re-sent whole in each snapshot. For each you can decide now: still in force, leave it; replaced by a newer rule, supersede it with that one; reading it can no longer change any decision, delist it (its body stays readable at its address). Retire only what you know is obsolete; a rule that records your owner\'s ruling stays until your owner changes it. Leave one you cannot decide yet; the next review names others.',
+    ruleReviewHeading: '\n\nStanding rules to review:\n',
     tools: {},
   };
 }

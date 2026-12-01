@@ -38,6 +38,25 @@ const open = (root, extra = {}) => MemoryStore.open({ root, userId: USER, ...ext
 const repo = root => join(root, USER);
 const gitIn = (dir, ...args) => spawnSync('git', ['-c', 'safe.directory=' + dir, '-c', 'core.quotePath=false', ...args],
   { cwd: dir, env: gitEnv(dir), encoding: 'utf8', maxBuffer: 1 << 28 });
+
+/** The store writes every turn to log/<current UTC month>.jsonl (lib/memory/store.mjs:48,525),
+ *  so a fixture that writes its own file in that same month OVERWRITES the turns it just
+ *  recorded: on 2026-12-01 the hardcoded '2026-12.jsonl' did exactly that and test 1c went red
+ *  for a calendar reason, not a product one. Both synthetic months are derived from the clock,
+ *  so neither can be the store's current month whatever day the suite runs - and the two
+ *  assertions below are what keeps a future fixture from hardcoding one again. */
+const monthFromNow = (offset) => {
+  const d = new Date();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + offset);
+  return d.toISOString().slice(0, 7);
+};
+const THIS_MONTH = new Date().toISOString().slice(0, 7);
+const BINARY_MONTH = monthFromNow(-2);
+const UNTRACKED_MONTH = monthFromNow(-1);
+assert.notEqual(BINARY_MONTH, THIS_MONTH, "the synthetic binary month must never be the store's current month");
+assert.notEqual(UNTRACKED_MONTH, THIS_MONTH, "the synthetic untracked month must never be the store's current month");
+
 // A broken helper on purpose: 'die' answers with a streamed record and a torn one, then exits
 // mid-request; 'silent' holds the request and answers nothing.
 const FAULTY = fileURLToPath(new URL('./fixtures/grep-helper-faulty.mjs', import.meta.url));
@@ -145,8 +164,8 @@ test('1c: -I skips a binary log file and --untracked finds a file git does not t
   // A log file git reads as binary (a NUL byte in it). The matching text line really is there -
   // -a finds it - so the search's -I is what leaves it out: no hit, and no record made of a
   // "Binary file ... matches" line either.
-  writeFileSync(join(dir, 'log', '2026-12.jsonl'), Buffer.concat([
-    Buffer.from(JSON.stringify({ id: 't-bin-0', at: '2026-12-01T00:00:00Z', role: 'owner', text: 'needle in a binary file' }) + '\n'),
+  writeFileSync(join(dir, 'log', BINARY_MONTH + '.jsonl'), Buffer.concat([
+    Buffer.from(JSON.stringify({ id: 't-bin-0', at: BINARY_MONTH + '-01T00:00:00Z', role: 'owner', text: 'needle in a binary file' }) + '\n'),
     Buffer.from([0x00, 0x01, 0x02, 0x00]),
   ]));
   assert.match(gitIn(dir, 'grep', '-F', '-i', '--untracked', '-n', '-e', 'needle', '--', 'log').stdout, /Binary file/,
@@ -158,9 +177,9 @@ test('1c: -I skips a binary log file and --untracked finds a file git does not t
   assert.deepEqual(binary.grep.hits.map(h => h.id), ['t-t1-0'], 'the binary file contributed nothing');
   assert.deepEqual(hitsOf(binary), reference(dir, 'needle', 10));
   // --untracked: a log file written but not committed is searched; without the flag it is not.
-  writeFileSync(join(dir, 'log', '2099-01.jsonl'),
-    JSON.stringify({ id: 't-2099-0', at: '2099-01-01T00:00:00Z', role: 'owner', text: 'an untracked needle line' }) + '\n');
-  assert.match(gitIn(dir, 'status', '--porcelain').stdout, /2099-01/, 'the file is untracked');
+  writeFileSync(join(dir, 'log', UNTRACKED_MONTH + '.jsonl'),
+    JSON.stringify({ id: 't-2099-0', at: UNTRACKED_MONTH + '-01T00:00:00Z', role: 'owner', text: 'an untracked needle line' }) + '\n');
+  assert.match(gitIn(dir, 'status', '--porcelain').stdout, new RegExp(UNTRACKED_MONTH), 'the file is untracked');
   assert.equal(gitIn(dir, 'grep', '-F', '-i', '-n', '-e', 'an untracked needle', '--', 'log').stdout.trim(), '',
     'git does not search an untracked file without --untracked');
   const untracked = await store.search('an untracked needle');
@@ -332,9 +351,9 @@ test('1d: on a random corpus - ASCII, non-ASCII, mixed case, regex metacharacter
   // A log file git reads as binary (-I skips it; without -I git prints "Binary file … matches")
   // and one git does not track (--untracked searches it), both holding words of the corpus.
   const line = (id, at, text) => JSON.stringify({ id, at, role: 'owner', text }) + '\n';
-  writeFileSync(join(repo(root), 'log', '2026-12.jsonl'), Buffer.concat([
-    Buffer.from(line('t-bin-0', '2026-12-01T00:00:00Z', words.join(' '))), Buffer.from([0x00, 0x01, 0x00])]));
-  writeFileSync(join(repo(root), 'log', '2099-01.jsonl'), line('t-2099-0', '2099-01-01T00:00:00Z', words.join(' ')));
+  writeFileSync(join(repo(root), 'log', BINARY_MONTH + '.jsonl'), Buffer.concat([
+    Buffer.from(line('t-bin-0', BINARY_MONTH + '-01T00:00:00Z', words.join(' '))), Buffer.from([0x00, 0x01, 0x00])]));
+  writeFileSync(join(repo(root), 'log', UNTRACKED_MONTH + '.jsonl'), line('t-2099-0', UNTRACKED_MONTH + '-01T00:00:00Z', words.join(' ')));
   // Queries: pieces of what was written (by code point), their case flipped at random, and
   // strings that are not there at all.
   const flip = s => [...s].map(c => (random() < 0.5 ? c.toUpperCase() : c.toLowerCase())).join('');

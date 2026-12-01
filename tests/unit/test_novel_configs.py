@@ -246,3 +246,22 @@ def test_journal_audit_gates_the_booking():
     approve = [t for t in gate.transitions
                if t.match and t.match.get("from") == "checkpoint"][0]
     assert approve.to == "apply_state"
+
+
+def test_every_loop_back_target_reads_its_reviewer():
+    # A producer that a bounded rejection edge re-runs must SEE the reviewer's
+    # objections and its own previous output. Without them it can only repeat
+    # itself, the reviewer repeats the same objection, and the run dies at the
+    # loop limit ("cycle limit exceeded") — ch001 run c53282a6 on 2026-12-01.
+    # The edge, not the step, is the contract: any new review loop must wire
+    # its target back to the reviewer it answers.
+    graph = PipelineGraph.from_yaml(ROOT / "configs" / "novel_chapter.yaml")
+    resolver = GraphResolver(graph)
+    edges = {(step.id, t.to) for step in graph.steps
+             for t in step.transitions if t.max_loop}
+    assert edges, "novel_chapter.yaml declares no bounded loop edge — guard would be vacuous"
+    for src, dst in sorted(edges):
+        sources = {(s.get("source") or s).get("step")
+                   for s in resolver.get_node(dst).context}
+        assert src in sources, \
+            f"novel_chapter.yaml: {dst} is re-run by {src} but does not read {src}"

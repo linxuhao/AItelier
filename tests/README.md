@@ -129,8 +129,17 @@ Wall seconds are whole-container wall time (`date +%s` before and after the
 `docker run`), not pytest's internal summary. They were measured on 2026-12-01
 at commit `3a3d3b0fba` — the tree this commit delivers, whose only later
 change is the two numbers in that table (a commit cannot name its own hash).
-`python-tree` was not run here — the whole suite takes hours and is being
-measured elsewhere; no estimate is presented as a measurement.
+The `python-tree` row is measured too: it is the slowest of the four shards'
+whole-container walls, with the per-shard numbers, the slowest files and every
+red's class in `fullsuite-shards-1201.json` at the repository root.
+
+`-e HOME=/tmp/armhome` in those argv requires that directory to exist *inside*
+the container — docker does not create it, and a test that calls
+`Path.home()` then dies with `FileNotFoundError` instead of skipping (measured
+2026-12-01: two rows of `tests/integration/test_steward_group_witness.py`).
+Either run the container through a shell that creates it first
+(`bash -c 'mkdir -p /tmp/armhome && exec python -m pytest ...'`), or point
+`HOME` at a directory the image already has.
 
 Targeted rule: a diff may take the `targeted` path only when every changed path
 is under `tests/`, `docs/` or `design/`, is a `.md` file anywhere, or is a

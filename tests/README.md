@@ -90,7 +90,7 @@ python scripts/gate_modes.py --mode targeted --changed tests/unit/test_gate_mode
 | Mode | Jobs (in order) | Measured wall seconds |
 |---|---|---|
 | `targeted` (rules below) | `affected-tests`, plus `whole-tree-guards` unless the diff is existing pytest test files | affected-tests: 7 s; whole-tree-guards: 148 s — whole-container wall, measured 2026-12-01 at commit `3a3d3b0fba` |
-| `merge` / `full` | `python-tree` | python-tree: not measured on this tree (the whole ~2.9 h suite is being measured elsewhere; no number invented) |
+| `merge` / `full` | `python-tree` | python-tree: 4760 s in one container (2026-11-30, tree `e9463014`); 1670 s whole-container wall as the slowest of four concurrent single-worker shards (2026-12-01, tree `d1fca7a537`, load average 4.6-8.5 with up to seven such containers on the host at once) |
 
 Every job entry is `{name, argv, why}`. The argv are:
 

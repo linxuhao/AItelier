@@ -1,0 +1,549 @@
+{
+ "node": "operations.full-suite-parallel-shape-20261201",
+ "attempt_id": "attempt-1d13956c01744f7795d931ad2c46c70d",
+ "worktree": "/home/linxuhao/.AItelier/director/work/fullsuite-1201",
+ "head": "d1fca7a5374b6763fed620418774552f87a13098",
+ "measured_utc": {
+  "first_shard_start": "2026-12-01T09:17:07Z",
+  "last_shard_end": "2026-12-01T09:44:57Z"
+ },
+ "container_shape": "docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -e HOME=/tmp/armhome -e PYTHONPATH=/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/.AItelier/director/work/fullsuite-1201:/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/AItelier/.git:/home/linxuhao/AItelier/.git:ro -w /home/linxuhao/.AItelier/director/work/fullsuite-1201 aitelier:latest python -m pytest -q -p no:cacheprovider --durations=0 <the shard's test files>",
+ "shape_proof": {
+  "what": "one fast file, same argv shape, before any shard was launched",
+  "file": "tests/unit/test_gate_modes_plan.py",
+  "wall_seconds": 6.6,
+  "exit": 0,
+  "result": "6 passed, 1 warning in 0.12s",
+  "log": "logs/proof-shape.log",
+  "note": "rc=4 with 'file or directory not found' would have meant a bad mount; it was rc=0 with tests executed, so the mount path and the in-container cwd are real."
+ },
+ "selection": {
+  "test_files_run": 795,
+  "git_ls_files_count": 796,
+  "union_equals_rglob": true,
+  "disjoint": true,
+  "excluded_from_every_shard": [
+   {
+    "path": "tests/unit/test_dpe_refusal_progress/__init__.py",
+    "why": "git pathspec artifact, not a test file: `git ls-files 'tests/**/test_*.py'` lets `*` cross '/' without :(glob), so the package's __init__.py under a directory named test_* matches. It is not named test_*.py, is not collected by pytest, and tools/shard_by_duration.py enumerates with rglob('test_*.py'), which does not match it."
+   }
+  ],
+  "files_absent_from_durations_file": 68,
+  "files_absent_note": "the split charges each of them the median of the durations file (1.8 s); they are still included in a shard"
+ },
+ "sharding": {
+  "tool": "tools/shard_by_duration.py",
+  "usable": true,
+  "invocation": "python3 tools/shard_by_duration.py split -n 4 --out-dir /tmp/shards-1201",
+  "algorithm": "greedy longest-first packing over measured per-file seconds",
+  "durations_file": "tools/test_durations.json",
+  "durations_file_rows": 727,
+  "durations_file_sum_seconds": 5603.0,
+  "durations_file_last_touched_by": "230883a71f 2026-11-22 08:48:26 +0000",
+  "durations_file_provenance": "committed fast run (everything but `slow`), measured 2026-11-22 with -n 4 --dist loadfile --durations=0 --durations-min=0 on a loaded host (its own docstring)",
+  "estimated_seconds_per_shard": [
+   1431.3,
+   1431.4,
+   1431.4,
+   1431.3
+  ],
+  "estimated_spread_seconds": 0.1,
+  "files_per_shard": [
+   329,
+   156,
+   155,
+   155
+  ],
+  "measured_wall_per_shard": [
+   1635.3,
+   1629.7,
+   1669.8,
+   1408.3
+  ],
+  "measured_spread_seconds": 261.5,
+  "measured_max_over_min": 1.186,
+  "perfect_balance_wall_seconds": 1585.8,
+  "wasted_vs_perfect_balance_seconds": 84.0,
+  "verdict": "the estimate claimed a 0.1 s spread and the measurement delivered 261.5 s (max/min 1.186); the file-count imbalance it produced (329 vs 155/155/155) did not make the many-file shard the slowest, so per-file collection overhead is not the cause - the durations file is 9 days older than this tree and was measured under xdist on a loaded host, which is what the residual spread is attributed to"
+ },
+ "measured_commands": [
+  {
+   "what": "shape proof",
+   "command": "docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -e HOME=/tmp/armhome -e PYTHONPATH=/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/.AItelier/director/work/fullsuite-1201:/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/AItelier/.git:/home/linxuhao/AItelier/.git:ro -w /home/linxuhao/.AItelier/director/work/fullsuite-1201 aitelier:latest python -m pytest -q -p no:cacheprovider --durations=0 tests/unit/test_gate_modes_plan.py",
+   "wall_seconds": 6.6,
+   "exit": 0,
+   "log": "logs/proof-shape.log"
+  },
+  {
+   "what": "shard 0",
+   "command": "docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -e HOME=/tmp/armhome -e PYTHONPATH=/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/.AItelier/director/work/fullsuite-1201:/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/AItelier/.git:/home/linxuhao/AItelier/.git:ro -w /home/linxuhao/.AItelier/director/work/fullsuite-1201 aitelier:latest python -m pytest -q -p no:cacheprovider --durations=0 tests/contracts/director_messaging/test_fake_id_factory.py tests/contracts/director_messaging/test_v2_statement.py tests/e2e/test_meta_conversation.py tests/host_gate_queue/test_owned_queue.py tests/integration/test_api_sse.py tests/integration/test_author_surface_generator.py tests/integration/test_bundle_store_accounting_closes.py tests/integration/test_cli_middleware.py tests/integration/test_dsh_project_work.py tests/integration/test_meta_finalize_emission.py tests/integration/test_native_parity.py tests/integration/test_new_pipelines_mocked_agent.py tests/integration/test_no_unfalsifiable_guarantees.py tests/integration/test_owned_coding_shell.py tests/integration/test_owner_ruled_notes.py tests/integration/test_readonly_review_candidate_binding.py tests/integration/test_run_routers.py tests/integration/test_scheduler.py tests/integration/test_stamp_busy_refusal_20261119.py tests/integration/test_state_context_run_protection.py tests/integration/test_state_git_artifact_durability.py tests/integration/test_state_git_candidate_only_custody.py tests/integration/test_state_portfolio.py tests/integration/test_state_verdict_is_effective.py tests/integration/test_state_write_busy.py tests/integration/test_state_write_busy_heartbeat.py tests/integration/test_task_write_scope.py tests/integration/test_two_runs_one_repo_isolated.py tests/integration/test_verdict_runs_on_fastapi_machinery.py tests/integration/test_verified_platform_r2_retained_boundaries.py tests/integration/test_verified_platform_r2_slot_interactions.py tests/integration/test_web_api_auth.py tests/integration/test_web_api_settings_routers.py tests/integration/test_web_suite_runs.py tests/skillflow/test_coding_impl_config_witness.py tests/skillflow/test_coding_impl_failed_candidate.py tests/skillflow/test_coding_impl_gate_absence.py tests/skillflow/test_config_loading.py tests/skillflow/test_runner.py tests/skillflow/test_scheduler_migration.py tests/unit/test_a_capability_grant_survives_the_deployed_engine.py tests/unit/test_a_parked_run_tick_says_what_it_waits_for.py tests/unit/test_absence_survives_the_stamp.py tests/unit/test_agent_cannot_choose_roots.py tests/unit/test_agents_factory.py tests/unit/test_ai_router_outgoing_body_bound_20261118.py tests/unit/test_anonymous_repo_index.py tests/unit/test_anthropic_dialect.py tests/unit/test_archive_generated_pipeline.py tests/unit/test_artifact_raw_edit_recovery.py tests/unit/test_asset_registry.py tests/unit/test_baseline.py tests/unit/test_best_effort_write_retry_on_locked_20261118.py tests/unit/test_blind_gate.py tests/unit/test_brief_guard.py tests/unit/test_bundle_size_bound_is_one_number.py tests/unit/test_bundle_store_triggers_survive_upgrade.py tests/unit/test_cache_stats.py tests/unit/test_cancelled_driver_releases_its_claim.py tests/unit/test_capability_registry.py tests/unit/test_channel_alerts.py tests/unit/test_checkpoint_modal_selection.py tests/unit/test_clean_checkout_starts.py tests/unit/test_cli_clearance_credential_error.py tests/unit/test_cli_client.py tests/unit/test_cli_client_refusals.py tests/unit/test_cli_entrypoint_credential_error.py tests/unit/test_clock_sensitivity.py tests/unit/test_code_output_routing.py tests/unit/test_code_path_resolver.py tests/unit/test_coding_impl_progress_budget.py tests/unit/test_coding_mode.py tests/unit/test_comparable_playtest_control.py tests/unit/test_completed_cards.py tests/unit/test_completed_meta_checkpoint.py tests/unit/test_completion_endpoint_trace.py tests/unit/test_compose_env_file_is_the_gate_source.py tests/unit/test_compose_steward_browser_network.py tests/unit/test_config_meta_agents.py tests/unit/test_confirmed_successor_claim.py tests/unit/test_container_create_refusal_counterexample.py tests/unit/test_context_clip.py tests/unit/test_continuity_check.py tests/unit/test_conversation_uploads.py tests/unit/test_cpu_only_deployment_scope.py tests/unit/test_create_flag_teaches.py tests/unit/test_debugctl_await_auth_headers.py tests/unit/test_delete_tools.py tests/unit/test_demo_owner_pollers_admit_late_projects.py tests/unit/test_deploy_config_fingerprint.py tests/unit/test_deployment_gate_native_name.py tests/unit/test_deployment_journal_anchor.py tests/unit/test_deployment_missing_inventory_binary.py tests/unit/test_deployment_remote_command_scope.py tests/unit/test_docker_context_exclusions.py tests/unit/test_dockerfile_copies_the_tree_readable.py tests/unit/test_dpe_refusal_progress/test_progress.py tests/unit/test_driver_attempt_renewal.py tests/unit/test_driver_guide_teaches_questions.py tests/unit/test_driver_p2.py tests/unit/test_driver_questions_open_count.py tests/unit/test_driver_state_integration.py tests/unit/test_driver_suite_lists_its_files.py tests/unit/test_driver_user_conversation.py tests/unit/test_drivers_registry.py tests/unit/test_dsh_driver_lifecycle_stamp.py tests/unit/test_dsh_host.py tests/unit/test_dsh_plugin.py tests/unit/test_dsh_recovery_start.py tests/unit/test_dsh_roles.py tests/unit/test_dsh_steward.py tests/unit/test_dsh_surface_shows_loop_items.py tests/unit/test_enrich_project_status.py tests/unit/test_exhausted_provider_errors.py tests/unit/test_external_deps.py tests/unit/test_final_state_prompts.py tests/unit/test_focused_check_isolation.py tests/unit/test_force_all_agent_models.py tests/unit/test_forge_registry_check.py tests/unit/test_forge_rule_table.py tests/unit/test_forge_tool_schema_loading.py tests/unit/test_forge_validation_shape.py tests/unit/test_gate_audit_partial_bucket.py tests/unit/test_gate_binding_modes_and_usage.py tests/unit/test_gate_deferral_execution_points.py tests/unit/test_gate_deferral_is_accounted.py tests/unit/test_gate_deferral_reads_the_run.py tests/unit/test_gate_import_export_mode_is_pinned.py tests/unit/test_gate_skips_are_recorded.py tests/unit/test_gateway_return_to_earlier.py tests/unit/test_gdscript_explicit_missing.py tests/unit/test_generated_configs_parsed_once_20261118.py tests/unit/test_git_push_post_timeout.py tests/unit/test_godot_assertion_values_and_completeness.py tests/unit/test_godot_boundary.py tests/unit/test_godot_compile.py tests/unit/test_godot_control_diagnostic_parity.py tests/unit/test_godot_explicit_before_controls.py tests/unit/test_godot_harness.py tests/unit/test_godot_harness_native_errors.py tests/unit/test_godot_image_bakes_readable_entrypoint.py tests/unit/test_godot_input_observation.py tests/unit/test_godot_input_observation_declaration.py tests/unit/test_godot_playtest_report_label.py tests/unit/test_godot_playtest_scenario.py tests/unit/test_godot_playtest_spec.py tests/unit/test_godot_retention_corrections.py tests/unit/test_godot_script_inheritance_discovery.py tests/unit/test_godot_ui_text_facts.py tests/unit/test_godot_ui_text_facts_consumer.py tests/unit/test_group_media_notice_reason.py tests/unit/test_health_answers_while_the_state_pool_is_saturated.py tests/unit/test_historical_release_demand.py tests/unit/test_host_hints_are_read_once_20261118.py tests/unit/test_image_installs_from_a_committed_lock.py tests/unit/test_implement_evidence.py tests/unit/test_implementer_turn_budgets.py tests/unit/test_intent_detection.py tests/unit/test_interaction_meta.py tests/unit/test_javascript_lint_parser_selection.py tests/unit/test_json_delivery_failure.py tests/unit/test_json_slot_target_integrity.py tests/unit/test_learned_output_cap.py tests/unit/test_lint_backends.py tests/unit/test_litellm_tool_completion_imports.py tests/unit/test_llm_liveness.py tests/unit/test_llm_stream_transport.py tests/unit/test_loaded_source_verifier_20261118.py tests/unit/test_log_utils.py tests/unit/test_logs_are_bounded.py tests/unit/test_loop_items_gate_matches_folder_names.py tests/unit/test_max_tool_turns.py tests/unit/test_mcp_call_script.py tests/unit/test_measured_red_repair_loop.py tests/unit/test_media_library_lookup.py tests/unit/test_media_output_targets.py tests/unit/test_message_guard_other_writers.py tests/unit/test_message_secret_guard.py tests/unit/test_meta_run.py tests/unit/test_meta_store.py tests/unit/test_model_registry.py tests/unit/test_mutation_catalog_anchors.py tests/unit/test_native_fallback_quota.py tests/unit/test_native_starved_batch_identity.py tests/unit/test_no_verbatim_previous_line_dup.py tests/unit/test_node_gate_complete_return.py tests/unit/test_node_gate_executor_boundary.py tests/unit/test_node_gate_measured_semantics.py tests/unit/test_node_gate_owned_npm_cache.py tests/unit/test_node_project_declared_coverage.py tests/unit/test_node_projects_declaration_matches_this_repo.py tests/unit/test_noop_floor_fix.py tests/unit/test_normal_gate_binding_matches_engine.py tests/unit/test_novel_director_brief.py tests/unit/test_novel_model_routes.py tests/unit/test_opencode_session_headers.py tests/unit/test_owner_stop_isolates_only_that_owner.py tests/unit/test_payload_normalizer.py tests/unit/test_pipeline_registry_configs_parsed_once_20261118.py tests/unit/test_playtest_blind_run.py tests/unit/test_playtest_contract_declared_scenarios.py tests/unit/test_playtest_fixed_delta.py tests/unit/test_playtest_game_time_observation.py tests/unit/test_playtest_one_reading.py tests/unit/test_playtest_timeline_value_shapes.py tests/unit/test_playtest_timing_ledger.py tests/unit/test_playtest_user_dir_isolation.py tests/unit/test_pm_failure_boundary.py tests/unit/test_poller_brief_gate.py tests/unit/test_poller_does_not_starve_later_projects.py tests/unit/test_private_read_verdict_at_execution.py tests/unit/test_project_enrichment_memo_20261118.py tests/unit/test_prompt_assembler.py tests/unit/test_prompt_delta_trace.py tests/unit/test_prompt_delta_wire_view.py tests/unit/test_provider_refusal.py tests/unit/test_public_read_hardening.py tests/unit/test_pwmcp_driver_ports.py tests/unit/test_pytest_ini_switches_have_their_plugins.py tests/unit/test_python_tool_boundary_causal.py tests/unit/test_read_cache_serves_stale_after_a_write_20261118.py tests/unit/test_readme_matches_compose_secrets.py tests/unit/test_readonly_verifier.py tests/unit/test_recall_observation.py tests/unit/test_refused_tool_calls_reach_the_summary.py tests/unit/test_register_tool.py tests/unit/test_relay_acknowledgement_gate.py tests/unit/test_relay_acknowledgement_real_instruction.py tests/unit/test_relay_first_wins.py tests/unit/test_rename_carries_its_references.py tests/unit/test_repeat_read_is_a_recall.py tests/unit/test_repeated_scope_refusal.py tests/unit/test_repo_archive_streams.py tests/unit/test_repo_gate_identity_is_stable.py tests/unit/test_repo_gate_red_beats_absence.py tests/unit/test_repo_less_flag_reads_the_run_not_only_the_config.py tests/unit/test_repoless_run_is_not_shown_a_repo.py tests/unit/test_repository_entry_detached_output.py tests/unit/test_repository_host_launcher.py tests/unit/test_repository_python_isolation.py tests/unit/test_requirement_coverage.py tests/unit/test_resume_budget.py tests/unit/test_route_rotation.py tests/unit/test_run_active_step.py tests/unit/test_run_index_resources.py tests/unit/test_run_isolation.py tests/unit/test_run_isolation_lifecycle.py tests/unit/test_run_isolation_wiring.py tests/unit/test_run_launcher.py tests/unit/test_run_launcher_config_name.py tests/unit/test_run_launcher_project_ids.py tests/unit/test_run_launcher_repo_type_reconcile.py tests/unit/test_run_tests_failure_feedback.py tests/unit/test_run_tests_node_multi_project.py tests/unit/test_run_tests_required_async_plugin.py tests/unit/test_runner_required_context.py tests/unit/test_runs_list_liveness.py tests/unit/test_runtime_dependency_bounds.py tests/unit/test_scaffold.py tests/unit/test_scheduler_failure_reason.py tests/unit/test_scheduler_fairness.py tests/unit/test_scheduler_index_retention.py tests/unit/test_scheduler_manager.py tests/unit/test_scheduler_reclaim.py tests/unit/test_scheduler_sweep_responsiveness.py tests/unit/test_scheduler_terminal_claim.py tests/unit/test_scheduler_wedge.py tests/unit/test_scheduler_worktree_retention.py tests/unit/test_schemas.py tests/unit/test_scratch_tools.py tests/unit/test_security_jail.py tests/unit/test_semantic_index_diagnostics.py tests/unit/test_semantic_search.py tests/unit/test_semantic_search_freshness.py tests/unit/test_semantic_search_input_required.py tests/unit/test_settings.py tests/unit/test_short_owned_relay.py tests/unit/test_skillflow_host_tool_kwargs.py tests/unit/test_source_storage_exclusion.py tests/unit/test_startup_recovery.py tests/unit/test_state_attempts.py tests/unit/test_state_browser_smoke_fixtures.py tests/unit/test_state_claims.py tests/unit/test_state_declaration_binding.py tests/unit/test_state_design_impact.py tests/unit/test_state_facets.py tests/unit/test_state_graph.py tests/unit/test_state_multi_driver_always_on.py tests/unit/test_state_p3_claim_transfer.py tests/unit/test_state_p3_inbox_wiring.py tests/unit/test_state_read_description.py tests/unit/test_state_relay_latest_payload.py tests/unit/test_state_schema_migration_race.py tests/unit/test_state_schema_setup_once.py tests/unit/test_state_seed_format.py tests/unit/test_state_service_construction_takes_no_write_lock.py tests/unit/test_steward_capability_routes.py tests/unit/test_steward_fallback_restart.py tests/unit/test_steward_media.py tests/unit/test_steward_start_route.py tests/unit/test_stop_is_truthful.py tests/unit/test_strict_yaml.py tests/unit/test_submit_status_normalised.py tests/unit/test_task_log_stream_is_gated.py tests/unit/test_task_read_projection.py tests/unit/test_tasks_manifest_complete.py tests/unit/test_text_empty_response.py tests/unit/test_tick_confirmed_is_truthful.py tests/unit/test_tick_does_not_block_the_loop_20261118.py tests/unit/test_tick_log.py tests/unit/test_todo_plan_judges_the_report_it_will_clear.py tests/unit/test_todo_templates_plugin_set.py tests/unit/test_tool_crash_is_traced.py tests/unit/test_tool_executor.py tests/unit/test_tool_phase_ticks.py tests/unit/test_trace_failure_is_visible.py tests/unit/test_turn_accounting.py tests/unit/test_turn_budget_and_validation_salience.py tests/unit/test_user_stories_present.py tests/unit/test_verdict_after_evidence.py tests/unit/test_vision_handoff.py tests/unit/test_waiting_tick_log_coalescing.py tests/unit/test_web_tools.py tests/unit/test_wire_shrink.py tests/unit/test_write_gate_denial.py tests/writing_bench/test_definitive_replay_refusal.py tests/writing_bench/test_legacy_ledger_readiness.py tests/writing_bench/test_named_mutation_survivors_killed.py tests/writing_bench/test_persisted_verdict_certificate.py",
+   "wall_seconds": 1635.3,
+   "exit": 0,
+   "log": "logs/shard0.log",
+   "argv_file": "logs/shard0.argv"
+  },
+  {
+   "what": "shard 1",
+   "command": "docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -e HOME=/tmp/armhome -e PYTHONPATH=/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/.AItelier/director/work/fullsuite-1201:/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/AItelier/.git:/home/linxuhao/AItelier/.git:ro -w /home/linxuhao/.AItelier/director/work/fullsuite-1201 aitelier:latest python -m pytest -q -p no:cacheprovider --durations=0 tests/contracts/director_messaging/test_actionable_refusals.py tests/contracts/director_messaging/test_driver_inbox_reply.py tests/contracts/director_messaging/test_driver_note_reply.py tests/contracts/director_messaging/test_statement.py tests/host_gate_queue/test_gate_queue.py tests/integration/test_api_main_dotenv_isolation.py tests/integration/test_api_routers.py tests/integration/test_authoritative_context.py tests/integration/test_deployment_quiescence.py tests/integration/test_dpe_pipeline.py tests/integration/test_git_sync_pre.py tests/integration/test_isolated_recoverable_execution.py tests/integration/test_javascript_lint_validation_context.py tests/integration/test_knowledge_sync_code_handoff.py tests/integration/test_meta_routers.py tests/integration/test_novel_delivery_cycle.py tests/integration/test_output_budget_watch.py tests/integration/test_project_gate_assembly_points.py tests/integration/test_readonly_review_snapshot_binding.py tests/integration/test_retained_candidate_admission_boundary.py tests/integration/test_seed_before_scheduling.py tests/integration/test_state_evidence_report_identity.py tests/integration/test_state_external_entrypoints.py tests/integration/test_state_read_argument_refusal_names_vocabulary.py tests/integration/test_state_run_summary.py tests/integration/test_strict_apply_patch.py tests/integration/test_tool_operation_owner_recovery.py tests/integration/test_workspace_manager_fs.py tests/skillflow/test_coding_impl_absence_needs_nothing_else_red.py tests/skillflow/test_gated_pipelines.py tests/unit/test_ai_router.py tests/unit/test_anonymous_note_readers_judge_the_project.py tests/unit/test_artifact_revision_host.py tests/unit/test_baseline_write_failure_keeps_absence.py tests/unit/test_bundle_hold_log_is_readable.py tests/unit/test_bundle_store_release_requires_a_record.py tests/unit/test_cache_stable_history.py tests/unit/test_cache_stats_frozen_failed_20261119.py tests/unit/test_candidate_git_config_boundary.py tests/unit/test_cli_owner_conversation.py tests/unit/test_closeout_gate.py tests/unit/test_coding_shell_host_output_bound.py tests/unit/test_coding_workspace_admission.py tests/unit/test_codingplan_entitlement.py tests/unit/test_compose_media_mounts.py tests/unit/test_conversation_upload_ack.py tests/unit/test_driver_audit_closed_payload.py tests/unit/test_driver_callers_actual.py tests/unit/test_driver_inbox_answer_citation.py tests/unit/test_driver_inbox_newest_page.py tests/unit/test_driver_note_index.py tests/unit/test_driver_p2_scope_boundaries.py tests/unit/test_driver_presence.py tests/unit/test_driver_question_withdraw.py tests/unit/test_driver_user_questions_list.py tests/unit/test_dsh_host_installer.py tests/unit/test_dsh_host_media_gc.py tests/unit/test_fallback_source_completion.py tests/unit/test_gate_admission_keepalive.py tests/unit/test_gate_admission_refusal_wait.py tests/unit/test_gate_admission_shared_operation_id.py tests/unit/test_gate_modes_plan.py tests/unit/test_gdscript_check_tool.py tests/unit/test_git_push_post.py tests/unit/test_global_stream_projection.py tests/unit/test_goal_loop_dead_end.py tests/unit/test_godot_render_backend.py tests/unit/test_godot_retention_fd_lifetime.py tests/unit/test_godot_retention_selectors.py tests/unit/test_harness_render_lock.py tests/unit/test_health_source_identity_20261118.py tests/unit/test_host_launcher_activation.py tests/unit/test_isolation_ledger_dependency.py tests/unit/test_live_measurement_override.py tests/unit/test_mcp_transport_security.py tests/unit/test_media_foundation_schema.py tests/unit/test_native_context_exhaustion.py tests/unit/test_native_empty_response.py tests/unit/test_native_partial_batch_accounting.py tests/unit/test_native_pytest_route.py tests/unit/test_native_starved_output_reclaim.py tests/unit/test_no_by_name_graph_lookup_during_a_run.py tests/unit/test_node_gate_phase_deadline.py tests/unit/test_nonadmin_deployment_observation.py tests/unit/test_notifications.py tests/unit/test_novel_ledger_api.py tests/unit/test_novel_voice_ledger.py tests/unit/test_output_migration.py tests/unit/test_owned_container_lifecycle.py tests/unit/test_owner_questions.py tests/unit/test_partial_gate_cannot_reach_done.py tests/unit/test_pdf_requirements.py tests/unit/test_pipeline_bundle.py tests/unit/test_pipeline_registry.py tests/unit/test_playtest_builder_error_is_not_a_skip.py tests/unit/test_presence_tracking.py tests/unit/test_private_director_ack_tables.py tests/unit/test_private_git_metadata.py tests/unit/test_prose_corruption_catalog.py tests/unit/test_public_attempt_context_digest.py tests/unit/test_public_attempt_context_source_path.py tests/unit/test_public_overview_source_path.py tests/unit/test_read_cache_key_cap_20261119.py tests/unit/test_read_cache_prefetch_20261119.py tests/unit/test_registered_pipeline_identity.py tests/unit/test_render_sweep_abandon.py tests/unit/test_repo_gate_early_contract_red.py tests/unit/test_repo_gate_outcome_table.py tests/unit/test_retry_accepts_an_engine_failure.py tests/unit/test_review_served_tree_verification.py tests/unit/test_run_isolation_review_fixes.py tests/unit/test_run_pwmcp_steward.py tests/unit/test_run_tests_baseline_diagnostic_delivery.py tests/unit/test_run_tests_delivery_truthfulness.py tests/unit/test_run_tests_gate.py tests/unit/test_run_tests_known_red_baseline.py tests/unit/test_scheduler_launch_isolation_failure.py tests/unit/test_scoped_project_boundaries.py tests/unit/test_semantic_owner_provenance.py tests/unit/test_snapshot_parent_containment.py tests/unit/test_snapshot_slim.py tests/unit/test_sse_run_identity.py tests/unit/test_state_design.py tests/unit/test_state_design_search.py tests/unit/test_state_driver_defaults.py tests/unit/test_state_driver_notes.py tests/unit/test_state_graph_active_node_cap.py tests/unit/test_state_issue_work.py tests/unit/test_state_issues.py tests/unit/test_state_node_priority.py tests/unit/test_state_p3_enforced_claims.py tests/unit/test_state_p3_fix_round4.py tests/unit/test_state_prior_candidate_visibility.py tests/unit/test_state_read_visibility.py tests/unit/test_state_schema_advertisement.py tests/unit/test_state_wait_contention.py tests/unit/test_state_workflow_claim_release.py tests/unit/test_steward_capability_proposals.py tests/unit/test_steward_connections.py tests/unit/test_steward_group_confirm.py tests/unit/test_steward_read_only.py tests/unit/test_steward_slack_groups.py tests/unit/test_suggestions.py tests/unit/test_task_budget_check.py tests/unit/test_todo_batch.py tests/unit/test_todo_runtime.py tests/unit/test_todo_templates.py tests/unit/test_todo_templates_command_predicates.py tests/unit/test_todo_templates_cost_audit.py tests/unit/test_trace_diagnosis.py tests/unit/test_undeclared_reader_is_untrusted.py tests/unit/test_wechat_bridge_neo_fork.py tests/writing_bench/test_directory_context.py tests/writing_bench/test_early_semantic_refusal.py tests/writing_bench/test_executing_identity.py tests/writing_bench/test_hardening.py",
+   "wall_seconds": 1629.7,
+   "exit": 0,
+   "log": "logs/shard1.log",
+   "argv_file": "logs/shard1.argv"
+  },
+  {
+   "what": "shard 2",
+   "command": "docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -e HOME=/tmp/armhome -e PYTHONPATH=/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/.AItelier/director/work/fullsuite-1201:/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/AItelier/.git:/home/linxuhao/AItelier/.git:ro -w /home/linxuhao/.AItelier/director/work/fullsuite-1201 aitelier:latest python -m pytest -q -p no:cacheprovider --durations=0 tests/api/test_admin_routers.py tests/host_gate_queue/test_owned_controls.py tests/integration/test_api_project_routers.py tests/integration/test_backend_shutdown.py tests/integration/test_composed_product_delivery_cycle.py tests/integration/test_coverage_measures_judged_not_reached.py tests/integration/test_director_and_channel_node_suites_run.py tests/integration/test_driver_node_suite_runs.py tests/integration/test_driver_user_conversation_route.py tests/integration/test_health_reports_the_state_door.py tests/integration/test_loop_stack_watchdog.py tests/integration/test_nested_callback_seed.py tests/integration/test_pipeline_seed_producer_binding.py tests/integration/test_private_delivery_before_early_ok.py tests/integration/test_retained_candidate_source_binding_race.py tests/integration/test_run_pipeline_long_config_id.py tests/integration/test_runner_start_declares_isolation.py tests/integration/test_state_bound_retry.py tests/integration/test_state_failed_workflow_evidence.py tests/integration/test_state_git_bundle_release.py tests/integration/test_state_git_bundle_store.py tests/integration/test_state_graph_entrypoints.py tests/integration/test_state_query_refusal_names_vocabulary.py tests/integration/test_state_write_busy_mcp.py tests/integration/test_steward_group_witness.py tests/integration/test_unreadable_delivery_is_refused.py tests/integration/test_web_api_task_routers.py tests/integration/test_wechat_bridge_suite_runs.py tests/integration/test_workspace_manager_git.py tests/unit/test_agent_config_budgets.py tests/unit/test_anthropic_spend_limit.py tests/unit/test_authored_playtest_execution_budget.py tests/unit/test_authored_playtest_headless_marker.py tests/unit/test_backend_passive_deployment.py tests/unit/test_build_runner.py tests/unit/test_bundle_release_rule_is_executable_sql.py tests/unit/test_calc_run.py tests/unit/test_candidate_derived_churn.py tests/unit/test_checkpoint_reject_target.py tests/unit/test_claim_precondition_bounded.py tests/unit/test_cli_refusals_tui.py tests/unit/test_config_graph_integrity.py tests/unit/test_conversation_media_display.py tests/unit/test_cpu_removal_reconciliation.py tests/unit/test_datadir_guardrail.py tests/unit/test_debugctl_await_reconcile.py tests/unit/test_deployment_quiescence.py tests/unit/test_deployment_quiescence_process_identity.py tests/unit/test_direct_code_relay.py tests/unit/test_dotenv_boot_contract.py tests/unit/test_dpe_receipt_review.py tests/unit/test_dpe_refusal_boundaries/test_measured_failure.py tests/unit/test_dpe_refusal_progress/test_correction_boundaries.py tests/unit/test_driver_inbox_sender_kind.py tests/unit/test_driver_message_refs_schema.py tests/unit/test_driver_offline_takeover.py tests/unit/test_driver_postcompact_guidance_standing_only.py tests/unit/test_driver_self_register_actual.py tests/unit/test_dsh_driver_activity_stamp.py tests/unit/test_event_loop_lag.py tests/unit/test_every_private_table_reader_is_judged_at_the_read.py tests/unit/test_fixture_gate_settings_have_a_carrier.py tests/unit/test_forge_dryrun_smoke.py tests/unit/test_gate_binding_exit_codes.py tests/unit/test_gate_consumer_composition.py tests/unit/test_gate_run_has_no_implicit_janitor.py tests/unit/test_gate_run_unknown_versus_unanswerable.py tests/unit/test_generated_source_role_admission.py tests/unit/test_git_artifact_rows_are_private.py tests/unit/test_git_history_tool.py tests/unit/test_godot_lifecycle.py tests/unit/test_godot_owned_script_evidence.py tests/unit/test_godot_retention_selected_inode.py tests/unit/test_godot_script_progress.py tests/unit/test_godot_vision.py tests/unit/test_harness_render_queue.py tests/unit/test_health_reports_process_age.py tests/unit/test_host_identity_slots.py tests/unit/test_host_injected_kwargs_are_declared.py tests/unit/test_host_live_deployment_observation.py tests/unit/test_imported_pipeline_seed.py tests/unit/test_knowledge_sync.py tests/unit/test_launcher_node_profiles.py tests/unit/test_llm_deadline.py tests/unit/test_loop_items_implemented.py tests/unit/test_mcp_authorization_offloop.py tests/unit/test_mcp_router.py tests/unit/test_mem_peak_watch.py tests/unit/test_model_routes.py tests/unit/test_model_routes_input.py tests/unit/test_native_completion_metadata.py tests/unit/test_native_direct_code.py tests/unit/test_native_effect_recovery.py tests/unit/test_native_starved_current_owner.py tests/unit/test_no_undefined_names.py tests/unit/test_normal_gate_preparation.py tests/unit/test_novel_configs.py tests/unit/test_novel_tools.py tests/unit/test_owner_group_send.py tests/unit/test_pdf_read.py tests/unit/test_pipeline_import_config_name.py tests/unit/test_playtest_caller_budget.py tests/unit/test_project_archive_20261118.py tests/unit/test_project_catalog_paging_agree.py tests/unit/test_project_privacy_rev3.py tests/unit/test_provisional_round_cannot_conclude_success.py tests/unit/test_readme_delivery_regression.py tests/unit/test_registration_transaction.py tests/unit/test_release_fail_fast.py tests/unit/test_repo_gate_admission.py tests/unit/test_repo_gate_identity_from_report_dir.py tests/unit/test_repository_host_config.py tests/unit/test_retention_reaper.py tests/unit/test_round_feedback.py tests/unit/test_run_list_window_20261118.py tests/unit/test_run_pwmcp_stale_lock.py tests/unit/test_run_tests_refuses_the_process_cwd.py tests/unit/test_run_tests_storage_namespace.py tests/unit/test_run_tests_unmeasured_declaration.py tests/unit/test_scheduler_hung_claims_off_loop.py tests/unit/test_scheduler_maintenance_admission.py tests/unit/test_scheduler_skillflow_connection_lock.py tests/unit/test_semantic_immutable_snapshots.py tests/unit/test_semantic_owner_activation.py tests/unit/test_semantic_readonly_exclusion.py tests/unit/test_shard_by_duration.py tests/unit/test_source_files_are_intact.py tests/unit/test_sse_manager.py tests/unit/test_state_initialization_read_amplification.py tests/unit/test_state_p3_checkpoint_entry.py tests/unit/test_state_p3_fix_round1.py tests/unit/test_state_p3_fix_round2.py tests/unit/test_state_p3_fix_round3.py tests/unit/test_state_project_privacy.py tests/unit/test_state_subagents_retire_race.py tests/unit/test_state_wait_bounds.py tests/unit/test_step_scheduler.py tests/unit/test_steward_capabilities.py tests/unit/test_steward_channel_login_requests.py tests/unit/test_steward_dev_mcp.py tests/unit/test_steward_family.py tests/unit/test_steward_oauth_google.py tests/unit/test_steward_schedules.py tests/unit/test_steward_world_isolation.py tests/unit/test_task_card_shape_is_validated.py tests/unit/test_todo_finish_on_real_state.py tests/unit/test_tree_level_accounting_witnesses.py tests/unit/test_wait_inbox_default.py tests/unit/test_write_opening_coverage.py tests/unit/test_zvec_indexer.py tests/unit/test_zvec_worker_source_root.py tests/writing_bench/test_bench.py tests/writing_bench/test_observed_session_real_path.py tests/writing_bench/test_review_schema.py tests/writing_bench/test_workflow.py",
+   "wall_seconds": 1669.8,
+   "exit": 1,
+   "log": "logs/shard2.log",
+   "argv_file": "logs/shard2.argv"
+  },
+  {
+   "what": "shard 3",
+   "command": "docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -e HOME=/tmp/armhome -e PYTHONPATH=/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/.AItelier/director/work/fullsuite-1201:/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/AItelier/.git:/home/linxuhao/AItelier/.git:ro -w /home/linxuhao/.AItelier/director/work/fullsuite-1201 aitelier:latest python -m pytest -q -p no:cacheprovider --durations=0 tests/contracts/director_messaging/test_adapters_and_guide.py tests/contracts/director_messaging/test_sqlite_proof.py tests/integration/test_accepted_package_input_binding.py tests/integration/test_artifact_native_projection.py tests/integration/test_checkpoint_observation.py tests/integration/test_completion_stream_headers_20261118.py tests/integration/test_config_routers.py tests/integration/test_design_review_flow.py tests/integration/test_dpe_claimed_review_scope.py tests/integration/test_driver_user_message_route.py tests/integration/test_durable_review_input_composition.py tests/integration/test_event_loop_completion_offload.py tests/integration/test_explicit_revision.py tests/integration/test_full_pipeline_mocked.py tests/integration/test_full_pipeline_real_runner.py tests/integration/test_me_signin.py tests/integration/test_meta_checkpoint_finalize.py tests/integration/test_readonly_review_dirty_preview.py tests/integration/test_release_projection_matches_apply.py tests/integration/test_run_history.py tests/integration/test_state_burst_send_latency.py tests/integration/test_state_driver_guide.py tests/integration/test_state_evidence_attribution.py tests/integration/test_state_git_candidate_slow_host.py tests/integration/test_state_single_fullpack_custody.py tests/integration/test_steward_group_notice_witness.py tests/integration/test_trace_error_filter_sdk.py tests/integration/test_verified_platform_source_interactions.py tests/integration/test_web_api_meta_routers.py tests/integration/test_web_api_project_routers.py tests/integration/test_web_tools_real.py tests/skillflow/test_coding_impl_busy_gate.py tests/skillflow/test_coding_impl_gate.py tests/skillflow/test_coding_impl_implement_evidence.py tests/unit/test_a_round_reports_what_it_paid_twice_for.py tests/unit/test_addon_converter_bridge.py tests/unit/test_addon_registry.py tests/unit/test_ai_router_deepseek_images.py tests/unit/test_anthropic55_wire.py tests/unit/test_apply_state_atomic.py tests/unit/test_bundle_store_plan_outside_write_lock.py tests/unit/test_candidate_independent_metadata.py tests/unit/test_checkpoint_answers_the_pinned_graph.py tests/unit/test_checkpoint_survives_restart.py tests/unit/test_cli_intent_detection.py tests/unit/test_closed_backend_git.py tests/unit/test_closed_backend_git_r2.py tests/unit/test_coding_impl_node_gate_partial.py tests/unit/test_coding_impl_self_verification.py tests/unit/test_compose_semantic_worker_pin.py tests/unit/test_conversation_attachments.py tests/unit/test_current_run_resource_recovery.py tests/unit/test_db_manager.py tests/unit/test_deployment_gate_measures_work.py tests/unit/test_deployment_quiescence_observation_tool.py tests/unit/test_deployment_readonly_search.py tests/unit/test_diagnostic_output_targets.py tests/unit/test_documented_gate_paths_exist.py tests/unit/test_dpe_final_execution.py tests/unit/test_dpe_refusal_boundaries/test_boundaries.py tests/unit/test_dpe_test_caller_budget.py tests/unit/test_driver_auth_matrix.py tests/unit/test_driver_inbox_refusals.py tests/unit/test_driver_question_answers.py tests/unit/test_driver_user_message.py tests/unit/test_dsh_driver.py tests/unit/test_dsh_driver_schema_race.py tests/unit/test_dsh_route_input.py tests/unit/test_dsh_todo_package.py tests/unit/test_every_step_driver_handles_cancellation.py tests/unit/test_fallible_is_declared_not_listed.py tests/unit/test_gate_admission_busy_clean.py tests/unit/test_gate_queue_installer.py tests/unit/test_gate_report.py tests/unit/test_gate_run_installer.py tests/unit/test_godot_compile_phase_evidence.py tests/unit/test_godot_only_deployment_scope.py tests/unit/test_godot_owner_database_lifetime.py tests/unit/test_godot_retention_pattern_union.py tests/unit/test_godot_sidecar_serves_the_checkout.py tests/unit/test_health_reports_the_gate_export.py tests/unit/test_http_response_compression_1129f.py tests/unit/test_importability_gate.py tests/unit/test_javascript_lint_owned_boundary.py tests/unit/test_json_mixed_write_integrity.py tests/unit/test_launch_precondition.py tests/unit/test_live_runtime_compose_capture.py tests/unit/test_media_mcp_job_wait.py tests/unit/test_migrate_bundle_store_verify.py tests/unit/test_native_starved_output.py tests/unit/test_native_starved_output_integrity.py tests/unit/test_new_state_project_stays_private.py tests/unit/test_no_self_call_collapse.py tests/unit/test_normal_checkpoint_protocol.py tests/unit/test_novel_final_state_prompts.py tests/unit/test_novel_scaffold_git_freeze.py tests/unit/test_office_media_types.py tests/unit/test_owner_text.py tests/unit/test_planner_prompt_guardrails.py tests/unit/test_playtest_repeat_owner_wait.py tests/unit/test_postcompact_driver_hook.py tests/unit/test_postcompact_guidance_newest.py tests/unit/test_public_catalog_source_path.py tests/unit/test_public_evidence_report_ref.py tests/unit/test_quota_hold.py tests/unit/test_read_cache_serves_stale_while_refreshing_20261118.py tests/unit/test_relay_selected_protocol.py tests/unit/test_report_refs_tool.py tests/unit/test_repos_enrichment_memo_20261119.py tests/unit/test_repository_gate_imports.py tests/unit/test_repository_host_boundary.py tests/unit/test_request_identity_scope.py tests/unit/test_run_isolation_preclaim_identity.py tests/unit/test_run_tests_baseline_wiring.py tests/unit/test_run_tests_pytest_wall.py tests/unit/test_run_tests_storage_boundaries.py tests/unit/test_run_tests_storage_exhaustion.py tests/unit/test_run_tests_surfaces_install_failure.py tests/unit/test_scheduler_sweep_lifespan.py tests/unit/test_scoped_gate.py tests/unit/test_seed_text_not_dropped.py tests/unit/test_semantic_control_contention.py tests/unit/test_semantic_only_deployment_scope.py tests/unit/test_send_user_message_attachments.py tests/unit/test_state_add_nodes_command_schema.py tests/unit/test_state_changes.py tests/unit/test_state_external.py tests/unit/test_state_issue_moot_resolution.py tests/unit/test_state_migration.py tests/unit/test_state_p4_review_independence.py tests/unit/test_state_receipt_read.py tests/unit/test_state_relay.py tests/unit/test_state_review_dispatch.py tests/unit/test_state_step_23_1_upgrade.py tests/unit/test_step_tool_constraints.py tests/unit/test_steward_channels.py tests/unit/test_steward_connection_proposals.py tests/unit/test_steward_groups.py tests/unit/test_steward_home.py tests/unit/test_steward_oauth_confirm.py tests/unit/test_steward_proposals.py tests/unit/test_steward_wake_pdf_fixture.py tests/unit/test_task_write_scope.py tests/unit/test_todo_plan_cli.py tests/unit/test_tool_root_guard_inventory.py tests/unit/test_truncation_is_not_a_formatting_mistake.py tests/unit/test_tui_chat_replacement_notice.py tests/unit/test_value_construction_is_not_a_delivery.py tests/unit/test_window_quota_classification.py tests/writing_bench/test_composed_replay_control.py tests/writing_bench/test_missing_read_proof_regression.py tests/writing_bench/test_presented_coverage.py tests/writing_bench/test_reading_guard_mutation_survivors_killed.py tests/writing_bench/test_review_host_boundary.py tests/writing_bench/test_reviewer_r2_mutation_survivors_killed.py",
+   "wall_seconds": 1408.3,
+   "exit": 0,
+   "log": "logs/shard3.log",
+   "argv_file": "logs/shard3.argv"
+  },
+  {
+   "what": "classification re-run of the only red file, with the HOME directory the argv names actually created inside the container",
+   "command": "docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -e HOME=/tmp/armhome -e PYTHONPATH=/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/.AItelier/director/work/fullsuite-1201:/home/linxuhao/.AItelier/director/work/fullsuite-1201 -v /home/linxuhao/AItelier/.git:/home/linxuhao/AItelier/.git:ro -w /home/linxuhao/.AItelier/director/work/fullsuite-1201 aitelier:latest bash -c 'mkdir -p /tmp/armhome && exec python -m pytest -q -p no:cacheprovider --durations=0 tests/integration/test_steward_group_witness.py'",
+   "wall_seconds": 96.2,
+   "exit": 0,
+   "log": "logs/rerun-home-created.log",
+   "pytest_summary_line": "9 passed, 1 warning in 84.76s (0:01:24)",
+   "differs_from_measured_shape_only_in": "the container command is `bash -c 'mkdir -p /tmp/armhome && exec python -m pytest ...'` instead of `python -m pytest ...`: same image, same mounts, same -u, same -e HOME=/tmp/armhome, same pytest flags"
+  }
+ ],
+ "shard_wall_seconds": {
+  "0": {
+   "files": 329,
+   "wall_seconds": 1635.3,
+   "exit": 0,
+   "passed": 4799,
+   "failed": 0,
+   "skipped": 119,
+   "errors": 0,
+   "deselected": 6,
+   "pytest_summary_line": "4799 passed, 119 skipped, 6 deselected, 11 warnings in 1612.88s (0:26:52)",
+   "log": "logs/shard0.log"
+  },
+  "1": {
+   "files": 156,
+   "wall_seconds": 1629.7,
+   "exit": 0,
+   "passed": 2898,
+   "failed": 0,
+   "skipped": 3,
+   "errors": 0,
+   "deselected": 13,
+   "pytest_summary_line": "2898 passed, 3 skipped, 13 deselected, 3 warnings, 15 subtests passed in 1609.28s (0:26:49)",
+   "log": "logs/shard1.log"
+  },
+  "2": {
+   "files": 155,
+   "wall_seconds": 1669.8,
+   "exit": 1,
+   "passed": 3215,
+   "failed": 2,
+   "skipped": 4,
+   "errors": 0,
+   "deselected": 8,
+   "pytest_summary_line": "2 failed, 3215 passed, 4 skipped, 8 deselected, 6 warnings in 1650.63s (0:27:30)",
+   "log": "logs/shard2.log"
+  },
+  "3": {
+   "files": 155,
+   "wall_seconds": 1408.3,
+   "exit": 0,
+   "passed": 3136,
+   "failed": 0,
+   "skipped": 1,
+   "errors": 0,
+   "deselected": 18,
+   "pytest_summary_line": "3136 passed, 1 skipped, 18 deselected, 6 warnings, 21 subtests passed in 1379.66s (0:22:59)",
+   "log": "logs/shard3.log"
+  }
+ },
+ "per_shard_detail": {
+  "0": {
+   "files": 329,
+   "start_utc": "2026-12-01T09:17:07Z",
+   "end_utc": "2026-12-01T09:44:23Z",
+   "wall_seconds": 1635.3,
+   "exit": 0,
+   "pytest_summary_line": "4799 passed, 119 skipped, 6 deselected, 11 warnings in 1612.88s (0:26:52)",
+   "pytest_reported_seconds": 1612.88,
+   "passed": 4799,
+   "failed": 0,
+   "skipped": 119,
+   "errors": 0,
+   "deselected": 6,
+   "subtests_passed": 0,
+   "files_with_durations_rows": 209,
+   "durations_rows_seconds": 1570.6,
+   "log": "logs/shard0.log",
+   "failed_nodes": []
+  },
+  "1": {
+   "files": 156,
+   "start_utc": "2026-12-01T09:17:07Z",
+   "end_utc": "2026-12-01T09:44:17Z",
+   "wall_seconds": 1629.7,
+   "exit": 0,
+   "pytest_summary_line": "2898 passed, 3 skipped, 13 deselected, 3 warnings, 15 subtests passed in 1609.28s (0:26:49)",
+   "pytest_reported_seconds": 1609.28,
+   "passed": 2898,
+   "failed": 0,
+   "skipped": 3,
+   "errors": 0,
+   "deselected": 13,
+   "subtests_passed": 15,
+   "files_with_durations_rows": 155,
+   "durations_rows_seconds": 1582.2,
+   "log": "logs/shard1.log",
+   "failed_nodes": []
+  },
+  "2": {
+   "files": 155,
+   "start_utc": "2026-12-01T09:17:07Z",
+   "end_utc": "2026-12-01T09:44:57Z",
+   "wall_seconds": 1669.8,
+   "exit": 1,
+   "pytest_summary_line": "2 failed, 3215 passed, 4 skipped, 8 deselected, 6 warnings in 1650.63s (0:27:30)",
+   "pytest_reported_seconds": 1650.63,
+   "passed": 3215,
+   "failed": 2,
+   "skipped": 4,
+   "errors": 0,
+   "deselected": 8,
+   "subtests_passed": 0,
+   "files_with_durations_rows": 153,
+   "durations_rows_seconds": 1624.4,
+   "log": "logs/shard2.log",
+   "failed_nodes": [
+    "tests/integration/test_steward_group_witness.py::test_the_press_witness_one_run_real_backend_real_dsh_adapter_and_recording",
+    "tests/integration/test_steward_group_witness.py::test_the_two_group_witness_a_never_reaches_b_nor_the_owner_and_each_reminder_goes_to_its_group"
+   ]
+  },
+  "3": {
+   "files": 155,
+   "start_utc": "2026-12-01T09:17:07Z",
+   "end_utc": "2026-12-01T09:40:36Z",
+   "wall_seconds": 1408.3,
+   "exit": 0,
+   "pytest_summary_line": "3136 passed, 1 skipped, 18 deselected, 6 warnings, 21 subtests passed in 1379.66s (0:22:59)",
+   "pytest_reported_seconds": 1379.66,
+   "passed": 3136,
+   "failed": 0,
+   "skipped": 1,
+   "errors": 0,
+   "deselected": 18,
+   "subtests_passed": 21,
+   "files_with_durations_rows": 150,
+   "durations_rows_seconds": 1351.7,
+   "log": "logs/shard3.log",
+   "failed_nodes": []
+  }
+ },
+ "total_wall_seconds": 6343.1,
+ "max_shard_wall_seconds": 1669.8,
+ "wall_clock_seconds_of_the_shape": 1669.8,
+ "pytest_reported_seconds_summed": 6252.5,
+ "counts": {
+  "passed": 14048,
+  "failed": 2,
+  "skipped": 127,
+  "errors": 0,
+  "deselected": 45,
+  "subtests_passed": 36
+ },
+ "slowest_files": [
+  {
+   "file": "tests/integration/test_driver_node_suite_runs.py",
+   "seconds": 238.62
+  },
+  {
+   "file": "tests/unit/test_dsh_host.py",
+   "seconds": 219.06
+  },
+  {
+   "file": "tests/integration/test_backend_shutdown.py",
+   "seconds": 104.1
+  },
+  {
+   "file": "tests/unit/test_prose_corruption_catalog.py",
+   "seconds": 97.02
+  },
+  {
+   "file": "tests/unit/test_state_wait_contention.py",
+   "seconds": 93.7
+  },
+  {
+   "file": "tests/unit/test_harness_render_queue.py",
+   "seconds": 92.84
+  },
+  {
+   "file": "tests/unit/test_anonymous_note_readers_judge_the_project.py",
+   "seconds": 92.14
+  },
+  {
+   "file": "tests/unit/test_relay_selected_protocol.py",
+   "seconds": 91.92
+  },
+  {
+   "file": "tests/unit/test_owner_questions.py",
+   "seconds": 89.59
+  },
+  {
+   "file": "tests/skillflow/test_coding_impl_failed_candidate.py",
+   "seconds": 82.59
+  }
+ ],
+ "slowest_files_basis": "sum of that file's --durations=0 call+setup+teardown rows in the shard that ran it; shards are disjoint so no file is split",
+ "host_load": {
+  "cpus": 16,
+  "at_launch": "load average 4.58 5.77 4.84, Mem 14G used / 8G available of 22G",
+  "mid_run": "load average 7.01 7.64 6.54 at 09:28:14Z and 7.40 8.51 7.70 at 09:39:01Z",
+  "why_it_matters": "each shard was capped at 2 CPUs / 2 GiB and four ran at once, so the shape itself is the main load; the numbers are what this host produced under that load, not a quiet-host floor"
+ },
+ "concurrency": {
+  "my_containers_max": 4,
+  "host_total_max_observed": 7,
+  "foreign_note": "another driver's arms started aitelier:latest pytest containers at 09:27:08Z-09:37:06Z (up to 3 at once) while my four ran, so the host briefly carried 7 pytest containers; the four-container cap bounds what I launch, not what another driver launches. Timeline in logs/concurrency-timeline.txt, 30 s resolution.",
+  "foreign_clear_waits": [
+   {
+    "when": "before the shard launch",
+    "log": "logs/foreign-poll.txt",
+    "result": "two foreign pytest containers were live at 09:16:01Z; clear at poll 1 (09:17:01Z), shards launched 09:17:07Z"
+   },
+   {
+    "when": "before the classification re-run",
+    "log": "logs/foreign-poll-reruns.txt",
+    "result": "one foreign pytest container stayed live through six 60 s polls; the re-run is a single container, so it launched anyway with host total 2, well inside the cap"
+   }
+  ]
+ },
+ "concentration": {
+  "verdict": "spread",
+  "one_line": "spread across the tree, not concentrated in a few files: the top ten files are 1201.58 s of 6128.9 s (19.6%), the slowest single file 238.62 s (3.9%), 50% of the file time needs 51 files (6.4% of the 795 files) and 80% needs 165 (20.8%)",
+  "denominator_seconds": 6128.9,
+  "denominator_note": "sum of every per-file (call+setup+teardown) total parsed from the four shard logs' --durations=0 sections, over the 667 files that have at least one listed row; the other 128 of the 795 files in the selection have no row at all (every row under 5 ms, which pytest hides even at --durations=0), so they contribute 0 s here",
+  "files_with_durations_rows": 667,
+  "files_in_selection": 795,
+  "files_with_no_listed_row": 128,
+  "durations_rows_parsed": 13715,
+  "top10_seconds": 1201.58,
+  "top10_share": 0.1961,
+  "top10_share_percent": 19.6,
+  "files_for_50_percent": 51,
+  "files_for_50_percent_share_of_selection": 6.4,
+  "files_for_80_percent": 165,
+  "files_for_80_percent_share_of_selection": 20.8,
+  "slowest_file": "tests/integration/test_driver_node_suite_runs.py",
+  "slowest_file_seconds": 238.62,
+  "slowest_file_share_percent": 3.9,
+  "median_file_seconds": 3.09,
+  "reading": "no single file dominates (the slowest is 3.9% of file time; the top ten 19.6%, ~13x their equal share among the 667 files that have rows), yet the tail is heavy: half the file time sits in 51 files, 6.4% of the 795 that ran, so shaving 'a few slow files' buys little - a cheaper gate has to reach dozens of files, and the duration-based split has to keep balancing the tail, not the median",
+  "derived_by": "python3 /home/linxuhao/.AItelier/director/reports/fullsuite-1201/concentration.py --json",
+  "evidence": [
+   "logs/shard0.log",
+   "logs/shard1.log",
+   "logs/shard2.log",
+   "logs/shard3.log"
+  ],
+  "top10": [
+   {
+    "file": "tests/integration/test_driver_node_suite_runs.py",
+    "seconds": 238.62
+   },
+   {
+    "file": "tests/unit/test_dsh_host.py",
+    "seconds": 219.06
+   },
+   {
+    "file": "tests/integration/test_backend_shutdown.py",
+    "seconds": 104.1
+   },
+   {
+    "file": "tests/unit/test_prose_corruption_catalog.py",
+    "seconds": 97.02
+   },
+   {
+    "file": "tests/unit/test_state_wait_contention.py",
+    "seconds": 93.7
+   },
+   {
+    "file": "tests/unit/test_harness_render_queue.py",
+    "seconds": 92.84
+   },
+   {
+    "file": "tests/unit/test_anonymous_note_readers_judge_the_project.py",
+    "seconds": 92.14
+   },
+   {
+    "file": "tests/unit/test_relay_selected_protocol.py",
+    "seconds": 91.92
+   },
+   {
+    "file": "tests/unit/test_owner_questions.py",
+    "seconds": 89.59
+   },
+   {
+    "file": "tests/skillflow/test_coding_impl_failed_candidate.py",
+    "seconds": 82.59
+   }
+  ]
+ },
+ "findings": [
+  {
+   "id": "wall-clock-of-the-shape",
+   "claim": "Running the whole tree as four concurrent single-worker containers costs 1669.8 s of wall clock (27 m 49 s): the slowest shard is the wall clock, because all four start together and the others finish earlier. The four shard walls sum to 6343.1 s.",
+   "evidence": [
+    "logs/shard0.timing",
+    "logs/shard1.timing",
+    "logs/shard2.timing",
+    "logs/shard3.timing",
+    "logs/shard0.log",
+    "logs/shard1.log",
+    "logs/shard2.log",
+    "logs/shard3.log"
+   ]
+  },
+  {
+   "id": "the-split-balanced-the-estimate-not-the-clock",
+   "claim": "tools/shard_by_duration.py claimed a 0.1 s spread (~1431 s per shard); the measurement delivered 1408.3-1669.8 s, spread 261.5 s, max/min 1.186. A perfect four-way split of the measured work would have been 1585.8 s, so the imbalance cost 84.0 s (5.3%). File count did not predict the wall: shard0 carried 329 files (2.1x shard1-3) and was not the slowest, so per-file collection overhead is not the cause; the durations file predates this tree (tools/test_durations.json last touched 230883a71f, 2026-11-22) and was measured under xdist, which its own docstring says makes its rows worker seconds rather than serial seconds.",
+   "evidence": [
+    "logs/shard0.timing",
+    "tools/test_durations.json",
+    "tools/shard_by_duration.py"
+   ]
+  },
+  {
+   "id": "estimate-undershoots-real-serial-cost",
+   "claim": "The durations file sums to 5603.0 s over 727 files, but the four shards' own --durations=0 rows sum to 6128.9 s, i.e. the estimate under-counted the listed test time by 9.4%. It also knows only 727 of the 795 files; 68 are charged the 1.8 s median and still included.",
+   "evidence": [
+    "logs/shard0.log",
+    "logs/shard1.log",
+    "logs/shard2.log",
+    "logs/shard3.log"
+   ]
+  },
+  {
+   "id": "unattributed-overhead-per-container",
+   "claim": "Each shard's pytest-reported total exceeds the sum of its listed durations rows by 26.2-42.3 s (42.3, 27.1, 26.2, 28.0 s for shards 0-3): collection, conftest import and interpreter exit are real costs of the shape that no per-file ranking shows.",
+   "evidence": [
+    "logs/shard0.log",
+    "logs/shard1.log",
+    "logs/shard2.log",
+    "logs/shard3.log"
+   ]
+  },
+  {
+   "id": "derived-serial-comparison",
+   "claim": "Summing the four measured pytest totals (6252.5 s) against the 1669.8 s wall gives 3.74x. This is DERIVED, not measured, and it is an upper bound on the serial cost: each shard ran while the other three were also running, so no shard ran at full host speed.",
+   "evidence": [
+    "logs/shard0.log",
+    "logs/shard1.log",
+    "logs/shard2.log",
+    "logs/shard3.log"
+   ]
+  },
+  {
+   "id": "selection-is-the-whole-tree",
+   "claim": "795 test files ran (14048 passed, 2 failed, 127 skipped, 36 subtests passed, 45 deselected by pytest.ini's `-m \"not network and not docker and not baked_toolchain\"`). The four shard lists are pairwise disjoint and their union equals every tests/**/test_*.py (verified: rglob count 795 == union 795). The shape uses no xdist, so the two `serial`-marked rows (which a -n run would have to exclude) ran here.",
+   "evidence": [
+    "shards/shard0.txt",
+    "shards/shard1.txt",
+    "shards/shard2.txt",
+    "shards/shard3.txt",
+    "logs/shard0.log"
+   ]
+  },
+  {
+   "id": "the-one-red-is-an-instrument-failure",
+   "claim": "The only red is 2 rows of tests/integration/test_steward_group_witness.py in shard2, both dying before any product code is exercised: `FileNotFoundError: [Errno 2] No such file or directory: '/tmp/armhome/w23-witness-a2vif4wf'` and '/tmp/armhome/w231-witness-ws3i563i' from `tempfile.mkdtemp(prefix=..., dir=Path.home())`. The defect is in the measurement argv: `-e HOME=/tmp/armhome` names a directory docker does not create, and HOME=/tmp/armhome appears nowhere in the tree. Re-run with the same image, mounts, flags and -e HOME=/tmp/armhome but `bash -c 'mkdir -p /tmp/armhome && exec python -m pytest ...'`: rc=0, 9 passed, 1 warning in 84.76s (96.2 s container wall). The failure is therefore environment/instrument, not product.",
+   "evidence": [
+    "logs/shard2.log",
+    "logs/rerun-home-created.log",
+    "logs/rerun-home-created.argv",
+    "logs/rerun-home-created.timing"
+   ]
+  },
+  {
+   "id": "the-shape-writes-into-the-mounted-tree",
+   "claim": "The measured shape is not read-only with respect to the worktree: running pytest as -u 1000:1000 with PYTHONPATH=<tree> left 86 gitignored __pycache__ directories inside it (all with mtime after 09:00Z, none pre-existing). They are ignored by git, so `git status --porcelain` stayed empty, but they were removed before the commit. Setting PYTHONDONTWRITEBYTECODE=1 would avoid it.",
+   "evidence": [
+    "logs/pycache-after-run.txt"
+   ]
+  },
+  {
+   "id": "no-unclassified-red",
+   "claim": "Nothing is left unclassified: 2 red rows, both reproduced by their own traceback and both green under the one-variable-different re-run; 0 product failures, 0 rows whose class is unknown.",
+   "evidence": [
+    "logs/shard2.log",
+    "logs/rerun-home-created.log"
+   ]
+  },
+  {
+   "id": "host-load-and-foreign-concurrency",
+   "claim": "The numbers are this host's, not a quiet floor: load average 4.58 at launch, 7.01-8.51 mid-run on 16 CPUs, and another driver's aitelier:latest pytest containers ran 09:27:08Z-09:37:06Z (up to 3 at once) alongside my four, so the host briefly carried 7 pytest containers total. My own launches never exceeded four (timeline: mine=4 throughout 09:17:07Z-09:40:36Z).",
+   "evidence": [
+    "logs/host-load.txt",
+    "logs/concurrency-timeline.txt",
+    "logs/docker-ps-during-run.txt",
+    "logs/docker-ps-midrun-0928.txt"
+   ]
+  },
+  {
+   "id": "the-tool-was-usable-as-documented",
+   "claim": "`python3 tools/shard_by_duration.py split -n 4 --out-dir /tmp/shards-1201` worked exactly as its --help says: it wrote shard<i>.txt one-file-per-line, printed per-shard estimates and the median charge to stderr, and needed no arguments beyond -n. `measure` was not needed; the --durations=0 sections of these very logs can feed it (each shard log is a serial log, so :LIST residuals apply).",
+   "evidence": [
+    "shards/shard0.txt",
+    "logs/shard0.log"
+   ]
+  },
+  {
+   "id": "cost-concentration",
+   "claim": "The cost is spread across the tree, not concentrated in a few files: the top ten files are 1201.58 s of 6128.9 s (19.6%), the slowest single file 238.62 s (3.9%), 50% of the file time needs 51 files (6.4% of the 795 files) and 80% needs 165 (20.8%). Denominator: 6128.9 s of listed per-file time over 667 files with rows (795 files ran). Concentrated would mean the top ten carrying most of the time; they carry a fifth, so the answer is spread - with a heavy tail that makes the exact p95 of the tail, not the top files, the thing a cheaper gate has to attack.",
+   "evidence": [
+    "logs/shard0.log",
+    "logs/shard1.log",
+    "logs/shard2.log",
+    "logs/shard3.log"
+   ]
+  }
+ ],
+ "verdicts": [
+  {
+   "shard": 0,
+   "exit": 0,
+   "verdict": "green",
+   "basis": "4799 passed, 119 skipped, 6 deselected, 0 failed in 1612.88s; log logs/shard0.log"
+  },
+  {
+   "shard": 1,
+   "exit": 0,
+   "verdict": "green",
+   "basis": "2898 passed, 3 skipped, 13 deselected, 15 subtests passed, 0 failed in 1609.28s; log logs/shard1.log"
+  },
+  {
+   "shard": 2,
+   "exit": 1,
+   "verdict": "2 red, both classified environment/instrument; NOT called green",
+   "basis": "3215 passed, 4 skipped, 8 deselected, 2 failed in 1650.63s. Both failures are tests/integration/test_steward_group_witness.py rows that abort at tempfile.mkdtemp(dir=Path.home()) because the argv's HOME=/tmp/armhome does not exist; re-run with that directory created inside the same image/mounts/flags gives 9 passed (logs/rerun-home-created.log). No product failure observed; the file was not observed green under the exact measured argv, so shard2 is not a green shard."
+  },
+  {
+   "shard": 3,
+   "exit": 0,
+   "verdict": "green",
+   "basis": "3136 passed, 1 skipped, 18 deselected, 21 subtests passed, 0 failed in 1379.66s; log logs/shard3.log"
+  },
+  {
+   "overall": true,
+   "verdict": "the shape is usable and its cost is stated",
+   "basis": "wall clock 1669.8 s (the maximum shard wall) for the whole tests/ selection, 4 containers of 2 CPU / 2 GiB, one pytest process each, no xdist; 2 red rows, 0 of them product failures, 0 unclassified."
+  }
+ ]
+}

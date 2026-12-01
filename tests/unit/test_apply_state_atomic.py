@@ -252,3 +252,169 @@ class TestValidateEvents:
                  "changes": {"tier": 9}, "reason": "no card"},
             ], 1)
         assert ns.load_characters(tmp_path)["林凡"]["power_level"] == 10
+
+
+class TestARefToSomethingThatDoesNotExistWritesNothing:
+    """A journal's thread_updates / arc_updates / appearances may only name
+    things that ALREADY exist (a thread may instead say `action: register`).
+
+    An unknown name there used to be a line in apply_report.json's warnings,
+    produced AFTER the chapter had been booked and committed, so the loss was
+    invisible to everybody: an "unknown thread" hint never reached threads.yaml
+    (the thread kept its old last_hint and got no ledger row), an "unknown arc"
+    node completion never reached the arc (the frontier never advanced), and an
+    alias appearance never set the card's last_appearance while the reverse
+    index filed the alias as a SECOND person — the one-person-two-cards split
+    validate_events already refuses for events[]. So the refusal has to happen
+    where validate_events does: before the transaction opens, so a refused
+    journal writes no byte at all.
+    """
+
+    def _journal(self, **refs):
+        record = {"chapter": 1, "title": "x", "summary": "林凡突破。",
+                  "events": [{"entity_type": "protagonist", "entity_name": "林凡",
+                              "changes": {"power_level": 15}, "reason": "突破"}],
+                  "appearances": [{"name": "林凡"}]}
+        record.update(refs)
+        return record
+
+    def _refused(self, ws, match):
+        with pytest.raises(ValueError, match=match) as e:
+            apply_state(workspace_root=str(ws))
+        return str(e.value)
+
+    def _assert_nothing_written(self, ws):
+        assert _git_status(ws) == "", "a refused journal must write no byte"
+        assert not ns.chapter_dir(ws, 1).exists()
+        assert ns.written_chapters(ws) == []
+        assert ns.next_chapter_number(ws) == 1   # a retry books the SAME chapter
+        # the earlier entries in the same journal must not have been posted
+        assert ns.load_characters(ws)["林凡"]["power_level"] == 10
+
+    def _scaffold(self, tmp_path):
+        _seed(tmp_path, git=True)
+        _write_prose(tmp_path, GOOD_PROSE)
+        assert _git_status(tmp_path) == "", "seed must start from a clean tree"
+
+    def _threads_bytes(self, ws):
+        return (ns.bible_dir(ws) / "threads.yaml").read_bytes()
+
+    def _arcs_bytes(self, ws):
+        return (ns.bible_dir(ws) / "arcs.yaml").read_bytes()
+
+    # ── threads ──
+
+    def test_an_unknown_thread_ref_is_refused_and_teaches_register(self, tmp_path):
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal(thread_updates=[
+            {"name": "改名前伏笔", "action": "hint", "detail": "提了一句"}]))
+        before = self._threads_bytes(tmp_path)
+        msg = self._refused(tmp_path, "thread_updates")
+        assert "改名前伏笔" in msg
+        assert "register" in msg                     # the legal alternative
+        assert "改过名" in msg                       # the stale-canon possibility
+        self._assert_nothing_written(tmp_path)
+        assert self._threads_bytes(tmp_path) == before
+
+    def test_register_is_the_legal_way_to_name_a_new_thread(self, tmp_path):
+        """ONE journal, brand-new thread: register first, hint second. A name
+        registered EARLIER IN THE SAME LIST counts as known — the rule
+        validate_events already uses for `create: true` — so this must book,
+        while a record that only hints an unknown name is refused (above)."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal(thread_updates=[
+            {"name": "新伏笔", "action": "register", "detail": "铜铃发热"},
+            {"name": "新伏笔", "action": "hint", "detail": "又响了一次"}]))
+        result = apply_state(workspace_root=str(tmp_path))
+        assert result["applied"] is True and result["chapter"] == 1
+        assert not any("unknown thread" in w for w in result["warnings"])
+        threads = ns.load_yaml(ns.bible_dir(tmp_path) / "threads.yaml")
+        t = next(t for t in threads if t["name"] == "新伏笔")
+        assert t["introduced_chapter"] == 1
+        assert t["hint_count"] == 1 and t["last_hint"] == "又响了一次"
+
+    # ── arcs ──
+
+    def test_an_unknown_arc_ref_is_refused_and_names_the_existing_arcs(self, tmp_path):
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal(arc_updates=[
+            {"name": "另一条线", "nodes_completed": ["n1"]}]))
+        before = self._arcs_bytes(tmp_path)
+        msg = self._refused(tmp_path, "arc_updates")
+        assert "另一条线" in msg and "求道长生" in msg
+        self._assert_nothing_written(tmp_path)
+        assert self._arcs_bytes(tmp_path) == before
+
+    def test_an_unknown_node_inside_a_known_arc_is_refused(self, tmp_path):
+        """The other half of the same loss: the arc exists, the node does not,
+        so the claimed completion vanished and the frontier never moved."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal(arc_updates=[
+            {"name": "求道长生", "nodes_completed": ["n9"]}]))
+        before = self._arcs_bytes(tmp_path)
+        msg = self._refused(tmp_path, "arc_updates")
+        assert "求道长生" in msg and "n9" in msg
+        self._assert_nothing_written(tmp_path)
+        assert self._arcs_bytes(tmp_path) == before
+        arcs = ns.load_yaml(ns.bible_dir(tmp_path) / "arcs.yaml")
+        assert all(nd["status"] == "pending" for nd in arcs[0]["nodes"])
+
+    # ── appearances ──
+
+    def test_an_appearance_under_an_alias_is_refused_with_the_canonical_name(
+            self, tmp_path):
+        """王长老 is 王老's alias (the seed's card carries it). Booking under it
+        set no card's last_appearance and added a second person to the reverse
+        index — a split that only shows up chapters later."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal(
+            appearances=[{"name": "林凡"}, {"name": "王长老"}]))
+        msg = self._refused(tmp_path, "appearances")
+        assert "王长老" in msg and "王老" in msg
+        self._assert_nothing_written(tmp_path)
+        assert "last_appearance" not in ns.load_characters(tmp_path)["王老"]
+        assert not ns.character_path(tmp_path, "王长老").exists()
+        index = ns.load_yaml(ns.state_dir(tmp_path) / "index.yaml") or {}
+        assert "王长老" not in (index.get("by_character") or {})
+
+    def test_a_cardless_walk_on_still_books_with_a_warning(self, tmp_path):
+        """出场不建档,记事件才建档 — no card and nobody's alias is legitimate."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal(
+            appearances=[{"name": "林凡"}, {"name": "李默"}]))
+        result = apply_state(workspace_root=str(tmp_path))
+        assert result["applied"] is True and result["chapter"] == 1
+        assert any("appearance logged for unknown character '李默'" in w
+                   for w in result["warnings"])
+        assert not ns.character_path(tmp_path, "李默").exists()
+        index = ns.load_yaml(ns.state_dir(tmp_path) / "index.yaml") or {}
+        assert (index.get("by_character") or {}).get("李默") == [1]
+
+
+class TestReplayStaysTolerantForHistoricJournals:
+    """replay_chapter re-books journals that were WRITTEN by older code (the
+    writing bench's replay guard, the genesis ledger migration). A name that is
+    unknown today was legal when the journal was archived, so replay must keep
+    the warn-and-continue behaviour: the warnings are the audit trail, not a
+    refusal."""
+
+    def test_replay_chapter_still_warns_instead_of_refusing(self, tmp_path):
+        _seed(tmp_path)
+        threads_path = ns.bible_dir(tmp_path) / "threads.yaml"
+        arcs_path = ns.bible_dir(tmp_path) / "arcs.yaml"
+        before_threads, before_arcs = threads_path.read_bytes(), arcs_path.read_bytes()
+        rec = {"chapter": 1, "title": "x", "summary": "旧日记",
+               "events": [], "appearances": [],
+               "thread_updates": [{"name": "改名前伏笔", "action": "hint",
+                                   "detail": "旧名"}],
+               "arc_updates": [{"name": "已删的线", "nodes_completed": ["n1"]},
+                               {"name": "求道长生", "nodes_completed": ["n9"]}]}
+
+        warnings = ns.replay_chapter(tmp_path, 1, rec)   # must not raise
+
+        assert any("unknown thread" in w and "改名前伏笔" in w for w in warnings)
+        assert any("unknown arc" in w and "已删的线" in w for w in warnings)
+        assert any("unknown node" in w and "n9" in w for w in warnings)
+        assert threads_path.read_bytes() == before_threads
+        assert arcs_path.read_bytes() == before_arcs
+        assert not (ns.ledger_dir(tmp_path) / "threads" / "改名前伏笔.jsonl").exists()

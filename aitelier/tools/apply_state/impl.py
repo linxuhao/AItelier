@@ -78,6 +78,14 @@ def apply_state(*, project_root: str = "", workspace_root: str = "",
                          "append-only (rollback goes through git)")
     # Every entity refusal, before a single byte is written (see validate_events).
     ns.validate_events(ws, record.get("events") or [])
+    # Same guarantee for the journal's REFERENCES: unknown thread (a hint for a
+    # thread that is not in threads.yaml and was not registered here), unknown
+    # arc or node id, and an appearance booked under an alias instead of the
+    # card's canonical name. Without this they were only warnings in the
+    # report: the chapter was booked and the reference was silently dropped.
+    # Deliberately NOT inside ns.replay_chapter, which replays historic
+    # journals and must stay tolerant (see validate_refs' docstring).
+    ns.validate_refs(ws, record)
 
     title = str(record.get("title") or "").strip()
     warnings: list[str] = []

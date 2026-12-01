@@ -272,12 +272,14 @@ def test_apply_state_node_warnings_and_arc_autocomplete(tmp_path):
             # updates — so this resolve happens while n2 is still pending → warn.
             {"name": "身世之谜", "action": "resolve", "detail": "真相大白"}],
         "arc_updates": [{"name": "求道长生",
-                         "nodes_completed": ["n2", "n1", "n3", "n9"]}],
+                         # an unknown node id would be REFUSED by apply_state
+                         # now (validate_refs) — the tolerant warning is
+                         # replay_chapter's, see test_apply_state_atomic.py.
+                         "nodes_completed": ["n2", "n1", "n3"]}],
     })
     result = apply_state(workspace_root=str(tmp_path))
     joined = " ".join(result["warnings"])
     assert "提前揭开" in joined          # gated resolve before node done
-    assert "unknown node 'n9'" in joined
     assert "out of order" in joined      # n2 completed while frontier was n1
     arcs = ns.load_yaml(ns.bible_dir(tmp_path) / "arcs.yaml")
     assert arcs[0]["status"] == "completed"  # all real nodes done → auto-complete

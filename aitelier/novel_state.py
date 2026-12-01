@@ -549,6 +549,94 @@ def validate_events(ws, events: list[dict]) -> None:
             factions.add(name)
 
 
+def validate_refs(ws, record: dict) -> None:
+    """Every reference a journal makes to something that must already exist.
+
+    The sibling of ``validate_events``, for the OTHER three journal lists, and
+    raised before the first write for the same reason: a chapter is booked, the
+    journal is archived, and then the reference silently goes nowhere. Live
+    shapes of that loss, all of them warnings nobody reads in
+    apply_report.json:
+
+      * ``thread_updates`` naming a thread that is not in threads.yaml with an
+        action other than ``register`` — the hint is dropped, the thread keeps
+        its old ``last_hint``, and threads/<name>.jsonl never gets a row.
+      * ``arc_updates`` naming an arc that is not in arcs.yaml (or a node id
+        that arc does not have) — the claimed node completion vanishes and the
+        frontier never advances.
+      * ``appearances`` naming an ALIAS of an existing card — the card's
+        ``last_appearance`` is never set and the reverse index files the alias
+        as a second person: the "one person, two cards" split that
+        ``validate_events`` already refuses for events[].
+
+    ``register`` is the legal way to name a NEW thread, so a ``register`` entry
+    passes (and a later hint on that same name in the same journal passes too).
+    An appearance for a name with no card that is nobody's alias still books —
+    出场不建档,记事件才建档 — and that stays a warning.
+
+    ``replay_chapter`` deliberately does NOT call this: it replays historic
+    journals and migrations, so it must stay as tolerant as the code that wrote
+    them.
+    """
+    record = record or {}
+    characters = load_characters(ws)
+    aliases = alias_owners(characters)
+
+    threads = load_yaml(bible_dir(ws) / "threads.yaml", []) or []
+    known_threads = {str(t.get("name")) for t in threads}
+    for up in record.get("thread_updates") or []:
+        name = str(up.get("name") or "")
+        action = up.get("action")
+        if name in known_threads:
+            continue
+        if action == "register":
+            known_threads.add(name)   # newly named here; later hints may use it
+            continue
+        raise ValueError(
+            f"thread_updates: 伏笔『{name}』不在 threads.yaml 里，动作 "
+            f"{action!r} 无处可记（hint/resolve/abandon 都只能作用于已登记的"
+            f"伏笔）。新伏笔必须在同一条里用 action: \"register\" 登记 —— "
+            f"register 是给新伏笔命名的唯一合法写法，登记之后 hint/resolve "
+            f"才有落处；若是笔误，请改用 threads.yaml 里的当前名字："
+            f"{'、'.join(sorted(known_threads)) or '（threads.yaml 里还没有伏笔）'}。"
+            f"也可能是这个伏笔在写本章日记之后被改过名（threads.yaml 已换成新"
+            f"名字）：那说明这份日记已过期 —— 要么按当前 canon 重跑本章重新生成"
+            f"日记，要么把日记里的名字改成当前标签。")
+
+    arcs = load_yaml(bible_dir(ws) / "arcs.yaml", []) or []
+    arcs_by_name = {str(a.get("name")): a for a in arcs}
+    for up in record.get("arc_updates") or []:
+        name = str(up.get("name") or "")
+        arc = arcs_by_name.get(name)
+        if arc is None:
+            raise ValueError(
+                f"arc_updates: 故事线『{name}』不在 arcs.yaml 里，这一章声明的"
+                f"节点完成无处可记。故事线是设计阶段定下的结构，不能按章新建 —— "
+                f"只能记到已有故事线上："
+                f"{'、'.join(sorted(arcs_by_name)) or '（arcs.yaml 里还没有故事线）'}。")
+        node_ids = {str(nd.get("id")) for nd in (arc.get("nodes") or [])}
+        for nid in up.get("nodes_completed") or []:
+            if str(nid) in node_ids:
+                continue
+            raise ValueError(
+                f"arc_updates: 故事线『{name}』没有节点『{nid}』—— 它的节点只有："
+                f"{'、'.join(sorted(node_ids)) or '（这条故事线还没有节点）'}。"
+                f"节点完成只能记在已存在的节点上（节点由 arcs.yaml 定义，章内不能"
+                f"新增）；若这一章没走完任何节点，nodes_completed 留空即可。")
+
+    for ap in record.get("appearances") or []:
+        name = str(ap.get("name") or "")
+        canonical = aliases.get(name)
+        if canonical is None:
+            continue                  # no card is still a legal walk-on (warning)
+        raise ValueError(
+            f"appearances: 『{name}』是『{canonical}』的别名（见其角色卡的 "
+            f"aliases），不是另一个人。出场一律记本名『{canonical}』—— 用别名"
+            f"记出场，档案的 last_appearance 记不上，反向索引里还会多出一个"
+            "人（一个人两张卡，此后余额各记各的）。正文里怎么称呼不影响"
+            "分录用哪个名字。")
+
+
 def apply_events(ws, events: list[dict], chapter: int) -> list[str]:
     """Post journal entries to the bible balances. Returns human warnings.
 

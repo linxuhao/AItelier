@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """Compute the AItelier gate plan for a diff.
 
-Stdlib only.  Printing the plan is the default and has no side effects; only
-``--run`` executes the jobs, in order, with fail-fast.  Each job is a separate
-entry with an argv and a reason, so the expensive JS suites are never buried
-inside the serial Python suite.
+Stdlib only, and a pure planner: it prints the plan as JSON and never executes a
+job, so it cannot run pytest on the host.  Each job is a separate entry with an
+argv and a reason.  Running the plan is the caller's business, in a throwaway
+container.
 
 Examples::
 
     python scripts/gate_modes.py --mode targeted --changed tests/unit/test_x.py
     python scripts/gate_modes.py --mode merge --changed core/ai_router.py
-    python scripts/gate_modes.py --mode full --run
+    python scripts/gate_modes.py --mode full
 
 The targeted rule: every changed path must be under tests/, docs/ or design/,
 be a Markdown file anywhere, or be a Python file whose executable AST is
 identical before and after (docstrings normalised to ``ast.Pass``; comments do
 not enter the AST).  Anything else refuses the targeted mode by name.
+
+The whole-tree guards run in every targeted plan except a diff of EXISTING
+pytest test files, which cannot change what the guards read: every changed path
+must be a pytest file under tests/ that is not a guard module itself, nothing may
+be added, deleted or renamed, and git must positively report status ``M`` for
+each of them.  A path git does not report (untracked, for example) is not proven
+and keeps the guards.
 """
 
 from __future__ import annotations
@@ -24,9 +31,8 @@ import argparse
 import ast
 import json
 import subprocess
-import sys
 from pathlib import Path, PurePosixPath
-from typing import Callable, Iterable, Mapping, Optional
+from typing import Iterable, Mapping, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -37,8 +43,6 @@ WHOLE_TREE_GUARDS = [
     "tests/unit/test_truncation_is_not_a_formatting_mistake.py",
     "tests/unit/test_prose_corruption_catalog.py",
 ]
-DRIVER_NODE_SUITE = "tests/integration/test_driver_node_suite_runs.py"
-WEB_VITEST_SUITE = "tests/integration/test_web_suite_runs.py"
 ALLOWED_TREE_PREFIXES = ("tests/", "docs/", "design/")
 
 
@@ -163,6 +167,71 @@ def is_pytest_file(path: str) -> bool:
     )
 
 
+def changed_status_from_git(
+    paths: Iterable[str], base: str = "HEAD", root: Optional[Path] = None
+) -> Optional[dict[str, str]]:
+    """Status letter per changed path, from ``git diff --name-status``.
+
+    ``None`` means git could not answer (no paths, or the command failed), which
+    keeps the whole-tree guards.  Paths git does not report at all (untracked,
+    for example) are absent from the mapping for the same reason: unproven.
+    """
+    tree = Path(root) if root is not None else REPO_ROOT
+    wanted = [path for path in (normalise(p) for p in paths) if path]
+    if not wanted:
+        return None
+    proc = subprocess.run(
+        ["git", "diff", "--name-status", "--no-renames", base, "--", *wanted],
+        cwd=tree,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode:
+        return None
+    status: dict[str, str] = {}
+    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        code = parts[0].strip()
+        path = normalise(parts[-1])
+        if code and path:
+            status[path] = code
+    return status
+
+
+def guards_required(
+    changed_paths: Iterable[str],
+    *,
+    changed_status: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Whether the whole-tree guards must run for this targeted diff.
+
+    The guards read HEAD's ``core/`` + ``templates/`` tree,
+    ``tools/prose_corruptions/*``, the truncation fixtures and each other, so
+    only a diff of EXISTING pytest test files provably cannot change them.  Any
+    doubt — an added, deleted or renamed path, a guard module, a non-test path,
+    or no positive git status — requires the guards.
+    """
+    paths = [normalise(raw) for raw in changed_paths]
+    if not paths or changed_status is None:
+        return True
+    status = {}
+    for raw, code in changed_status.items():
+        path = normalise(raw)
+        if path is not None:
+            status[path] = code
+    for path in paths:
+        if path is None or not is_pytest_file(path):
+            return True
+        if path in WHOLE_TREE_GUARDS:
+            return True
+        if status.get(path) != "M":
+            return True
+    return False
+
+
 def job(name: str, argv: list[str], why: str) -> dict:
     return {"name": name, "argv": argv, "why": why}
 
@@ -175,8 +244,14 @@ def build_plan(
     base: str = "HEAD",
     old_sources: Optional[Mapping[str, Optional[str]]] = None,
     unproven_paths: Iterable[str] = (),
+    changed_status: Optional[Mapping[str, str]] = None,
 ) -> dict:
-    """Build a JSON-serialisable gate plan; never executes anything."""
+    """Build a JSON-serialisable gate plan; never executes anything.
+
+    ``changed_status`` is git's status letter per changed path (``M`` for a
+    modified tracked file).  It is injected rather than read so this function
+    stays hermetic; when it is None the whole-tree guards are required.
+    """
     paths = [normalise(p) or p for p in changed_paths]
     plan: dict = {"mode": mode, "changed_paths": paths, "allowed": True, "jobs": []}
     if mode not in ("targeted", "merge", "full"):
@@ -214,61 +289,39 @@ def build_plan(
                     "The changed pytest files themselves; explicit files, no deselection.",
                 )
             )
-        plan["jobs"].append(
-            job(
-                "whole-tree-guards",
-                PYTEST + WHOLE_TREE_GUARDS,
-                "Prose/structure guards read HEAD and every core module; a "
-                "tests/docs-only diff can break them without touching their files.",
+        if guards_required(paths, changed_status=changed_status):
+            plan["jobs"].append(
+                job(
+                    "whole-tree-guards",
+                    PYTEST + WHOLE_TREE_GUARDS,
+                    "Prose/structure guards read HEAD's core/ and templates/ tree, "
+                    "tools/prose_corruptions/*, the truncation fixtures and each "
+                    "other; a diff that is not purely existing pytest test files "
+                    "can change what they read.",
+                )
             )
-        )
         return plan
 
-    # merge and full keep the complete Python selection.  The two JS pytest
-    # rows are exposed as their own jobs as well: no -m, --deselect, --ignore
-    # or --deselect marker is applied to the Python tree.
+    # merge and full are the repository gate's own selection: plain
+    # `pytest tests`.  Nothing is deselected, ignored or marker-filtered, and
+    # the two JS suites are already selected inside it by their wrapper rows
+    # (tests/integration/test_driver_node_suite_runs.py and
+    # tests/integration/test_web_suite_runs.py), so a separate JS job would pay
+    # them twice.
     plan["jobs"].append(
         job(
             "python-tree",
             list(PYTEST_PLAIN),
-            "Plain `pytest tests`: exactly the repository gate's selection; "
-            "pytest.ini addopts and every marker selection are untouched. "
-            "It also selects the two JS wrapper rows that driver-node-suite and "
-            "web-vitest-suite run on their own, so merge and full pay them twice; "
-            "this job's own wall time is not measured here.",
-        )
-    )
-    plan["jobs"].append(
-        job(
-            "driver-node-suite",
-            PYTEST + [DRIVER_NODE_SUITE],
-            "Driver+director node suite is its own job, so it is not nested in the "
-            "serial Python suite; its wall seconds are in the tests/README.md "
-            "gate-mode table, labelled with the tree they were taken on.",
-        )
-    )
-    plan["jobs"].append(
-        job(
-            "web-vitest-suite",
-            PYTEST + [WEB_VITEST_SUITE],
-            "SPA vitest suite is its own job; its wall seconds are in the "
-            "tests/README.md gate-mode table, labelled with the tree.",
+            "Plain `pytest tests`: exactly the repository gate's selection. "
+            "pytest.ini is untouched and nothing is deselected, ignored or "
+            "marker-filtered. The two JS suites are already selected inside this "
+            "run by their wrapper rows "
+            "(tests/integration/test_driver_node_suite_runs.py and "
+            "tests/integration/test_web_suite_runs.py), so they need no jobs of "
+            "their own.",
         )
     )
     return plan
-
-
-def run_jobs(jobs: Iterable[dict]) -> int:
-    for entry in jobs:
-        print(f"+ {' '.join(entry['argv'])}", file=sys.stderr, flush=True)
-        result = subprocess.run(entry["argv"], check=False)
-        if result.returncode:
-            print(
-                f"gate job {entry['name']} failed with {result.returncode}",
-                file=sys.stderr,
-            )
-            return result.returncode
-    return 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -292,9 +345,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         metavar="PATH=FILE|PATH=-",
         help="pre-diff blob for a path (FILE contents, or - for absent); skips git",
     )
-    parser.add_argument(
-        "--run", action="store_true", help="execute the jobs in order, fail-fast"
-    )
     args = parser.parse_args(argv)
 
     old_sources: dict[str, Optional[str]] = {}
@@ -310,6 +360,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
 
     unproven: list[str] = []
+    changed_status: Optional[dict[str, str]] = None
     if args.mode == "targeted":
         for raw in [*args.changed, *args.paths]:
             path = normalise(raw)
@@ -321,6 +372,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 and not has_git_diff(path, args.base, Path(args.root))
             ):
                 unproven.append(path)
+        changed_status = changed_status_from_git(
+            [*args.changed, *args.paths], args.base, Path(args.root)
+        )
 
     plan = build_plan(
         args.mode,
@@ -329,13 +383,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         base=args.base,
         old_sources=old_sources,
         unproven_paths=unproven,
+        changed_status=changed_status,
     )
     print(json.dumps(plan, indent=2, sort_keys=True))
-    if args.run and plan["allowed"]:
-        return run_jobs(plan["jobs"])
-    if args.run:
-        print(plan["reason"], file=sys.stderr)
-        return 2
     return 0
 
 

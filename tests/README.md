@@ -75,12 +75,13 @@ container needs the (untracked) symlink
 `integrations/dsh-driver/node_modules -> /opt/aitelier-dsh/node_modules`. The
 SPA job also needs `web/node_modules` linked to the same directory.
 
-## Gate modes (2026-11-24)
+## Gate modes
 
-`scripts/gate_modes.py` prints the mode plan as JSON and executes nothing by
-default; `--run` executes its jobs in order, fail-fast. A refusal is a JSON
-plan with `allowed: false`, `offending_path` and `prescribed_mode`.
-Ask it for the plan you are about to pay for (add `--run` only when you mean it):
+`scripts/gate_modes.py` prints the mode plan as JSON and never runs anything: it
+is a pure planner, so it cannot start pytest on the host. Running a printed argv
+is the caller's job, in a throwaway container (see `AGENTS.md`). A refusal is a
+JSON plan with `allowed: false`, `offending_path`/`offending_paths`,
+`prescribed_mode` and `reason`. Ask it for the plan you are about to pay for:
 
 ```bash
 python scripts/gate_modes.py --mode targeted --changed tests/unit/test_gate_modes_plan.py
@@ -88,56 +89,63 @@ python scripts/gate_modes.py --mode targeted --changed tests/unit/test_gate_mode
 
 | Mode | Jobs (in order) | Measured wall seconds |
 |---|---|---|
-| `targeted` (diff rule below) | `affected-tests`, `whole-tree-guards` | affected-tests: 10.797 s (delivered tree, gate-modes-1124, 2026-11-24); whole-tree-guards: 174.420 s (delivered tree, gate-modes-1124, 2026-11-24) |
-| `merge` / `full` | `python-tree`, `driver-node-suite`, `web-vitest-suite` | python-tree: not measured here (the whole ~2.9 h tree; no number invented); driver-node-suite: 253.140 s (delivered tree, gate-modes-1124, 2026-11-24); web-vitest-suite: 89.235 s (delivered tree, gate-modes-1124, 2026-11-24) |
+| `targeted` (rules below) | `affected-tests`, plus `whole-tree-guards` unless the diff is existing pytest test files | affected-tests: 7 s; whole-tree-guards: 148 s — whole-container wall, measured 2026-12-01 at commit `3a3d3b0fba` |
+| `merge` / `full` | `python-tree` | python-tree: not measured on this tree (the whole ~2.9 h suite is being measured elsewhere; no number invented) |
 
 Every job entry is `{name, argv, why}`. The argv are:
 
 ```bash
-# affected-tests — changed pytest files only; no deselection
+# affected-tests — the changed pytest files themselves; explicit files, no deselection
 python -m pytest -q -p no:cacheprovider tests/unit/test_documented_gate_paths_exist.py tests/unit/test_gate_modes_plan.py
-# whole-tree-guards — prose/structure guards read HEAD and every core module
+# whole-tree-guards — prose/structure guards read HEAD's core/ and templates/ tree,
+# tools/prose_corruptions/*, the truncation fixtures and each other
 python -m pytest -q -p no:cacheprovider tests/unit/test_truncation_is_not_a_formatting_mistake.py tests/unit/test_prose_corruption_catalog.py
-# driver-node-suite — driver + director JS, its own job
-python -m pytest -q -p no:cacheprovider tests/integration/test_driver_node_suite_runs.py
-# web-vitest-suite — SPA vitest, its own job
-python -m pytest -q -p no:cacheprovider tests/integration/test_web_suite_runs.py
-# python-tree — exactly plain pytest's selection; pytest.ini is unchanged
+# python-tree — exactly plain pytest's selection; pytest.ini is untouched, nothing is
+# deselected, and the two JS wrapper rows run inside it:
+# tests/integration/test_driver_node_suite_runs.py and tests/integration/test_web_suite_runs.py
 python -m pytest tests
 ```
 
-The container argv used for the measurements, byte for byte as retained next to each
-log (`argv_*_job.txt` in the report directory of the run). The mounts differ per job
-on purpose: the two jobs that read GitHub objects mount the shared `.git` read-only,
-and the guard job mounts the tree read-only. `/home/linxuhao/...` is the measurement
-checkout on this host.
+`merge` and `full` are one plan: the single `python-tree` job, which is the
+repository gate's own selection. The two JS suites get no jobs of their own,
+because plain `pytest tests` already selects their wrapper rows — a separate job
+for either would pay that suite twice. Nothing is deselected, ignored or
+marker-filtered, and `pytest.ini` is unchanged.
+
+The container argv used for the measurements, byte for byte, with `<worktree>`
+standing for the delivered tree's absolute path on the measurement host. The
+tree is mounted at its own absolute path — the same path inside and outside the
+container, so repository-relative and git paths agree — and the shared `.git` is
+mounted read-only at the same absolute path, because the guard job reads HEAD's
+`core/` + `templates/` tree through git. The retained logs live outside the
+repository, in the run's report directory on the measurement host.
 
 ```bash
-docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -v /home/linxuhao/.AItelier/director/work/gate-modes-1124:/app -v /home/linxuhao/AItelier/.git:/home/linxuhao/AItelier/.git:ro -w /app aitelier:latest python -m pytest -q -p no:cacheprovider tests/unit/test_documented_gate_paths_exist.py tests/unit/test_gate_modes_plan.py
-docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -v /home/linxuhao/.AItelier/director/work/gate-modes-1124:/app:ro -v /home/linxuhao/AItelier/.git:/home/linxuhao/AItelier/.git:ro -w /app aitelier:latest python -m pytest -q -p no:cacheprovider tests/unit/test_truncation_is_not_a_formatting_mistake.py tests/unit/test_prose_corruption_catalog.py
-docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -v /home/linxuhao/.AItelier/director/work/gate-modes-1124:/app -w /app aitelier:latest python -m pytest -q -p no:cacheprovider tests/integration/test_driver_node_suite_runs.py
-docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -v /home/linxuhao/.AItelier/director/work/gate-modes-1124:/app -w /app aitelier:latest python -m pytest -q -p no:cacheprovider tests/integration/test_web_suite_runs.py
+docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -e HOME=/tmp/armhome -e PYTHONPATH=<worktree> -v <worktree>:<worktree> -v <gitdir>:<gitdir>:ro -w <worktree> aitelier:latest python -m pytest -q -p no:cacheprovider tests/unit/test_documented_gate_paths_exist.py tests/unit/test_gate_modes_plan.py
+docker run --rm --network none --cpus 2 --memory 2g --init -u 1000:1000 -e HOME=/tmp/armhome -e PYTHONPATH=<worktree> -v <worktree>:<worktree> -v <gitdir>:<gitdir>:ro -w <worktree> aitelier:latest python -m pytest -q -p no:cacheprovider tests/unit/test_truncation_is_not_a_formatting_mistake.py tests/unit/test_prose_corruption_catalog.py
 ```
 
-Wall seconds are whole-container wall time measured on the delivered
-gate-modes-1124 worktree on 2026-11-24, not pytest's internal summary; the only
-difference between that measured tree and the final commit is these four table
-values. The retained logs live under
-`/home/linxuhao/.AItelier/director/reports/gate-modes-1124/logs/`. `python-tree`
-was not run here: the whole suite takes hours; no estimate is presented as a
-measurement. Note that `python-tree` is `pytest tests` and therefore also selects
-the two JS wrapper rows that `driver-node-suite` and `web-vitest-suite` run on
-their own: in `merge`/`full` those two suites are paid twice, once nested and
-once as their own jobs, which is the point of splitting them out of the serial
-Python run rather than a saving in the mode.
+Wall seconds are whole-container wall time (`date +%s` before and after the
+`docker run`), not pytest's internal summary. They were measured on 2026-12-01
+at commit `3a3d3b0fba` — the tree this commit delivers, whose only later
+change is the two numbers in that table (a commit cannot name its own hash).
+`python-tree` was not run here — the whole suite takes hours and is being
+measured elsewhere; no estimate is presented as a measurement.
 
 Targeted rule: a diff may take the `targeted` path only when every changed path
 is under `tests/`, `docs/` or `design/`, is a `.md` file anywhere, or is a
 Python file whose executable AST is unchanged (each docstring replaced with
 `ast.Pass` on both blobs before comparison, so comments and docstring prose do
 not count). Any other path refuses the targeted mode, names the offending path
-and prescribes `merge`. `merge` and `full` both keep the whole Python
-selection; nothing is deselected, skipped or made conditional.
+and prescribes `merge`.
+
+Guard rule: `whole-tree-guards` is omitted only when the diff provably cannot
+change what the guards read. That needs all of: every changed path is a pytest
+test file under `tests/` and is neither guard module; no changed path was added,
+deleted or renamed; and git positively reports status `M` for every changed
+path. A path git does not report (untracked, for example) is not proven and
+keeps the guards, as does any other doubt. `merge` and `full` keep the whole
+Python selection; nothing is deselected, skipped or made conditional.
 
 ## Parallel runs (pytest-xdist)
 

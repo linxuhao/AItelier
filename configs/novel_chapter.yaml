@@ -304,6 +304,12 @@ steps:
       # 下一章（新 project 新 run）的 probe 包永远学不到。文本级反馈不入账。
       - source: { feedback_of: "outline" }
       - source: { feedback_of: "draft" }
+      # 上一版分录 + Red 驳回意见（首轮为空）。审计 fail 会把本步退回重记，所以
+      # 重记必须看得见上一版和审计指出的具体问题；否则它从零盲写、同一处措辞再错，
+      # 循环到 max_loop 后整轮 run 以 cycle limit 失败（2026-12-01 ch001 run
+      # c53282a6 就是这样死的）。
+      - source: { step: "finalize" }
+      - source: { step: "finalize_review" }
     output:
       mode: "content"
       fixed:

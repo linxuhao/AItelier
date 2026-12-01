@@ -223,6 +223,15 @@ def test_journal_audit_gates_the_booking():
     fb_targets = {c.get("feedback_of") for c in fin.context if c.get("feedback_of")}
     assert {"outline", "draft"} <= fb_targets
 
+    # Re-booking must see the previous journal and the audit's objections. The
+    # audit edge loops finalize_review → finalize (max_loop 2); without those
+    # two sources the finalizer re-writes from scratch, repeats the same
+    # wording and the run dies at the loop limit ("cycle limit exceeded",
+    # ch001 run c53282a6 on 2026-12-01). draft/draft_review already read their
+    # own previous output + rejection for the same reason.
+    fin_steps = {c.get("step") for c in fin.context}
+    assert {"finalize", "finalize_review"} <= fin_steps
+
     routes = {t.match.get("value"): t.to for t in fr.transitions
               if t.match and t.match.get("from_file")}
     assert routes.get(True) == "final_gate"

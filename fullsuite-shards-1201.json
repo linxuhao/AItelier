@@ -325,6 +325,77 @@
    }
   ]
  },
+ "concentration": {
+  "verdict": "spread",
+  "one_line": "spread across the tree, not concentrated in a few files: the top ten files are 1201.58 s of 6128.9 s (19.6%), the slowest single file 238.62 s (3.9%), 50% of the file time needs 51 files (6.4% of the 795 files) and 80% needs 165 (20.8%)",
+  "denominator_seconds": 6128.9,
+  "denominator_note": "sum of every per-file (call+setup+teardown) total parsed from the four shard logs' --durations=0 sections, over the 667 files that have at least one listed row; the other 128 of the 795 files in the selection have no row at all (every row under 5 ms, which pytest hides even at --durations=0), so they contribute 0 s here",
+  "files_with_durations_rows": 667,
+  "files_in_selection": 795,
+  "files_with_no_listed_row": 128,
+  "durations_rows_parsed": 13715,
+  "top10_seconds": 1201.58,
+  "top10_share": 0.1961,
+  "top10_share_percent": 19.6,
+  "files_for_50_percent": 51,
+  "files_for_50_percent_share_of_selection": 6.4,
+  "files_for_80_percent": 165,
+  "files_for_80_percent_share_of_selection": 20.8,
+  "slowest_file": "tests/integration/test_driver_node_suite_runs.py",
+  "slowest_file_seconds": 238.62,
+  "slowest_file_share_percent": 3.9,
+  "median_file_seconds": 3.09,
+  "reading": "no single file dominates (the slowest is 3.9% of file time; the top ten 19.6%, ~13x their equal share among the 667 files that have rows), yet the tail is heavy: half the file time sits in 51 files, 6.4% of the 795 that ran, so shaving 'a few slow files' buys little - a cheaper gate has to reach dozens of files, and the duration-based split has to keep balancing the tail, not the median",
+  "derived_by": "python3 /home/linxuhao/.AItelier/director/reports/fullsuite-1201/concentration.py --json",
+  "evidence": [
+   "logs/shard0.log",
+   "logs/shard1.log",
+   "logs/shard2.log",
+   "logs/shard3.log"
+  ],
+  "top10": [
+   {
+    "file": "tests/integration/test_driver_node_suite_runs.py",
+    "seconds": 238.62
+   },
+   {
+    "file": "tests/unit/test_dsh_host.py",
+    "seconds": 219.06
+   },
+   {
+    "file": "tests/integration/test_backend_shutdown.py",
+    "seconds": 104.1
+   },
+   {
+    "file": "tests/unit/test_prose_corruption_catalog.py",
+    "seconds": 97.02
+   },
+   {
+    "file": "tests/unit/test_state_wait_contention.py",
+    "seconds": 93.7
+   },
+   {
+    "file": "tests/unit/test_harness_render_queue.py",
+    "seconds": 92.84
+   },
+   {
+    "file": "tests/unit/test_anonymous_note_readers_judge_the_project.py",
+    "seconds": 92.14
+   },
+   {
+    "file": "tests/unit/test_relay_selected_protocol.py",
+    "seconds": 91.92
+   },
+   {
+    "file": "tests/unit/test_owner_questions.py",
+    "seconds": 89.59
+   },
+   {
+    "file": "tests/skillflow/test_coding_impl_failed_candidate.py",
+    "seconds": 82.59
+   }
+  ]
+ },
  "findings": [
   {
    "id": "wall-clock-of-the-shape",
@@ -431,6 +502,16 @@
    "evidence": [
     "shards/shard0.txt",
     "logs/shard0.log"
+   ]
+  },
+  {
+   "id": "cost-concentration",
+   "claim": "The cost is spread across the tree, not concentrated in a few files: the top ten files are 1201.58 s of 6128.9 s (19.6%), the slowest single file 238.62 s (3.9%), 50% of the file time needs 51 files (6.4% of the 795 files) and 80% needs 165 (20.8%). Denominator: 6128.9 s of listed per-file time over 667 files with rows (795 files ran). Concentrated would mean the top ten carrying most of the time; they carry a fifth, so the answer is spread - with a heavy tail that makes the exact p95 of the tail, not the top files, the thing a cheaper gate has to attack.",
+   "evidence": [
+    "logs/shard0.log",
+    "logs/shard1.log",
+    "logs/shard2.log",
+    "logs/shard3.log"
    ]
   }
  ],

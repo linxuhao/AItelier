@@ -29,6 +29,19 @@ def _git_status(ws) -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def _phase_one(tmp_path):
+    """Seed a novel and commit it, so a refusal can be told apart from the seed
+    by `git status` alone."""
+    _seed(tmp_path, git=True)
+    _write_prose(tmp_path, GOOD_PROSE)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True,
+                   capture_output=True)
+    subprocess.run(["git", "commit", "-m", "seed"], cwd=tmp_path, check=True,
+                   capture_output=True)
+    assert _git_status(tmp_path) == "", "seed must start from a clean tree"
+    return tmp_path
+
+
 def _events_of_the_live_failure():
     """Chapter 5's journal, in miniature: the protagonist books fine, then an
     on-stage-but-never-booked character is refused."""
@@ -391,6 +404,174 @@ class TestARefToSomethingThatDoesNotExistWritesNothing:
         assert (index.get("by_character") or {}).get("李默") == [1]
 
 
+class TestRegisterOnlyNamesANewThread:
+    """`register` is documented as the way to NAME a new thread, and the model
+    reads it that way for old ones too. Both resulting shapes were measured at
+    base 65f141c6 against the real functions:
+
+      * `register` on a label already in threads.yaml passed validate_refs, booked
+        no byte into threads.yaml, silently dropped the entry's description/
+        importance, and warned `thread 'X': unknown action 'register'` — which
+        teaches the opposite of the documentation;
+      * `register` on a name differing from a registered label only by
+        DECORATION — the Chinese quotes dropped, the label wrapped in markdown,
+        or padded with spaces — passed validate_refs and created a SECOND, empty
+        thread {name, status: open, introduced_chapter} with no description/
+        importance and ZERO warnings. For the padded shape the register ledger
+        row even landed in the REAL thread's ledger file (safe_filename strips
+        the padding), so threads.yaml and the ledger diverged.
+
+    So both are refused before the first write, naming the registered label; a
+    genuinely new name still registers, and register-then-hint inside ONE
+    journal still books.
+    """
+
+    LABEL = "园区里“还有很多人”"
+
+    def _journal(self, thread_updates):
+        return {"chapter": 1, "title": "x", "summary": "林凡突破。",
+                "events": [{"entity_type": "protagonist", "entity_name": "林凡",
+                            "changes": {"power_level": 15}, "reason": "突破"}],
+                "appearances": [{"name": "林凡"}],
+                "thread_updates": thread_updates}
+
+    def _scaffold(self, tmp_path):
+        """The seed plus one registered label that carries Chinese quotes — the
+        exact shape whose decoration gets lost on the way back."""
+        _phase_one(tmp_path)
+        threads = ns.load_yaml(ns.bible_dir(tmp_path) / "threads.yaml")
+        threads.append({"name": self.LABEL, "description": "园区里的人",
+                        "importance": 6})
+        ns.dump_yaml(ns.bible_dir(tmp_path) / "threads.yaml", threads)
+        subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True,
+                       capture_output=True)
+        subprocess.run(["git", "commit", "-m", "register label"], cwd=tmp_path,
+                       check=True, capture_output=True)
+        assert _git_status(tmp_path) == ""
+        return tmp_path
+
+    def _refused(self, ws):
+        with pytest.raises(ValueError) as e:
+            apply_state(workspace_root=str(ws))
+        assert "thread_updates" in str(e.value)
+        return str(e.value)
+
+    def _assert_nothing_written(self, ws, threads_before):
+        assert _git_status(ws) == "", "a refused journal must write no byte"
+        assert not ns.chapter_dir(ws, 1).exists()
+        assert ns.written_chapters(ws) == []
+        assert ns.next_chapter_number(ws) == 1   # a retry books the SAME chapter
+        assert ns.load_characters(ws)["林凡"]["power_level"] == 10
+        assert (ns.bible_dir(ws) / "threads.yaml").read_bytes() == threads_before
+        assert not (ns.ledger_dir(ws) / "threads"
+                    / f"{ns.safe_filename(self.LABEL)}.jsonl").exists()
+
+    def _threads_before(self, ws):
+        return (ns.bible_dir(ws) / "threads.yaml").read_bytes()
+
+    def test_register_on_a_registered_label_is_refused_and_teaches_the_real_actions(
+            self, tmp_path):
+        """The recorded failure: registered label + `register` -> the misleading
+        `unknown action 'register'` warning and a dropped description."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal([
+            {"name": "身世之谜", "action": "register",
+             "description": "这条描述本该写进去", "importance": 9}]))
+        before = self._threads_before(tmp_path)
+
+        msg = self._refused(tmp_path)
+
+        assert "身世之谜" in msg                     # the registered label, verbatim
+        assert "已经登记" in msg
+        assert "register" in msg and "新" in msg     # register only names a NEW thread
+        for action in ("hint", "resolve", "abandon"):
+            assert action in msg                     # what DOES act on an existing one
+        assert "description" in msg and "importance" in msg
+        self._assert_nothing_written(tmp_path, before)
+
+    @pytest.mark.parametrize("variant", [
+        "园区里还有很多人",                       # the Chinese quotes dropped
+        "**园区里“还有很多人”**",                 # wrapped in markdown emphasis
+        "  园区里“还有很多人”  ",                 # padded with spaces
+        "\u3000园区里“还有很多人”\u3000",         # padded with full-width spaces
+        "「园区里“还有很多人”」",                 # wrapped in corner brackets
+    ], ids=["quotes-dropped", "markdown", "padded", "full-width-padded",
+            "bracketed"])
+    def test_a_decorated_variant_of_a_registered_label_is_refused(
+            self, tmp_path, variant):
+        """Measured: each of these registered a second, EMPTY thread with no
+        description/importance and no warning at all."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal([
+            {"name": variant, "action": "register",
+             "description": "空壳的另一半", "importance": 7}]))
+        before = self._threads_before(tmp_path)
+        names_before = {t["name"] for t in ns.load_yaml(
+            ns.bible_dir(tmp_path) / "threads.yaml")}
+
+        msg = self._refused(tmp_path)
+
+        assert self.LABEL in msg, "the registered label must be named verbatim"
+        assert "register" in msg and "空壳" in msg
+        assert "ledger" in msg                      # the divergence it would cause
+        self._assert_nothing_written(tmp_path, before)
+        names_after = {t["name"] for t in ns.load_yaml(
+            ns.bible_dir(tmp_path) / "threads.yaml")}
+        assert names_after == names_before, "no shell thread may appear"
+
+    def test_a_genuinely_new_name_still_registers_with_its_fields(self, tmp_path):
+        """The legal path stays legal: a new name registers and KEEPS
+        description/importance, in threads.yaml and in its own ledger."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal([
+            {"name": "铜铃的秘密", "action": "register", "description": "铜铃发热",
+             "importance": 7, "type": "物品", "detail": "铜铃发热"}]))
+        result = apply_state(workspace_root=str(tmp_path))
+        assert result["applied"] is True and result["chapter"] == 1
+        t = next(t for t in ns.load_yaml(ns.bible_dir(tmp_path) / "threads.yaml")
+                 if t["name"] == "铜铃的秘密")
+        assert t["description"] == "铜铃发热" and t["importance"] == 7
+        assert t["introduced_chapter"] == 1 and t["status"] == "open"
+        rows = ns.read_ledger(tmp_path, "threads", "铜铃的秘密")
+        assert [r["type"] for r in rows] == ["register"]
+
+    def test_register_then_hint_in_one_journal_still_books(self, tmp_path):
+        """Same-journal rule validate_events uses for `create: true`: the second
+        entry may name what the first one registered."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal([
+            {"name": "铜铃的秘密", "action": "register", "description": "铜铃发热",
+             "importance": 7},
+            {"name": "铜铃的秘密", "action": "hint", "detail": "又响了一次"}]))
+        result = apply_state(workspace_root=str(tmp_path))
+        assert result["applied"] is True and result["chapter"] == 1
+        assert not any("unknown thread" in w for w in result["warnings"])
+        t = next(t for t in ns.load_yaml(ns.bible_dir(tmp_path) / "threads.yaml")
+                 if t["name"] == "铜铃的秘密")
+        assert t["description"] == "铜铃发热" and t["hint_count"] == 1
+        assert t["last_hint"] == "又响了一次"
+
+    def test_a_legal_register_earlier_in_the_list_does_not_shield_a_variant(
+            self, tmp_path):
+        """Refusal happens before ANY write, so the earlier legal entry must not
+        survive either."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal([
+            {"name": "铜铃的秘密", "action": "register", "description": "铜铃发热",
+             "importance": 7},
+            {"name": "**身世之谜**", "action": "register", "importance": 9}]))
+        before = self._threads_before(tmp_path)
+
+        msg = self._refused(tmp_path)
+
+        assert "身世之谜" in msg
+        self._assert_nothing_written(tmp_path, before)
+        assert not (ns.ledger_dir(tmp_path) / "threads" / "铜铃的秘密.jsonl").exists()
+        names = {t["name"] for t in ns.load_yaml(
+            ns.bible_dir(tmp_path) / "threads.yaml")}
+        assert "铜铃的秘密" not in names
+
+
 class TestReplayStaysTolerantForHistoricJournals:
     """replay_chapter re-books journals that were WRITTEN by older code (the
     writing bench's replay guard, the genesis ledger migration). A name that is
@@ -418,3 +599,27 @@ class TestReplayStaysTolerantForHistoricJournals:
         assert threads_path.read_bytes() == before_threads
         assert arcs_path.read_bytes() == before_arcs
         assert not (ns.ledger_dir(tmp_path) / "threads" / "改名前伏笔.jsonl").exists()
+
+    def test_register_on_a_registered_label_warns_accurately_and_writes_nothing(
+            self, tmp_path):
+        """Replay must never raise, so the strict refusal cannot be reused here.
+        It used to warn `thread 'X': unknown action 'register'` — which reads as
+        "register is not a real action" — while writing nothing. Say the true
+        thing instead, and keep threads.yaml and that thread's ledger untouched."""
+        _seed(tmp_path)
+        threads_path = ns.bible_dir(tmp_path) / "threads.yaml"
+        before_threads = threads_path.read_bytes()
+        rec = {"chapter": 1, "title": "x", "summary": "旧日记", "events": [],
+               "appearances": [],
+               "thread_updates": [{"name": "身世之谜", "action": "register",
+                                   "description": "不该覆盖", "importance": 9}]}
+
+        warnings = ns.replay_chapter(tmp_path, 1, rec)   # must not raise
+
+        assert any("already registered" in w and "身世之谜" in w for w in warnings)
+        assert not any("unknown action" in w for w in warnings)
+        assert threads_path.read_bytes() == before_threads
+        assert not (ns.ledger_dir(tmp_path) / "threads" / "身世之谜.jsonl").exists()
+        t = next(t for t in ns.load_yaml(threads_path) if t["name"] == "身世之谜")
+        assert t["description"] == "林凡的真实身份"   # not the entry's description
+        assert t["importance"] == 8                   # nor its importance

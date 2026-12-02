@@ -9,7 +9,18 @@ description: >
   journals over the genesis snapshot vs the live bible) and reports drift as
   warnings, then git-commits the chapter into the code repo (history + download).
   Fails loud on schema violations (unknown entities without create:true, chapter
-  number mismatch).
+  number mismatch) and, before writing a single byte, on journal references that
+  must already exist: an unknown thread (thread_updates naming a name that is
+  not in threads.yaml — including a name that only differs from a registered
+  label by decoration such as quotes, markdown emphasis or surrounding
+  whitespace), an unknown arc, an unknown arc node, and an appearance booked
+  under a character alias instead of the card's canonical name.
+  thread_updates action "register" only names a NEW thread: it is the sole legal
+  way to introduce one, it does not update a thread that is already registered
+  (description / importance / earliest_reveal stay as they are) and it cannot
+  register a decorated variant of an existing label. For a thread that already
+  exists in threads.yaml use hint / resolve / abandon; to change its
+  description or importance, edit threads.yaml directly.
 parameters:
   project_root:
     type: string

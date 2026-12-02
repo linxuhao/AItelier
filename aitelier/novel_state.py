@@ -52,6 +52,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -549,6 +550,30 @@ def validate_events(ws, events: list[dict]) -> None:
             factions.add(name)
 
 
+# A thread LABEL is prose-adjacent: the model quoting threads.yaml can drop the
+# Chinese quotes, wrap the name in markdown emphasis, or pad it with spaces —
+# and each of those was measured (base 65f141c6) to pass validate_refs and then
+# silently create a SECOND, empty thread {name, status: open,
+# introduced_chapter} with no description/importance. The padded shape also
+# filed its register ledger row in the REAL thread's file (ledger_path ->
+# safe_filename strips the padding), so threads.yaml and the ledger diverged.
+#
+# The comparison key therefore strips DECORATION, not meaning: NFKC (full-width
+# forms and the ideographic space fold to their plain counterparts) then every
+# quote character and markdown emphasis mark, then surrounding whitespace. Two
+# labels with the same key are the same thread for the purpose of refusing a
+# duplicate — deliberately NOT a rename/alias mechanism (issue
+# iss-4d597e6a94194351 stays separate): nothing is written under the key, the
+# refusal just names the registered label to use instead.
+_THREAD_DECORATION = frozenset("\"'“”‘’「」『』*_`")
+
+
+def thread_key(name) -> str:
+    """Comparison key for a thread label: NFKC + strip decoration."""
+    text = unicodedata.normalize("NFKC", str(name or ""))
+    return "".join(ch for ch in text if ch not in _THREAD_DECORATION).strip()
+
+
 def validate_refs(ws, record: dict) -> None:
     """Every reference a journal makes to something that must already exist.
 
@@ -571,8 +596,14 @@ def validate_refs(ws, record: dict) -> None:
 
     ``register`` is the legal way to name a NEW thread, so a ``register`` entry
     passes (and a later hint on that same name in the same journal passes too).
-    An appearance for a name with no card that is nobody's alias still books —
-    出场不建档,记事件才建档 — and that stays a warning.
+    It names a NEW thread and nothing else: ``register`` on a label that is
+    already in threads.yaml is refused (it would silently drop the entry's
+    description/importance and never touch the registered thread — hint/resolve/
+    abandon are what act on an existing one), and so is ``register`` on a label
+    whose ``thread_key`` matches a registered label only because decoration
+    (quotes / markdown / whitespace) was stripped — that shape used to create a
+    second, empty thread. An appearance for a name with no card that is nobody's
+    alias still books — 出场不建档,记事件才建档 — and that stays a warning.
 
     ``replay_chapter`` deliberately does NOT call this: it replays historic
     journals and migrations, so it must stay as tolerant as the code that wrote
@@ -583,14 +614,86 @@ def validate_refs(ws, record: dict) -> None:
     aliases = alias_owners(characters)
 
     threads = load_yaml(bible_dir(ws) / "threads.yaml", []) or []
-    known_threads = {str(t.get("name")) for t in threads}
+    file_labels = {str(t.get("name")) for t in threads}
+    known_threads = set(file_labels)
+    # thread_key -> the label it belongs to (file order, first one wins: the
+    # established label is what a decorated variant is told to use).
+    registered_keys: dict[str, str] = {}
+    for t in threads:
+        registered_keys.setdefault(thread_key(t.get("name")), str(t.get("name")))
+    same_journal: set[str] = set()   # keys named earlier in THIS journal
     for up in record.get("thread_updates") or []:
         name = str(up.get("name") or "")
         action = up.get("action")
         if name in known_threads:
-            continue
+            if action != "register":
+                continue
+            if name not in file_labels:
+                # Registered earlier in this same journal (the legal
+                # register-then-hint rule), not in threads.yaml — say the true
+                # one, and that one registration is enough.
+                raise ValueError(
+                    f"thread_updates: 伏笔『{name}』本条日记里前面已经用 register "
+                    f"命名过了 —— 一条里登记一次就够，重复 register 不会更新 "
+                    f"description / importance，也什么都不会写。后面要记它对本章"
+                    f"做了什么，请用动作 hint / resolve / abandon（detail 写正文里"
+                    f"怎么提的）。")
+            raise ValueError(
+                f"thread_updates: 伏笔『{name}』已经登记在 threads.yaml 里了 —— "
+                f"register 只给新伏笔命名，不会更新已登记伏笔的任何字段"
+                f"（description / importance / earliest_reveal 都保持原样），"
+                f"所以这一条什么也不会写。已登记的伏笔请用动作 hint（本章提到一笔）"
+                f"/ resolve（已揭开）/ abandon（放弃）记账；要改它的描述、重要度或"
+                f"揭示节点，直接改 threads.yaml 里的『{name}』那一条"
+                f"（那是当前状态，不是本章日记能改的）。")
+        key = thread_key(name)
+        owner = registered_keys.get(key)
+        if owner is not None:
+            # A near-miss: the same thread written with decoration stripped.
+            # Which refusal/teaching applies depends on the action — telling a
+            # hint author what REGISTERING the variant would create is the same
+            # "teaches the wrong thing" defect this check exists to remove.
+            where = ("本条日记前面刚用 register 命名的" if key in same_journal
+                     else " threads.yaml 里已登记的")
+            same = (f"thread_updates: 伏笔『{name}』与{where}『{owner}』是同一个"
+                    f"伏笔 —— 两者只差引号、markdown 星号/反引号或首尾空白这类"
+                    f"装饰（比较时先 NFKC 归一，再去掉这些装饰）。")
+            if action != "register":
+                raise ValueError(
+                    same +
+                    f"动作 {action!r} 只能记在已登记的标签上：写成变体形状，"
+                    f"threads.yaml 里匹配不到任何一个伏笔，这条更新会被直接丢掉"
+                    f"（last_hint / 状态不变，账本也不会多出一行）。请一字不差地"
+                    f"沿用『{owner}』：正文里怎么称呼不影响分录用哪个名字。若这确实"
+                    f"是另一条新伏笔，请给它一个与已登记标签不同的名字，并在同一条"
+                    f"日记里先用 action: \"register\" 给它命名。")
+            # What that shell would carry, measured on 65f141c6: the
+            # registration branch of apply_thread_updates copies description /
+            # type / importance / earliest_reveal off the journal entry when it
+            # supplies them, so a refusal that always says "no description /
+            # importance" is false for exactly the journies that carry them.
+            carried = [k for k in ("description", "type", "importance",
+                                   "earliest_reveal") if up.get(k) is not None]
+            fields = ("只有 name / status / introduced_chapter"
+                      if not carried else
+                      "name / status / introduced_chapter 加上这条日记里给的 "
+                      + " / ".join(carried) + f"（挂在这条新伏笔身上，不是『{owner}』）")
+            raise ValueError(
+                same +
+                f"register 只给新伏笔命名：按这个变体形状登记，threads.yaml 里会"
+                f"多出与『{owner}』并存的第二条伏笔（{fields}，没有『{owner}』的 "
+                f"hint 历史），并给它记一条 register 账本行。账本行的去处看名字差在"
+                f"哪：文件名按 safe_filename 清洗（markdown 的 * 与文件名禁用字符换"
+                f"成下划线，中文引号原样保留），所以多数这类变体自成另一个 ledger "
+                f"文件；但清洗后也可能与『{owner}』同名 —— 只差首尾空白时正是如此，"
+                f"那条 register 行就落进已登记伏笔的 ledger，表里多一条伏笔、账本"
+                f"却挂在『{owner}』名下，threads.yaml 与 ledger 从此对不上。请一字"
+                f"不差地沿用『{owner}』。若确实是另一条伏笔，换一个与已登记标签不"
+                f"同的名字。")
         if action == "register":
             known_threads.add(name)   # newly named here; later hints may use it
+            registered_keys.setdefault(key, name)
+            same_journal.add(key)
             continue
         raise ValueError(
             f"thread_updates: 伏笔『{name}』不在 threads.yaml 里，动作 "
@@ -803,9 +906,24 @@ def absorb_legacy_hints(t: dict) -> None:
 
 
 def apply_thread_updates(ws, updates: list[dict], chapter: int) -> list[str]:
+    """Post thread updates to threads.yaml + each thread's ledger.
+
+    TOLERANT BY CONTRACT: this is what ``replay_chapter`` re-books historic
+    journals through, so it must never raise — an unknown name or an action that
+    does not apply is a warning, never an error (``validate_refs`` is the strict
+    gate, and only apply_state calls it).
+
+    ``register`` names a NEW thread only. On a label that is already in
+    threads.yaml it used to fall through to "unknown action 'register'" — which
+    reads as "register is not a real action", the exact opposite of what the
+    docs teach — while also silently writing nothing. It now says the accurate
+    thing and still writes nothing for that entry: no ledger row, and
+    threads.yaml is not rewritten.
+    """
     warnings: list[str] = []
     path = bible_dir(ws) / "threads.yaml"
     threads = load_yaml(path, []) or []
+    original = copy.deepcopy(threads)
     arcs = load_yaml(bible_dir(ws) / "arcs.yaml", []) or []
     by_name = {str(t.get("name")): t for t in threads}
     for up in updates or []:
@@ -826,6 +944,17 @@ def apply_thread_updates(ws, updates: list[dict], chapter: int) -> list[str]:
                     "detail": up.get("detail", "")})
                 continue
             warnings.append(f"thread update for unknown thread '{name}' ({action})")
+            continue
+        if action == "register":
+            # Already registered. register only names a NEW thread: it neither
+            # updates description/importance nor books a ledger row, so say that
+            # instead of "unknown action 'register'" and write nothing.
+            warnings.append(
+                f"thread '{name}' is already registered in threads.yaml — "
+                f"register only names a NEW thread, it does not update an "
+                f"existing one (description/importance/reveal gate unchanged); "
+                f"use hint/resolve/abandon to record what this chapter did with "
+                f"it, or edit threads.yaml directly. Nothing written.")
             continue
         absorb_legacy_hints(t)
         if action in ("hint", "resolve", "abandon"):
@@ -852,7 +981,11 @@ def apply_thread_updates(ws, updates: list[dict], chapter: int) -> list[str]:
             t["abandon_reason"] = up.get("detail", "")
         else:
             warnings.append(f"thread '{name}': unknown action {action!r}")
-    dump_yaml(path, threads)
+    # Rewrite only when something actually changed, so an entry that writes
+    # nothing leaves threads.yaml byte-identical (hand-formatting included); a
+    # missing file is still created, as before.
+    if threads != original or not path.is_file():
+        dump_yaml(path, threads)
     return warnings
 
 

@@ -553,10 +553,13 @@ def validate_events(ws, events: list[dict]) -> None:
 # A thread LABEL is prose-adjacent: the model quoting threads.yaml can drop the
 # Chinese quotes, wrap the name in markdown emphasis, or pad it with spaces —
 # and each of those was measured (base 65f141c6) to pass validate_refs and then
-# silently create a SECOND, empty thread {name, status: open,
-# introduced_chapter} with no description/importance. The padded shape also
-# filed its register ledger row in the REAL thread's file (ledger_path ->
-# safe_filename strips the padding), so threads.yaml and the ledger diverged.
+# silently create a SECOND thread of its own instead of touching the registered
+# one. That new thread is {name, status: open, introduced_chapter} plus the
+# fields the register entry itself supplies (description / type / importance /
+# earliest_reveal) — never the registered thread's fields, so the entry is
+# booked against a thread nobody meant. The padded shape also filed its register
+# ledger row in the REAL thread's file (ledger_path -> safe_filename strips the
+# padding), so threads.yaml and the ledger diverged.
 #
 # The comparison key therefore strips DECORATION, not meaning: NFKC (full-width
 # forms and the ideographic space fold to their plain counterparts) then every
@@ -602,7 +605,9 @@ def validate_refs(ws, record: dict) -> None:
     abandon are what act on an existing one), and so is ``register`` on a label
     whose ``thread_key`` matches a registered label only because decoration
     (quotes / markdown / whitespace) was stripped — that shape used to create a
-    second, empty thread. An appearance for a name with no card that is nobody's
+    second thread of its own, carrying the fields the entry supplies (just
+    {name, status, introduced_chapter} when it supplies none) and none of the
+    registered thread's. An appearance for a name with no card that is nobody's
     alias still books — 出场不建档,记事件才建档 — and that stays a warning.
 
     ``replay_chapter`` deliberately does NOT call this: it replays historic

@@ -415,11 +415,14 @@ class TestRegisterOnlyNamesANewThread:
         teaches the opposite of the documentation;
       * `register` on a name differing from a registered label only by
         DECORATION — the Chinese quotes dropped, the label wrapped in markdown,
-        or padded with spaces — passed validate_refs and created a SECOND, empty
-        thread {name, status: open, introduced_chapter} with no description/
-        importance and ZERO warnings. For the padded shape the register ledger
-        row even landed in the REAL thread's ledger file (safe_filename strips
-        the padding), so threads.yaml and the ledger diverged.
+        or padded with spaces — passed validate_refs and created a SECOND thread
+        {name, status: open, introduced_chapter} with ZERO warnings. That shell
+        keeps the journal's own description/type/importance/earliest_reveal when
+        the entry supplies them (re-measured 2026-12-02 after a reviewer found
+        the refusal claiming it kept none) and has none of the real thread's
+        hint history. For the padded shape the register ledger row even landed
+        in the REAL thread's ledger file (safe_filename strips the padding), so
+        threads.yaml and the ledger diverged.
 
     So both are refused before the first write, naming the registered label; a
     genuinely new name still registers, and register-then-hint inside ONE
@@ -499,8 +502,11 @@ class TestRegisterOnlyNamesANewThread:
             "bracketed"])
     def test_a_decorated_variant_of_a_registered_label_is_refused(
             self, tmp_path, variant):
-        """Measured: each of these registered a second, EMPTY thread with no
-        description/importance and no warning at all."""
+        """Measured: each of these registered a second thread with ZERO warnings,
+        and for the padded shape put its register ledger row into the real
+        thread's ledger file. The sentence must describe what that shell really
+        is — the two truthfulness tests below pin the part a reviewer caught
+        being false."""
         self._scaffold(tmp_path)
         _write_events(tmp_path, self._journal([
             {"name": variant, "action": "register",
@@ -512,12 +518,59 @@ class TestRegisterOnlyNamesANewThread:
         msg = self._refused(tmp_path)
 
         assert self.LABEL in msg, "the registered label must be named verbatim"
-        assert "register" in msg and "空壳" in msg
+        assert "register" in msg and "第二条伏笔" in msg
         assert "ledger" in msg                      # the divergence it would cause
         self._assert_nothing_written(tmp_path, before)
         names_after = {t["name"] for t in ns.load_yaml(
             ns.bible_dir(tmp_path) / "threads.yaml")}
         assert names_after == names_before, "no shell thread may appear"
+
+    def test_a_variant_refusal_does_not_deny_the_fields_the_shell_would_keep(
+            self, tmp_path):
+        """The refusal used to say the shell would carry NO description /
+        importance. Re-measured on 65f141c6: the registration branch of
+        apply_thread_updates copies them off the journal entry, so that sentence
+        was false whenever the entry supplied them (a non-author reviewer caught
+        it). The sentence and the tolerant path must agree, and the tolerant path
+        is the witness for what the sentence claims."""
+        self._scaffold(tmp_path)
+        shell_name = f"**{self.LABEL}**"
+        supplied = {"name": shell_name, "action": "register",
+                    "description": "这条描述会挂在新伏笔上", "importance": 9}
+        _write_events(tmp_path, self._journal([supplied]))
+        before = self._threads_before(tmp_path)
+
+        msg = self._refused(tmp_path)
+
+        assert "description" in msg and "importance" in msg
+        assert "挂在这条新伏笔身上" in msg
+        assert "没有 description" not in msg, "the claim this delivery replaced"
+        self._assert_nothing_written(tmp_path, before)
+        # ... and this is what registering it would really do:
+        ns.apply_thread_updates(tmp_path, [supplied], 1)
+        shell = next(t for t in ns.load_yaml(ns.bible_dir(tmp_path) / "threads.yaml")
+                     if str(t.get("name")) == shell_name)
+        assert shell["description"] == "这条描述会挂在新伏笔上"
+        assert shell["importance"] == 9
+        assert shell["status"] == "open" and shell["introduced_chapter"] == 1
+
+    def test_a_variant_refusal_without_fields_promises_none(self, tmp_path):
+        """The other arm: with nothing supplied the sentence must not claim a
+        field would be carried."""
+        self._scaffold(tmp_path)
+        shell_name = f"*{self.LABEL}*"
+        bare = {"name": shell_name, "action": "register"}
+        _write_events(tmp_path, self._journal([bare]))
+
+        msg = self._refused(tmp_path)
+
+        assert "只有 name / status / introduced_chapter" in msg
+        assert "挂在这条新伏笔身上" not in msg
+        ns.apply_thread_updates(tmp_path, [bare], 1)
+        threads = ns.load_yaml(ns.bible_dir(tmp_path) / "threads.yaml")
+        shell = next(t for t in threads if str(t.get("name")) == shell_name)
+        assert "description" not in shell and "importance" not in shell
+        assert shell["status"] == "open" and shell["introduced_chapter"] == 1
 
     def test_a_genuinely_new_name_still_registers_with_its_fields(self, tmp_path):
         """The legal path stays legal: a new name registers and KEEPS

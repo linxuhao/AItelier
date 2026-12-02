@@ -667,18 +667,29 @@ def validate_refs(ws, record: dict) -> None:
                     f"沿用『{owner}』：正文里怎么称呼不影响分录用哪个名字。若这确实"
                     f"是另一条新伏笔，请给它一个与已登记标签不同的名字，并在同一条"
                     f"日记里先用 action: \"register\" 给它命名。")
+            # What that shell would carry, measured on 65f141c6: the
+            # registration branch of apply_thread_updates copies description /
+            # type / importance / earliest_reveal off the journal entry when it
+            # supplies them, so a refusal that always says "no description /
+            # importance" is false for exactly the journies that carry them.
+            carried = [k for k in ("description", "type", "importance",
+                                   "earliest_reveal") if up.get(k) is not None]
+            fields = ("只有 name / status / introduced_chapter"
+                      if not carried else
+                      "name / status / introduced_chapter 加上这条日记里给的 "
+                      + " / ".join(carried) + f"（挂在这条新伏笔身上，不是『{owner}』）")
             raise ValueError(
                 same +
                 f"register 只给新伏笔命名：按这个变体形状登记，threads.yaml 里会"
-                f"多出一个空壳伏笔（只有 name / status / introduced_chapter，没有 "
-                f"description / importance），并给它记一条 register 账本行。账本行"
-                f"的去处看名字差在哪：文件名按 safe_filename 清洗（markdown 的 * 和"
-                f"文件名禁用字符换成下划线，中文引号原样保留），所以这类变体自成"
-                f"另一个 ledger 文件；只差首尾空白时，safe_filename 去掉空白后的"
-                f"文件名正是『{owner}』的，那条 register 行就落进已登记伏笔的 "
-                f"ledger —— 表里是空壳、账本却挂在『{owner}』名下，threads.yaml 与"
-                f" ledger 从此对不上。请一字不差地沿用『{owner}』。若确实是另一条"
-                f"伏笔，换一个与已登记标签不同的名字。")
+                f"多出与『{owner}』并存的第二条伏笔（{fields}，没有『{owner}』的 "
+                f"hint 历史），并给它记一条 register 账本行。账本行的去处看名字差在"
+                f"哪：文件名按 safe_filename 清洗（markdown 的 * 与文件名禁用字符换"
+                f"成下划线，中文引号原样保留），所以多数这类变体自成另一个 ledger "
+                f"文件；但清洗后也可能与『{owner}』同名 —— 只差首尾空白时正是如此，"
+                f"那条 register 行就落进已登记伏笔的 ledger，表里多一条伏笔、账本"
+                f"却挂在『{owner}』名下，threads.yaml 与 ledger 从此对不上。请一字"
+                f"不差地沿用『{owner}』。若确实是另一条伏笔，换一个与已登记标签不"
+                f"同的名字。")
         if action == "register":
             known_threads.add(name)   # newly named here; later hints may use it
             registered_keys.setdefault(key, name)

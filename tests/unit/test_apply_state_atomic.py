@@ -571,6 +571,92 @@ class TestRegisterOnlyNamesANewThread:
             ns.bible_dir(tmp_path) / "threads.yaml")}
         assert "铜铃的秘密" not in names
 
+    @pytest.mark.parametrize("action", ["hint", "resolve", "abandon"])
+    def test_a_variant_action_is_told_to_use_the_label_not_about_registering(
+            self, tmp_path, action):
+        """Measured on the first cut of this fix: the near-miss refusal fired for
+        EVERY action, so a `hint` on a decorated variant was told what
+        REGISTERING it would create — the same "teaches the wrong thing" defect
+        this whole check exists to remove. The refusal must be action-aware: for
+        hint/resolve/abandon it says the name is a variant of the registered
+        label, to use that label verbatim, and that a genuinely new thread needs
+        a name that differs."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal([
+            {"name": "园区里还有很多人", "action": action, "detail": "提了一句"}]))
+        before = self._threads_before(tmp_path)
+
+        msg = self._refused(tmp_path)
+
+        assert self.LABEL in msg, "the registered label, verbatim"
+        assert action in msg, "the action that cannot be booked under the variant"
+        assert "装饰" in msg and "变体" in msg
+        assert "空壳" not in msg, "that is what registering would create, not this"
+        assert "register 只给新伏笔命名" not in msg
+        assert "丢掉" in msg, "what actually happens to this update"
+        self._assert_nothing_written(tmp_path, before)
+
+    def test_a_variant_of_a_thread_registered_earlier_in_the_same_journal(
+            self, tmp_path):
+        """Measured on the first cut: the text said the colliding label was
+        「threads.yaml 里已登记的」 — false when it was registered a few entries
+        earlier in the same journal. Say which of the two it is."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal([
+            {"name": "甲*", "action": "register", "description": "新线",
+             "importance": 4},
+            {"name": "甲", "action": "register", "importance": 9}]))
+        before = self._threads_before(tmp_path)
+
+        msg = self._refused(tmp_path)
+
+        assert "甲*" in msg
+        assert "本条日记前面" in msg
+        assert "threads.yaml 里已登记的" not in msg, "it was never in threads.yaml"
+        self._assert_nothing_written(tmp_path, before)
+        assert ns.read_ledger(tmp_path, "threads", "甲") == []
+
+    def test_registering_the_same_new_name_twice_in_one_journal_is_a_duplicate(
+            self, tmp_path):
+        """The other half of the same accuracy rule: the second `register` names
+        a thread this journal created, not one threads.yaml holds."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal([
+            {"name": "铜铃的秘密", "action": "register", "description": "铜铃发热"},
+            {"name": "铜铃的秘密", "action": "register", "importance": 5}]))
+        before = self._threads_before(tmp_path)
+
+        msg = self._refused(tmp_path)
+
+        assert "铜铃的秘密" in msg and "本条日记" in msg
+        assert "threads.yaml 里已登记的" not in msg
+        self._assert_nothing_written(tmp_path, before)
+
+    def test_only_the_whitespace_variant_collides_with_the_registered_ledger(
+            self, tmp_path):
+        """The refusal above makes a concrete claim about the ledger file: the
+        quotes-dropped and markdown shapes get their OWN file (safe_filename
+        keeps Chinese quotes and turns `*` into `_`), while a name that differs
+        only by leading/trailing whitespace collides with the registered
+        thread's file. Pin the claim against the tolerant path so the sentence
+        and the code cannot drift apart."""
+        self._scaffold(tmp_path)
+        padded = f"  {self.LABEL}  "
+        marked = f"**{self.LABEL}**"
+
+        ns.apply_thread_updates(tmp_path, [{"name": padded, "action": "register"}], 1)
+        rows = ns.read_ledger(tmp_path, "threads", self.LABEL)
+        assert [r["type"] for r in rows] == ["register"]
+        assert rows[0]["entity"] == padded, "the row was booked under the variant name"
+        assert padded in [t["name"] for t in ns.load_yaml(
+            ns.bible_dir(tmp_path) / "threads.yaml")], "the shell thread is in the table"
+
+        ns.apply_thread_updates(tmp_path, [{"name": marked, "action": "register"}], 1)
+        assert len(ns.read_ledger(tmp_path, "threads", self.LABEL)) == 1, \
+            "the markdown variant must NOT land in the registered thread's ledger"
+        assert (ns.ledger_dir(tmp_path) / "threads"
+                / f"__{self.LABEL}__.jsonl").is_file()
+
 
 class TestReplayStaysTolerantForHistoricJournals:
     """replay_chapter re-books journals that were WRITTEN by older code (the

@@ -614,18 +614,30 @@ def validate_refs(ws, record: dict) -> None:
     aliases = alias_owners(characters)
 
     threads = load_yaml(bible_dir(ws) / "threads.yaml", []) or []
-    known_threads = {str(t.get("name")) for t in threads}
-    # thread_key -> the registered label it belongs to (file order, first one
-    # wins: the established label is what a decorated variant is told to use).
+    file_labels = {str(t.get("name")) for t in threads}
+    known_threads = set(file_labels)
+    # thread_key -> the label it belongs to (file order, first one wins: the
+    # established label is what a decorated variant is told to use).
     registered_keys: dict[str, str] = {}
     for t in threads:
         registered_keys.setdefault(thread_key(t.get("name")), str(t.get("name")))
+    same_journal: set[str] = set()   # keys named earlier in THIS journal
     for up in record.get("thread_updates") or []:
         name = str(up.get("name") or "")
         action = up.get("action")
         if name in known_threads:
             if action != "register":
                 continue
+            if name not in file_labels:
+                # Registered earlier in this same journal (the legal
+                # register-then-hint rule), not in threads.yaml — say the true
+                # one, and that one registration is enough.
+                raise ValueError(
+                    f"thread_updates: 伏笔『{name}』本条日记里前面已经用 register "
+                    f"命名过了 —— 一条里登记一次就够，重复 register 不会更新 "
+                    f"description / importance，也什么都不会写。后面要记它对本章"
+                    f"做了什么，请用动作 hint / resolve / abandon（detail 写正文里"
+                    f"怎么提的）。")
             raise ValueError(
                 f"thread_updates: 伏笔『{name}』已经登记在 threads.yaml 里了 —— "
                 f"register 只给新伏笔命名，不会更新已登记伏笔的任何字段"
@@ -634,22 +646,43 @@ def validate_refs(ws, record: dict) -> None:
                 f"/ resolve（已揭开）/ abandon（放弃）记账；要改它的描述、重要度或"
                 f"揭示节点，直接改 threads.yaml 里的『{name}』那一条"
                 f"（那是当前状态，不是本章日记能改的）。")
-        owner = registered_keys.get(thread_key(name))
+        key = thread_key(name)
+        owner = registered_keys.get(key)
         if owner is not None:
+            # A near-miss: the same thread written with decoration stripped.
+            # Which refusal/teaching applies depends on the action — telling a
+            # hint author what REGISTERING the variant would create is the same
+            # "teaches the wrong thing" defect this check exists to remove.
+            where = ("本条日记前面刚用 register 命名的" if key in same_journal
+                     else " threads.yaml 里已登记的")
+            same = (f"thread_updates: 伏笔『{name}』与{where}『{owner}』是同一个"
+                    f"伏笔 —— 两者只差引号、markdown 星号/反引号或首尾空白这类"
+                    f"装饰（比较时先 NFKC 归一，再去掉这些装饰）。")
+            if action != "register":
+                raise ValueError(
+                    same +
+                    f"动作 {action!r} 只能记在已登记的标签上：写成变体形状，"
+                    f"threads.yaml 里匹配不到任何一个伏笔，这条更新会被直接丢掉"
+                    f"（last_hint / 状态不变，账本也不会多出一行）。请一字不差地"
+                    f"沿用『{owner}』：正文里怎么称呼不影响分录用哪个名字。若这确实"
+                    f"是另一条新伏笔，请给它一个与已登记标签不同的名字，并在同一条"
+                    f"日记里先用 action: \"register\" 给它命名。")
             raise ValueError(
-                f"thread_updates: 伏笔『{name}』与 threads.yaml 里已登记的"
-                f"『{owner}』是同一个伏笔 —— 两者只差引号、markdown 星号/反引号或"
-                f"首尾空白这类装饰（比较时先 NFKC 归一，再去掉这些装饰）。"
-                f"register 只给新伏笔命名：按这个变体形状登记会建出第二个空壳伏笔"
-                f"（只有 name / status / introduced_chapter，没有 description / "
-                f"importance），而且账本行会落进『{owner}』的 ledger 文件"
-                f"（文件名会去掉装饰），threads.yaml 与 ledger 从此对不上。"
-                f"请一字不差地沿用『{owner}』：本章只是提到它就用 action: hint；"
-                f"要改它的描述/重要度，直接改 threads.yaml。若确实是另一条伏笔，"
-                f"换一个与已登记标签不同的名字。")
+                same +
+                f"register 只给新伏笔命名：按这个变体形状登记，threads.yaml 里会"
+                f"多出一个空壳伏笔（只有 name / status / introduced_chapter，没有 "
+                f"description / importance），并给它记一条 register 账本行。账本行"
+                f"的去处看名字差在哪：文件名按 safe_filename 清洗（markdown 的 * 和"
+                f"文件名禁用字符换成下划线，中文引号原样保留），所以这类变体自成"
+                f"另一个 ledger 文件；只差首尾空白时，safe_filename 去掉空白后的"
+                f"文件名正是『{owner}』的，那条 register 行就落进已登记伏笔的 "
+                f"ledger —— 表里是空壳、账本却挂在『{owner}』名下，threads.yaml 与"
+                f" ledger 从此对不上。请一字不差地沿用『{owner}』。若确实是另一条"
+                f"伏笔，换一个与已登记标签不同的名字。")
         if action == "register":
             known_threads.add(name)   # newly named here; later hints may use it
-            registered_keys.setdefault(thread_key(name), name)
+            registered_keys.setdefault(key, name)
+            same_journal.add(key)
             continue
         raise ValueError(
             f"thread_updates: 伏笔『{name}』不在 threads.yaml 里，动作 "

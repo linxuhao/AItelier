@@ -92,7 +92,7 @@ def test_makers_and_reviewers_cover_negative_editorial_echo(role):
 def test_polish_contract_covers_both_leakage_removal_and_information_retention(role):
     content = text(role)
     for item in ('编辑', '门后没有脚步声', '失望', '愤怒', '没看见', '不存在',
-                 '暂时逼退', '消灭', '初稿', '信息', '证据', '字数', '钩子'):
+                 '暂时逼退', '消灭', '初稿', '信息', '证据', '字数', '钩子', '承重细节'):
         assert item in content
     # These previously granted unsafe, unconditional semantic substitutions.
     for obsolete in ('字数守恒', '修订收敛极快', '把杯子推开',

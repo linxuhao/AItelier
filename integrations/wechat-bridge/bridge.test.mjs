@@ -1964,7 +1964,24 @@ test('media restart: an attachment whose bytes cross the bound is not stored', a
     const mediaId = body.events[0].attachments[0].media_id;
     assert.ok(mediaId, 'a description with a media_id was issued');
     assert.equal(s.bridge.storeCount, 0, 'the over-bound bytes were not kept');
-    assert.deepEqual(readdirSync(join(state, MEDIA_STORE_DIR)), []);
+    // What "not kept" means at THIS instant, while the archive's side copy is still in flight:
+    // no published entry. An entry exists only once its metadata has landed (mediaStore's
+    // `put` publishes `<id>.bin` and then `<id>.json`), so either name -- or a metadata
+    // temporary named after them -- is the disagreement, and a `tmp-<hex>` is not: `archive()`
+    // takes that spool path synchronously when the event arrives and its `finally` is what
+    // deletes it once spool settles (bridge.mjs:1215, 1233), so the copy in flight is design.
+    const store = join(state, MEDIA_STORE_DIR);
+    const published = () => readdirSync(store).filter(name => name.startsWith(`${mediaId}.`));
+    assert.deepEqual(published(), [], 'the over-bound bytes were never published as an entry');
+    // The directory does empty -- but only once that copy settles, so this is a bounded wait on
+    // the settled state, not an instant reading of it. A real leak (the spool file surviving
+    // its copy) still fails here, with the residue as the actual value; the only leftovers a
+    // killed process can leave are swept by the next mediaStore construction (bridge.mjs:239).
+    // The budget is 10 s, far more than the in-memory 10-byte spool needs, because a green
+    // run returns on the first true reading and only a real residue pays it.
+    let left;
+    await until(() => (left = readdirSync(store)).length === 0, 10_000).catch(() => {});
+    assert.deepEqual(left, [], 'the archive side copy left nothing behind');
     assert.deepEqual((await fetchMedia(s, mediaId)).slice(0, 1), [413], 'the live refusal is unchanged');
   } finally { await s.bridge.close(); }
 });

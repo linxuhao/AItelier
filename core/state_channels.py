@@ -160,7 +160,7 @@ CREATE INDEX IF NOT EXISTS state_owner_channel_login_requests_channel
  ON state_owner_channel_login_requests(channel,requested_at);
 """
 
-BODY_MAX_BYTES = 4096
+BODY_MAX_BYTES = 16384
 CODE_TTL = timedelta(minutes=10)
 # Wrong binding attempts on a channel while its code is live; the last one retires the
 # code (code_retired until the owner issues a new one): a stranger gets at most this

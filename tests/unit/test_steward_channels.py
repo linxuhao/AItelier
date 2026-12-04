@@ -1078,9 +1078,9 @@ def test_another_senders_message_with_the_owners_ref_is_judged_on_its_own(world)
 
 
 @pytest.mark.parametrize("body,accepted", [
-    ("a" * 4096, True), ("a" * 4097, False),
-    ("汉" * 1365 + "a", True), ("汉" * 1366, False)])   # 4096 / 4098 UTF-8 bytes
-def test_the_body_is_bounded_at_4_kib_of_utf8(world, caplog, body, accepted):
+    ("a" * 16384, True), ("a" * 16385, False),
+    ("汉" * 5461 + "a", True), ("汉" * 5462, False)])   # 16384 / 16386 UTF-8 bytes
+def test_the_body_is_bounded_at_16_kib_of_utf8(world, caplog, body, accepted):
     caplog.set_level(logging.WARNING, logger="core.state_channels")
     bind(world)
     if accepted:

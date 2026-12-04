@@ -175,7 +175,7 @@ test('relay: the bound sender\'s message wakes the steward once and is recorded;
     assert.deepEqual(await ops.relay({ channel: 'slack', senderRef: 'U2', messageRef: 'ts-1', text: 'me too' }), { refused: 'channel_sender_not_bound' });
     assert.deepEqual(await ops.relay({ channel: 'wechat', senderRef: 'U1', messageRef: 'ts-9', text: 'wrong channel' }), { refused: 'channel_sender_not_bound' });
     assert.deepEqual(await ops.relay({ channel: 'slack', senderRef: 'U1', messageRef: 'ts-2', text: '   ' }), { refused: 'empty_body' });
-    assert.deepEqual(await ops.relay({ channel: 'slack', senderRef: 'U1', messageRef: 'ts-3', text: 'x'.repeat(4097) }), { refused: 'body_too_long' });
+    assert.deepEqual(await ops.relay({ channel: 'slack', senderRef: 'U1', messageRef: 'ts-3', text: 'x'.repeat(16385) }), { refused: 'body_too_long' });
     // The binding message itself, relayed after it bound (the channel's redelivery): never an owner message.
     assert.deepEqual(await ops.relay({ channel: 'slack', senderRef: 'U1', messageRef: 'b-1', text: '123456' }), { message_id: null, duplicate: true, approval: null });
     // Its source, and its memory turn with the channel.

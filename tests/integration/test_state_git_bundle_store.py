@@ -60,6 +60,33 @@ def edit(data, seed, edits=8):
     return bytes(out[:at] + rng.randbytes(300) + out[at:])
 
 
+def rewrite_fraction(data, seed, fraction, chunk=64 * 1024):
+    """``data`` with a ``fraction`` of its bytes rewritten by scattered slots.
+
+    Slots are whole, disjoint ``chunk``-sized ranges chosen by a seeded shuffle,
+    so the replaced share is exactly ``fraction`` and the result is reproducible.
+    """
+    assert 0 < fraction < 1 and len(data) % chunk == 0
+    rng = random.Random(seed)
+    slots = list(range(len(data) // chunk))
+    rng.shuffle(slots)
+    out = bytearray(data)
+    for slot in slots[:round(len(slots) * fraction)]:
+        at = slot * chunk
+        out[at:at + chunk] = rng.randbytes(chunk)
+    return bytes(out)
+
+
+def measured_ratio(base, successor):
+    """payload/raw for ``successor``, measured with the module's own encoder.
+
+    The payload is decoded back through ``decode_delta`` first: a ratio quoted
+    for bytes that do not restore would mean nothing."""
+    payload = sga.encode_delta(base, successor)
+    assert sga.decode_delta(base, payload, len(successor)) == successor
+    return len(payload) / len(successor)
+
+
 def schema_db(path):
     """A database with exactly the product DDL for the artifact and store tables."""
     conn = sqlite3.connect(path, isolation_level=None)
@@ -121,11 +148,41 @@ def test_keyframe_then_depth_one_deltas_round_trip_exactly(tmp_path):
     assert len(store_rows(conn)) == 3
 
 
+def test_measured_ratio_at_the_acceptance_bound_decides_the_codec(tmp_path):
+    """The bound is witnessable with a MEASURED ratio, not an assumed one.
+
+    A successor that shares roughly three quarters of its keyframe encodes to a
+    ratio the old 0.25 bound always refused and the current bound must accept:
+    the assertions read the module's constant, so a later change re-calibrates
+    the case instead of leaving it silently measuring nothing."""
+    conn = schema_db(tmp_path / "s.db")
+    base = blob(40, 4 * 1024 * 1024)
+    assert store_bundle(conn, sha(base), base)[0] == "raw"
+    near = rewrite_fraction(base, 41, 0.28)
+    ratio = measured_ratio(base, near)
+    # Above the share the former bound refused, within the bound shipped now.
+    assert 0.25 < ratio <= sga.DELTA_MAX_FRACTION
+    codec, size = store_bundle(conn, sha(near), near)
+    assert codec == "zstd-prefix" and size < len(near)
+    rows = {r["bundle_sha256"]: r for r in store_rows(conn)}
+    assert rows[sha(near)]["codec"] == "zstd-prefix"
+    assert rows[sha(near)]["base_sha256"] == sha(base)
+    assert rows[sha(near)]["n"] == size
+    assert load_stored_bundle(conn, sha(near)) == near
+    # A successor sharing far less sits clearly above the bound: a new keyframe.
+    far = rewrite_fraction(base, 42, 0.80)
+    far_ratio = measured_ratio(base, far)
+    assert far_ratio > sga.DELTA_MAX_FRACTION
+    assert store_bundle(conn, sha(far), far)[0] == "raw"
+    assert load_stored_bundle(conn, sha(far)) == far
+
+
 def test_keyframe_rule_size_band_ratio_and_dependents(tmp_path, monkeypatch):
     conn = schema_db(tmp_path / "s.db")
     big = blob(10, 1024 * 1024)
     store_bundle(conn, sha(big), big)
-    # Unrelated bytes of similar size: the delta exceeds 25%, so a new keyframe.
+    # Unrelated bytes of similar size: the delta exceeds the acceptance bound,
+    # so a new keyframe.
     other = blob(11, 1024 * 1024)
     assert store_bundle(conn, sha(other), other)[0] == "raw"
     # A much smaller bundle never deltas against an out-of-band keyframe.

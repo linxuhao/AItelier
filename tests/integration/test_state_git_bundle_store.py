@@ -61,10 +61,13 @@ def edit(data, seed, edits=8):
 
 
 def rewrite_fraction(data, seed, fraction, chunk=64 * 1024):
-    """``data`` with a ``fraction`` of its bytes rewritten by scattered slots.
+    """``data`` with ``fraction`` of its 64 KiB slots rewritten, reproducibly.
 
-    Slots are whole, disjoint ``chunk``-sized ranges chosen by a seeded shuffle,
-    so the replaced share is exactly ``fraction`` and the result is reproducible.
+    The count is ``round(slots * fraction)`` whole, disjoint ``chunk``-sized
+    slots picked by a seeded shuffle, so the rewrite is quantised to a slot
+    boundary rather than exact: 0.32 of the 64 slots of a 4 MiB base rewrites 20
+    of them, i.e. 0.3125 of the bytes.  ``data`` must be a multiple of
+    ``chunk``.
     """
     assert 0 < fraction < 1 and len(data) % chunk == 0
     rng = random.Random(seed)
@@ -149,16 +152,20 @@ def test_keyframe_then_depth_one_deltas_round_trip_exactly(tmp_path):
 
 
 def test_measured_ratio_at_the_acceptance_bound_decides_the_codec(tmp_path):
-    """The bound is witnessable with a MEASURED ratio, not an assumed one.
+    """The bound is pinned from BOTH sides by ratios MEASURED with the encoder.
 
-    A successor that shares roughly three quarters of its keyframe encodes to a
-    ratio the old 0.25 bound always refused and the current bound must accept:
-    the assertions read the module's constant, so a later change re-calibrates
-    the case instead of leaving it silently measuring nothing."""
+    The near successor (0.32 of the 4 MiB base rewritten, 20 of its 64 slots)
+    measures 0.312624 and must be accepted as a delta: below the 0.35 bound but
+    above 0.30, so a bound lowered to 0.30 turns it into a keyframe and reds this
+    case -- and 0.30 is inside the production band (0.259082-0.308700).  The far
+    successor (0.38 rewritten, 24 slots) measures 0.375123 and must stay a
+    keyframe: above the bound but below 0.40, so a bound raised to 0.40 makes it
+    a delta and reds this case.  Both ratios come from the module's own
+    encode_delta and both restore exactly."""
     conn = schema_db(tmp_path / "s.db")
     base = blob(40, 4 * 1024 * 1024)
     assert store_bundle(conn, sha(base), base)[0] == "raw"
-    near = rewrite_fraction(base, 41, 0.28)
+    near = rewrite_fraction(base, 41, 0.32)
     ratio = measured_ratio(base, near)
     # Above the share the former bound refused, within the bound shipped now.
     assert 0.25 < ratio <= sga.DELTA_MAX_FRACTION
@@ -169,8 +176,8 @@ def test_measured_ratio_at_the_acceptance_bound_decides_the_codec(tmp_path):
     assert rows[sha(near)]["base_sha256"] == sha(base)
     assert rows[sha(near)]["n"] == size
     assert load_stored_bundle(conn, sha(near)) == near
-    # A successor sharing far less sits clearly above the bound: a new keyframe.
-    far = rewrite_fraction(base, 42, 0.80)
+    # A successor whose rewrite pushes it just over the bound: a new keyframe.
+    far = rewrite_fraction(base, 42, 0.38)
     far_ratio = measured_ratio(base, far)
     assert far_ratio > sga.DELTA_MAX_FRACTION
     assert store_bundle(conn, sha(far), far)[0] == "raw"

@@ -363,32 +363,43 @@ def _zstd():
 
 
 def _prefix_dict(zstd, base):
+    """The raw-content prefix dictionary zstd indexes for ``base``.
+
+    ``base`` is either those bytes or a dictionary already built from them, which
+    is returned unchanged: building one COPIES and indexes the whole base (444 MiB
+    of resident memory for a 465 MB keyframe, measured), zstd keeps that copy and
+    not the bytes it was handed, and a plan that encodes and then decodes has no
+    reason to pay for it twice."""
+    if isinstance(base, zstd.ZstdCompressionDict):
+        return base
     return zstd.ZstdCompressionDict(base, dict_type=zstd.DICT_TYPE_RAWCONTENT)
 
 
-def encode_delta(base, raw):
-    """zstd frame of ``raw`` using ``base`` as a raw-content prefix dictionary.
+def _compression_params(zstd, base_size):
+    """Encoder parameters for a dictionary of ``base_size`` bytes.
 
     The match tables must cover the whole dictionary: the level presets index
     only a few MiB of it and find almost nothing in an 80 MB base, so the hash
     and chain sizes follow the base's size explicitly."""
-    zstd = _zstd()
-    log = max(17, min(27, len(base).bit_length() - 1))
-    params = zstd.ZstdCompressionParameters(
+    log = max(17, min(27, base_size.bit_length() - 1))
+    return zstd.ZstdCompressionParameters(
         window_log=_WINDOW_LOG, hash_log=log, chain_log=log, search_log=4, min_match=5,
         strategy=zstd.STRATEGY_LAZY2, write_checksum=True, write_content_size=True)
-    return zstd.ZstdCompressor(dict_data=_prefix_dict(zstd, base),
-                               compression_params=params).compress(raw)
 
 
-def decode_delta(base, payload, raw_size):
-    """Inverse of ``encode_delta``; refuses anything but one frame of ``raw_size`` bytes."""
-    zstd = _zstd()
+def _encode_delta(zstd, dictionary, base_size, raw):
+    """The one-shot frame of ``raw`` against an already built ``dictionary``."""
+    return zstd.ZstdCompressor(
+        dict_data=dictionary, compression_params=_compression_params(zstd, base_size)).compress(raw)
+
+
+def _decode_delta(zstd, dictionary, payload, raw_size):
+    """One frame of exactly ``raw_size`` bytes from ``dictionary``; StateConflict otherwise."""
     try:
         if zstd.frame_content_size(payload) != raw_size:
             raise StateConflict("Git bundle store delta declares a different size")
         # One frame, nothing after it (allow_extra_data=False raises otherwise).
-        data = zstd.ZstdDecompressor(dict_data=_prefix_dict(zstd, base),
+        data = zstd.ZstdDecompressor(dict_data=dictionary,
                                      max_window_size=1 << _WINDOW_LOG).decompress(
             payload, max_output_size=raw_size, allow_extra_data=False)
     except zstd.ZstdError as exc:
@@ -396,6 +407,26 @@ def decode_delta(base, payload, raw_size):
     if len(data) != raw_size:
         raise StateConflict("Git bundle store delta decodes to a different size")
     return data
+
+
+def encode_delta(base, raw, base_size=None):
+    """zstd frame of ``raw`` using ``base`` as a raw-content prefix dictionary.
+
+    ``base`` is those bytes, or the dictionary ``_prefix_dict`` already built
+    from them - the shape a plan passes, because that one dictionary is what it
+    decoded with as well. ``base_size`` is the length of those bytes and is only
+    needed when ``base`` is the dictionary (it sizes the match tables)."""
+    zstd = _zstd()
+    return _encode_delta(zstd, _prefix_dict(zstd, base),
+                         len(base) if base_size is None else base_size, raw)
+
+
+def decode_delta(base, payload, raw_size):
+    """Inverse of ``encode_delta``; refuses anything but one frame of ``raw_size`` bytes.
+
+    ``base`` takes the same two shapes as ``encode_delta``'s."""
+    zstd = _zstd()
+    return _decode_delta(zstd, _prefix_dict(zstd, base), payload, raw_size)
 
 
 _STORE_COLUMNS = "bundle_sha256,codec,base_sha256,raw_size,payload"
@@ -509,6 +540,17 @@ def _keyframe_query():
         "ORDER BY k.rowid DESC LIMIT ?")
 
 
+# One planning phase at a time. Planning a 465 MB candidate legitimately needs a
+# base read, a 444 MiB prefix dictionary, the encoder's match tables and a
+# decoded comparison - 2.3 GiB above the caller's own bytes, measured. Planning
+# runs in worker threads on a read connection precisely so it stays outside the
+# State write lock, which is exactly what would let two plans overlap: this lock
+# makes the second one BLOCK before it allocates anything instead of stacking a
+# second peak on the first. Reentrant, so a plan reached from inside another plan
+# on the same thread (``store_bundle``) waits for itself rather than deadlocking.
+_PLAN_LOCK = threading.RLock()
+
+
 def plan_bundle(conn, digest, raw):
     """Choose a raw keyframe or one verified delta, writing NOTHING.
 
@@ -518,10 +560,23 @@ def plan_bundle(conn, digest, raw):
     ``raw`` is planned; otherwise ``raw`` itself becomes a new keyframe. This
     is the whole CPU-heavy half of retention and it runs on ``conn`` with no
     write lock held. ``apply_bundle_plan`` performs the INSERT later.
+
+    That heavy half is SERIALIZED by ``_PLAN_LOCK``: one plan of a 465 MB
+    candidate holds its base read, its prefix dictionary, the encoder's match
+    tables and a full decoded comparison at once. A second plan blocks on the
+    module lock BEFORE it allocates any of that, so two candidates planning on
+    two worker threads cannot stack two multi-GiB peaks.
     """
     raw = bytes(raw)
     if not raw or len(raw) > MAX_BUNDLE_BYTES or hashlib.sha256(raw).hexdigest() != digest:
         raise StateConflict("Git bundle store input does not match its digest")
+    with _PLAN_LOCK:
+        return _plan_under_lock(conn, digest, raw)
+
+
+def _plan_under_lock(conn, digest, raw):
+    """``plan_bundle``'s body; the caller holds ``_PLAN_LOCK``."""
+    zstd = _zstd()
     existing = _store_entry(conn, digest)
     if existing is not None:
         if load_stored_bundle(conn, digest) != raw:
@@ -536,16 +591,25 @@ def plan_bundle(conn, digest, raw):
             base = _keyframe_bytes(entry, base_digest)
         except StateConflict:
             continue  # a damaged keyframe is never used as a base
-        payload = encode_delta(base, raw)
+        # ONE dictionary for this base, shared by the encode and by the decode that
+        # proves it, and dropped before the next base is tried. It is the copy zstd
+        # keeps, so the 465 MB read it was built from is dropped here instead of
+        # standing beside the encoder's own match tables.
+        dictionary = _prefix_dict(zstd, base)
+        base_size, base_payload_size = len(base), len(entry[4])
+        del entry, base
+        payload = encode_delta(dictionary, raw, base_size)
         if len(payload) > len(raw) * DELTA_MAX_FRACTION:
+            del dictionary, payload
             continue
         try:
-            exact = decode_delta(base, payload, len(raw)) == raw
+            exact = decode_delta(dictionary, payload, len(raw)) == raw
         except StateConflict:
             exact = False
         if exact:
             return BundlePlan(digest, raw, "zstd-prefix", base_digest, payload,
-                              len(base), len(entry[4]))
+                              base_size, base_payload_size)
+        del dictionary, payload
     return BundlePlan(digest, raw, "raw", None, raw)
 
 

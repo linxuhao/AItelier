@@ -13,6 +13,7 @@ import random
 import shutil
 import sqlite3
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -217,6 +218,73 @@ def test_encoded_row_is_verified_before_insert(tmp_path, monkeypatch):
     assert store_bundle(conn, sha(v2), v2)[0] == "raw"
     monkeypatch.setattr(sga, "decode_delta", real)
     assert load_stored_bundle(conn, sha(v2)) == v2
+
+
+def test_one_plan_pays_for_one_prefix_dictionary_and_plans_never_overlap(tmp_path, monkeypatch):
+    """The planning footprint is bounded: one dictionary per plan, one plan at a time.
+
+    Building the prefix dictionary copies the whole base - 444 MiB for a 465 MB
+    keyframe, the buffer that took the backend to a 5 GiB peak - so a plan that
+    builds one for its encode and another for the decode-verify pays twice, and
+    two plans running at once pay four times. Here the base is 2 MiB, but the
+    counting is exact: ``_prefix_dict`` handed bytes records a BUILD, and handed
+    a dictionary it already built records nothing. A plan must record exactly one
+    build, and while the first plan is inside that build (holding the module
+    lock) a second plan must not enter its own - it blocks first, allocates
+    nothing - and must still complete afterwards, in order.
+    """
+    path = tmp_path / "s.db"
+    conn = schema_db(path)
+    base = blob(80, 2 * 1024 * 1024)
+    assert store_bundle(conn, sha(base), base)[0] == "raw"
+    near, far = edit(base, 81), edit(base, 82)
+
+    real, builds, planned = sga._prefix_dict, [], []
+    first_inside, second_inside, release = threading.Event(), threading.Event(), threading.Event()
+
+    def counted(zstd, data):
+        if isinstance(data, zstd.ZstdCompressionDict):
+            return real(zstd, data)          # already built: this is not a copy
+        builds.append(threading.current_thread().name)
+        if threading.current_thread().name == "plan-1":
+            first_inside.set()
+            assert release.wait(60)          # hold the heavy phase open for the other plan
+        else:
+            second_inside.set()
+        return real(zstd, data)
+
+    monkeypatch.setattr(sga, "_prefix_dict", counted)
+
+    def plan(name, candidate):
+        worker = schema_db(path)             # a connection of its own, like a worker thread
+        try:
+            planned.append((name, sga.plan_bundle(worker, sha(candidate), candidate)))
+        finally:
+            worker.close()
+
+    first = threading.Thread(target=plan, args=("plan-1", near), name="plan-1")
+    first.start()
+    assert first_inside.wait(60)
+    second = threading.Thread(target=plan, args=("plan-2", far), name="plan-2")
+    second.start()
+    overlapped = second_inside.wait(2.0)
+    release.set()
+    first.join(60)
+    second.join(60)
+    assert not overlapped, "a second plan entered the heavy phase while the first held it"
+    assert not first.is_alive() and not second.is_alive()
+    # One build per plan, in plan order: the encode and the decode-verify above
+    # reused the dictionary the plan built instead of building their own.
+    assert builds == ["plan-1", "plan-2"]
+    by_name = dict(planned)
+    for name, candidate in (("plan-1", near), ("plan-2", far)):
+        assert by_name[name].codec == "zstd-prefix"
+        assert by_name[name].base_sha256 == sha(base)
+        assert by_name[name].raw == candidate
+    # A plan after them still works, on the caller's own connection.
+    after = sga.plan_bundle(conn, sha(near), near)
+    assert (after.codec, after.base_sha256) == ("zstd-prefix", sha(base))
+    assert builds == ["plan-1", "plan-2", threading.current_thread().name]
 
 
 def test_bundle_over_the_former_128_mib_cap_is_retained_and_stored(tmp_path):

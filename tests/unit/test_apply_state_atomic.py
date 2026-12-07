@@ -11,10 +11,12 @@ The tree is a git repo, so the guarantee is checkable: after a failed apply,
 `git status` is clean.
 """
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from aitelier import novel_state as ns
+from aitelier.tools.apply_state import impl as apply_state_impl
 from aitelier.tools.apply_state.impl import apply_state
 from aitelier.tools.state_probe.impl import state_probe
 
@@ -762,3 +764,89 @@ class TestReplayStaysTolerantForHistoricJournals:
         t = next(t for t in ns.load_yaml(threads_path) if t["name"] == "身世之谜")
         assert t["description"] == "林凡的真实身份"   # not the entry's description
         assert t["importance"] == 8                   # nor its importance
+
+
+class TestArcUpdatesOnlyBooksTheKeysTheReaderReads:
+    """The module docstring used to advertise arc_updates as {"name",
+    milestone_completed, current_phase, status} — keys with no reader anywhere.
+    A journal written from it passed validate_refs (which walks only
+    nodes_completed) and then booked nothing while the chapter committed: the
+    whole arc advance was dropped in silence, with zero warnings. The reader now
+    warns about every key it does not read, and the docstring pins the real
+    shape, so the two cannot drift apart again.
+    """
+
+    # The two names the old docstring advertised and nothing ever read. They are
+    # kept out of impl.py's own text — the guard below reads the file.
+    DEAD_KEYS = ("milestone_completed", "current_phase")
+
+    def _journal(self, arc_updates):
+        return {"chapter": 1, "title": "x", "summary": "林凡突破。",
+                "events": [{"entity_type": "protagonist", "entity_name": "林凡",
+                            "changes": {"power_level": 15}, "reason": "突破"}],
+                "appearances": [{"name": "林凡"}],
+                "arc_updates": arc_updates}
+
+    def _scaffold(self, tmp_path):
+        _seed(tmp_path, git=True)
+        _write_prose(tmp_path, GOOD_PROSE)
+        assert _git_status(tmp_path) == "", "seed must start from a clean tree"
+
+    def test_the_old_documented_keys_warn_and_book_nothing(self, tmp_path):
+        """A journal written from the old docstring is legal (validate_refs sees
+        no nodes_completed to check) and therefore commits — so the warning is
+        the only thing standing between the writer and a silently lost arc."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal([{
+            "name": "求道长生", "milestone_completed": "拜入宗门",
+            "current_phase": "练气", "status": "进行中"}]))
+        arcs_path = ns.bible_dir(tmp_path) / "arcs.yaml"
+        before = arcs_path.read_bytes()
+
+        result = apply_state(workspace_root=str(tmp_path))
+
+        assert result["applied"] is True, "an unknown key must not refuse the chapter"
+        for key in self.DEAD_KEYS + ("status",):
+            warning = next((w for w in result["warnings"] if f"'{key}'" in w), None)
+            assert warning, f"no warning names {key!r}: {result['warnings']}"
+            assert "nodes_completed" in warning, \
+                f"the warning for {key!r} must point at nodes_completed: {warning}"
+        # Nothing was booked: no node moved, no ledger row, arcs.yaml untouched.
+        assert arcs_path.read_bytes() == before
+        arcs = ns.load_yaml(arcs_path)
+        assert all(nd["status"] == "pending" for nd in arcs[0]["nodes"])
+        assert "status" not in arcs[0] or arcs[0]["status"] != "completed"
+        assert ns.read_ledger(tmp_path, "arcs", "求道长生") == []
+
+    def test_a_proper_entry_books_the_node_without_an_unknown_key_warning(
+            self, tmp_path):
+        """The tolerant half: name / nodes_completed / notes are what the reader
+        reads, so they must never be reported as unknown — and the completion
+        must actually land (node done + ledger row)."""
+        self._scaffold(tmp_path)
+        _write_events(tmp_path, self._journal([
+            {"name": "求道长生", "nodes_completed": ["n1"], "notes": "拜入宗门"}]))
+
+        result = apply_state(workspace_root=str(tmp_path))
+
+        assert result["applied"] is True
+        assert not any("unknown key" in w for w in result["warnings"]), \
+            result["warnings"]
+        arcs = ns.load_yaml(ns.bible_dir(tmp_path) / "arcs.yaml")
+        assert arcs[0]["nodes"][0]["status"] == "done"
+        assert arcs[0]["nodes"][0]["completed_chapter"] == 1
+        rows = ns.read_ledger(tmp_path, "arcs", "求道长生")
+        assert [r["type"] for r in rows] == ["node_completed", "note"]
+
+    def test_the_docstring_still_documents_the_shape_the_reader_reads(self):
+        """Drift guard: read the shipped file as text (nothing stripped, nothing
+        reformatted). The docstring the finalize agent works from must name
+        nodes_completed and must not advertise a key with no reader."""
+        source = Path(apply_state_impl.__file__).read_text(encoding="utf-8")
+        assert "nodes_completed" in source
+        for key in self.DEAD_KEYS:
+            assert key not in source, (
+                f"{key!r} has no reader (see novel_state.apply_arc_updates) but "
+                f"apply_state still advertises it — a journal written from this "
+                f"docstring books nothing and warns only after the fix; keep the "
+                f"documented shape the reader's shape")

@@ -12,9 +12,15 @@ graph):
     "appearances": [{"name": str, "importance": int?}],
     "thread_updates": [{"name": str, "action": "hint|resolve|register|abandon",
                         "detail": str, ...}],
-    "arc_updates": [{"name": str, "milestone_completed": str?,
-                     "current_phase": str?, "status": str?}]
+    "arc_updates": [{"name": str, "nodes_completed": [node_id, ...],
+                     "notes": str?}]
   }
+
+A finished plot node is recorded with nodes_completed — the node ids exactly as
+they appear in arcs.yaml's nodes. There is no separate milestone, phase or
+status field to set: arc_updates reads name, nodes_completed and notes and
+nothing else, and a key it does not know is warned about while booking
+nothing.
 
 Everything durable lives OUTSIDE the config/step dirs (which the next run's
 promotion overwrites): novel/chapters/ is the permanent record, novel/bible/

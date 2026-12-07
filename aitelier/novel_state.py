@@ -994,16 +994,32 @@ def apply_thread_updates(ws, updates: list[dict], chapter: int) -> list[str]:
     return warnings
 
 
+# The only keys an arc_updates entry may carry. Anything else has no reader:
+# it books nothing, so it must be warned about instead of silently dropped
+# (replay_chapter re-books historic journals through apply_arc_updates, so
+# this stays a warning — never a raise).
+ARC_UPDATE_KEYS = ("name", "nodes_completed", "notes")
+
+
 def apply_arc_updates(ws, updates: list[dict], chapter: int) -> list[str]:
     """Post node completions. A chapter declares which plot nodes it FINISHED
     (possibly none — advancing a multi-chapter node is fine). completed_chapter
-    is written as a record; when every node is done the arc auto-completes."""
+    is written as a record; when every node is done the arc auto-completes.
+    A key outside ARC_UPDATE_KEYS is ignored with a warning naming it."""
     warnings: list[str] = []
     path = bible_dir(ws) / "arcs.yaml"
     arcs = load_yaml(path, []) or []
     by_name = {str(a.get("name")): a for a in arcs}
     for up in updates or []:
         name = str(up.get("name") or "")
+        for key in up:
+            if str(key) in ARC_UPDATE_KEYS:
+                continue
+            warnings.append(
+                f"arc '{name}': unknown key '{key}' ignored — arc_updates 只读 "
+                f"name / nodes_completed / notes。这一章走完的节点必须写进 "
+                f"nodes_completed（[node_id, ...]，节点 id 见 arcs.yaml）；"
+                f"键『{key}』没有任何读者，写在这里不会记账。")
         a = by_name.get(name)
         if a is None:
             warnings.append(f"arc update for unknown arc '{name}'")

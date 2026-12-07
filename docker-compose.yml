@@ -240,17 +240,27 @@ services:
     # this container, which makes an unrotated log a worse outage than the
     # traffic that caused it.
     #
-    # `mode: non-blocking` (2026-12-07). The default is a 64 KiB pipe that the
-    # daemon drains into the log file; when the daemon's own write stalls — the
-    # volume above is shared with every other tenant — the pipe fills and the
-    # WRITING THREAD parks inside write(2). Measured on this host, 2026-12-07:
-    # the loop-stack watchdog finished writing a dump file at 12:07:36.9Z and
-    # its own "wrote stack dump" log record only reached the log at 12:09:22.4Z,
-    # 105 s later in the same thread; the event loop was parked in the same path
-    # (rich console -> stderr) and the process served nothing for 107 s. With
-    # non-blocking mode the daemon buffers instead of parking a writer and drops
-    # lines past max-buffer-size, so a stalled log write can no longer stall the
-    # server. Log lines are diagnostics; the request path is the product.
+    # `mode: non-blocking` (2026-12-07). Measured on this host that day: the
+    # loop-stack watchdog finished writing its dump file at 12:07:36.949Z and
+    # its own "wrote stack dump" record — the next statement in the same thread
+    # — only reached the log at 12:09:22.443Z, 105.5 s later, while the process
+    # emitted no line at all for 107 s (scheduler tick log 12:07:27Z ->
+    # 12:09:23Z; event-loop lag record 104.47 s). The host journal kept writing
+    # through that window (185 lines) and 13 containers logged health-check
+    # start timeouts, so this was a container-side park, not a frozen host. No
+    # dump names the parked syscall — the sampled loop frame is rich's console
+    # write, and nothing on disk shows a write(2) frame.
+    #
+    # What the option buys is docker's documented semantics, not a measurement
+    # of this deployment: with the default (blocking) mode a container's write
+    # to its log pipe is only as fast as the daemon's own write to
+    # /var/lib/docker; with non-blocking mode the daemon buffers instead (up to
+    # max-buffer-size) and DROPS lines past it, so no container thread waits for
+    # the log to be drained. The witness here is the next real stall: the
+    # dump-file mtime and its log record should land seconds apart, and ticks
+    # should continue through it. Drops are silent, so the buffer is generous —
+    # 8 MiB against a measured 205.6 B/s of log volume (582 s of uptime, 119,632
+    # bytes) is about 11 h of backlog.
     logging:
       driver: json-file
       options:

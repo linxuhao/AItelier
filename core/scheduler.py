@@ -6,6 +6,7 @@
 # Wakeup: submit_project/submit_task call wake_scheduler() to trigger
 # an immediate tick instead of waiting for the next interval.
 
+import atexit
 import logging
 import asyncio
 import functools
@@ -2263,14 +2264,48 @@ _tick_last_wait: dict[tuple, tuple[tuple, float]] = {}
 # follows real progress is never hidden behind the old heartbeat window.
 _TICK_PAUSED_HEARTBEAT_S = 60
 _tick_last_paused: dict[str, tuple[tuple, float]] = {}
+# The writer thread that owns the tick log's file object. Module level so the
+# process can drain it at exit (`_drain_tick_log`) and so a test can see it.
+_tick_listener = None
+
+
+def _drain_tick_log() -> None:
+    """Write out every queued tick-log record, then stop the writer thread.
+
+    Registered with atexit, and the only honest answer to "what about the
+    records still in the queue when the process ends": `QueueListener.stop()`
+    puts its sentinel at the TAIL of the queue and then JOINS the writer, so
+    every record enqueued before it is formatted into the file, in order,
+    before this returns.
+
+    Idempotent and never raises: an observability path must not be able to fail
+    a shutdown.
+    """
+    global _tick_listener, _tick_logger
+    listener, _tick_listener = _tick_listener, None
+    lg, _tick_logger = _tick_logger, None
+    if listener is not None:
+        try:
+            listener.stop()
+        except Exception:
+            pass
+    # Detach the (now writer-less) queue handler so a later call rebuilds the
+    # whole pipeline instead of enqueueing into a queue nobody reads.
+    if lg is not None:
+        for h in list(lg.handlers):
+            try:
+                lg.removeHandler(h)
+                h.close()
+            except Exception:
+                pass
 
 
 def _get_tick_logger():
-    global _tick_logger
+    global _tick_logger, _tick_listener
     if _tick_logger is not None:
         return _tick_logger
-    import logging
-    from logging.handlers import RotatingFileHandler
+    import queue
+    from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
     lg = logging.getLogger("aitelier.scheduler.tick")
     lg.propagate = False          # its own file; not the container log
     lg.setLevel(logging.INFO)
@@ -2279,15 +2314,33 @@ def _get_tick_logger():
             from core.datadir import aitelier_home
             d = aitelier_home() / "logs"
             d.mkdir(parents=True, exist_ok=True)
-            h = RotatingFileHandler(d / "scheduler_ticks.log",
-                                    maxBytes=_TICK_LOG_MAX_BYTES,
-                                    backupCount=_TICK_LOG_BACKUPS,
-                                    encoding="utf-8")
-            h.setFormatter(logging.Formatter(
-                "%(asctime)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ"))
-            lg.addHandler(h)
+            dest = RotatingFileHandler(d / "scheduler_ticks.log",
+                                       maxBytes=_TICK_LOG_MAX_BYTES,
+                                       backupCount=_TICK_LOG_BACKUPS,
+                                       encoding="utf-8")
+            # No formatter on the destination: the record handed to the writer
+            # is already formatted (see the QueueHandler below), and formatting
+            # it twice would duplicate the asctime.
+            dest.setFormatter(logging.Formatter("%(message)s"))
         except Exception:
             lg.addHandler(logging.NullHandler())   # never break a tick over logging
+            _tick_logger = lg
+            return lg
+        # `tick_log` is called from the event loop (the 5s apscheduler job and
+        # every detached tick), so the write(2) must not happen there: the
+        # 2026-12-03 watchdog dump captured a 26.181s stall whose watched-loop
+        # leaf was this logger's own flush. Unbounded queue → the loop can only
+        # ever enqueue; one writer thread → rotation still happens exactly
+        # once, in order, against one file object.
+        q: queue.Queue = queue.Queue(-1)
+        qh = QueueHandler(q)
+        qh.setFormatter(logging.Formatter(
+            "%(asctime)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ"))
+        lg.addHandler(qh)
+        listener = QueueListener(q, dest)
+        listener.start()
+        atexit.register(_drain_tick_log)
+        _tick_listener = listener
     _tick_logger = lg
     return lg
 

@@ -10,6 +10,7 @@ checkout and rm -rf.
 The tree is a git repo, so the guarantee is checkable: after a failed apply,
 `git status` is clean.
 """
+import re
 import subprocess
 from pathlib import Path
 
@@ -839,14 +840,40 @@ class TestArcUpdatesOnlyBooksTheKeysTheReaderReads:
         assert [r["type"] for r in rows] == ["node_completed", "note"]
 
     def test_the_docstring_still_documents_the_shape_the_reader_reads(self):
-        """Drift guard: read the shipped file as text (nothing stripped, nothing
-        reformatted). The docstring the finalize agent works from must name
-        nodes_completed and must not advertise a key with no reader."""
+        """Drift guard with teeth: it extracts the keys the docstring actually
+        writes for arc_updates and requires them to be EXACTLY the keys the
+        reader reads. A token search was not enough — re-adding the old
+        "status" key, inventing a key, or dropping "notes" all left it green.
+
+        The block spans lines and contains a nested ``[node_id, ...]``, so
+        bracket-match from the first '[' after "arc_updates" instead of
+        assuming one line.
+        """
         source = Path(apply_state_impl.__file__).read_text(encoding="utf-8")
-        assert "nodes_completed" in source
-        for key in self.DEAD_KEYS:
-            assert key not in source, (
-                f"{key!r} has no reader (see novel_state.apply_arc_updates) but "
-                f"apply_state still advertises it — a journal written from this "
-                f"docstring books nothing and warns only after the fix; keep the "
-                f"documented shape the reader's shape")
+        assert '"arc_updates"' in source, "impl.py no longer documents arc_updates"
+        open_at = source.index("[", source.index('"arc_updates"'))
+        depth = 0
+        block = None
+        for i in range(open_at, len(source)):
+            if source[i] == "[":
+                depth += 1
+            elif source[i] == "]":
+                depth -= 1
+                if depth == 0:
+                    block = source[open_at:i + 1]
+                    break
+        assert block is not None, "unbalanced '[' in the arc_updates docstring block"
+        # Only keys are quoted and followed by ':' — node_id is bare.
+        documented = set(re.findall(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:', block))
+        expected = set(ns.ARC_UPDATE_KEYS)
+        assert documented == expected, (
+            f"documented arc_updates keys: {sorted(documented)}\n"
+            f"novel_state.ARC_UPDATE_KEYS: {sorted(expected)}\n"
+            f"symmetric difference: {sorted(documented ^ expected)} — the "
+            f"docstring the finalize agent works from has drifted from the shape "
+            f"apply_arc_updates actually reads (a key with no reader books "
+            f"nothing and is only warned about)")
+        for dead in self.DEAD_KEYS:
+            assert dead not in block, (
+                f"{dead!r} has no reader (see novel_state.apply_arc_updates) but "
+                f"the documented arc_updates shape still advertises it: {block}")

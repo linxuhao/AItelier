@@ -2336,9 +2336,25 @@ def _get_tick_logger():
         qh = QueueHandler(q)
         qh.setFormatter(logging.Formatter(
             "%(asctime)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ"))
-        lg.addHandler(qh)
         listener = QueueListener(q, dest)
-        listener.start()
+        # Start the writer BEFORE the logger can enqueue into the queue. The
+        # obvious order (attach, then start) has a failure mode the inline
+        # version this replaced never had: a thread that cannot start leaves a
+        # QueueHandler on a logger whose queue nobody reads, i.e. every tick's
+        # line silently dropped while `tick_log()` reports success — silence
+        # dressed as logging. Instead, a writer that refuses to start leaves the
+        # logger exactly as the old inline path's NullHandler fallback did
+        # (records are dropped, no tick breaks) but UNCACHED, so the next tick
+        # retries the wiring instead of pinning the loss for the process's life.
+        try:
+            listener.start()
+        except Exception:
+            try:
+                dest.close()
+            except Exception:
+                pass
+            return lg
+        lg.addHandler(qh)
         atexit.register(_drain_tick_log)
         _tick_listener = listener
     _tick_logger = lg

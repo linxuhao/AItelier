@@ -83,7 +83,15 @@ def _reset_pipeline(monkeypatch, tmp_path):
     globals are cleared. `raising=False` because the names being cleared only
     exist in the version that has a writer thread — on the old code this must
     still get as far as the measurement.
+
+    A live pipeline is DRAINED before it is dropped: clearing the globals alone
+    would leak its writer thread and its open stream per attempt (three per run
+    here), which cannot corrupt a measurement but is not something a test should
+    leave behind.
     """
+    drain = getattr(sc, "_drain_tick_log", None)
+    if drain is not None and getattr(sc, "_tick_listener", None) is not None:
+        drain()                    # stop the previous writer, in order
     monkeypatch.setenv("AITELIER_HOME", str(tmp_path))     # never ~/.AItelier
     monkeypatch.setattr(sc, "_tick_logger", None, raising=False)
     monkeypatch.setattr(sc, "_tick_listener", None, raising=False)
@@ -232,3 +240,52 @@ def test_the_loop_only_enqueues_and_the_destination_keeps_its_bounds(
             "process ended would be lost")
     finally:
         _drain_and_close()
+
+
+def test_a_writer_that_cannot_start_never_leaves_a_queue_nobody_reads(
+        tmp_path, monkeypatch):
+    """The failure mode the inline version did not have — and its repair.
+
+    Attaching the queue handler BEFORE starting the writer would, on a thread
+    that refuses to start (`can't start new thread`, which a host under memory
+    pressure does produce), leave the logger enqueueing into a queue with no
+    reader: `tick_log()` returns success and every line is dropped — silence
+    dressed as logging, where the inline path it replaced at least degraded to a
+    NullHandler. So a failed start must leave no enqueueing handler behind, must
+    not cache the wiring, and must heal on the next call once a thread can be
+    started.
+    """
+    monkeypatch.setenv("AITELIER_HOME", str(tmp_path))
+    _reset_pipeline(monkeypatch, tmp_path)
+    _bare_tick_logger(monkeypatch)
+    real_start = logging.handlers.QueueListener.start
+    log_file = tmp_path / "logs" / "scheduler_ticks.log"
+
+    def _cannot_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(logging.handlers.QueueListener, "start", _cannot_start)
+    lg = sc._get_tick_logger()
+    assert not lg.handlers, (
+        f"a writer that could not start left {lg.handlers} on the loop "
+        f"logger: every tick would enqueue into a queue nobody reads")
+    assert getattr(sc, "_tick_listener", None) is None, (
+        "a listener that never started was recorded as the live writer")
+    assert getattr(sc, "_tick_logger", None) is None, (
+        "the failed wiring was cached, so no later tick can repair the tick log")
+
+    # A tick must not raise merely because its log has no writer...
+    sc.tick_log("loop-witness", "executed", step="no-writer")
+    assert not _written(log_file), (
+        "something wrote the file even though the writer never started")
+
+    # ...and the next call must be able to heal it.
+    monkeypatch.setattr(logging.handlers.QueueListener, "start", real_start)
+    sc._get_tick_logger()
+    assert isinstance(getattr(sc, "_tick_listener", None),
+                      logging.handlers.QueueListener), (
+        "the tick log stayed dead after the transient failure cleared")
+    sc.tick_log("loop-witness", "executed", step="healed")
+    _drain_and_close()
+    assert "step=healed" in _written(log_file), (
+        f"the repaired pipeline dropped the record: {_written(log_file)!r}")

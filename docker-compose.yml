@@ -235,15 +235,29 @@ services:
     mem_limit: 6g
     # A log ceiling. `json-file` with no options NEVER rotates, and every
     # anonymous request appends an access-log line. Docker keeps those under
-    # /var/lib/docker on the ROOT filesystem — 91% full — while the roomy
-    # volume is /home. Filling / takes down Docker and the host, not just this
-    # container, which makes an unrotated log a worse outage than the traffic
-    # that caused it.
+    # /var/lib/docker, which on this host is the same logical volume as /home
+    # (1.7 TB, 91% full). Filling it takes down Docker and the host, not just
+    # this container, which makes an unrotated log a worse outage than the
+    # traffic that caused it.
+    #
+    # `mode: non-blocking` (2026-12-07). The default is a 64 KiB pipe that the
+    # daemon drains into the log file; when the daemon's own write stalls — the
+    # volume above is shared with every other tenant — the pipe fills and the
+    # WRITING THREAD parks inside write(2). Measured on this host, 2026-12-07:
+    # the loop-stack watchdog finished writing a dump file at 12:07:36.9Z and
+    # its own "wrote stack dump" log record only reached the log at 12:09:22.4Z,
+    # 105 s later in the same thread; the event loop was parked in the same path
+    # (rich console -> stderr) and the process served nothing for 107 s. With
+    # non-blocking mode the daemon buffers instead of parking a writer and drops
+    # lines past max-buffer-size, so a stalled log write can no longer stall the
+    # server. Log lines are diagnostics; the request path is the product.
     logging:
       driver: json-file
       options:
         max-size: "50m"
         max-file: "3"
+        mode: "non-blocking"
+        max-buffer-size: "8m"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4444/health"]
       interval: 15s

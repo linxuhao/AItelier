@@ -326,7 +326,15 @@ export function watchRefusal({ pid, note, alive, session, mySession, watched = f
  *  that knows only the count still refuses, it just cannot name the sessions.
  *  `isLive` rejects an id that is no longer a child at all; with sessions supplied
  *  the count is the number of ids that survive it, so a departed id neither
- *  refuses nor inflates the number. */
+ *  refuses nor inflates the number.
+ *
+ *  A plan row marked `state_unread` (`unfinishedWithoutChild`) is refused either way -
+ *  an unread plan is never treated as settled - but it is NOT a certain blocker: the
+ *  host never said it was unfinished, only that reading it failed. So a refusal that
+ *  has certain rows too keeps `unfinished_plans`, names them in `attempts`, computes
+ *  `ready_to_finish` from those alone and lists the unread ids under `unverified`; a
+ *  refusal with unread rows only is `unverified_plans`, whose reason says retry rather
+ *  than finish (finishing an attempt that already settled writes a dead candidate). */
 export function dormancyRefusal({ reason, liveChildren = 0, childSessions = [], claims = [], plans = [], background = [], isLive = () => true,
   heldReason = 'you hold work that is not finished' }) {
   if (!reason) return { refused: 'reason_required', reason: 'say why no work is available' };
@@ -339,10 +347,18 @@ export function dormancyRefusal({ reason, liveChildren = 0, childSessions = [], 
       ...(named.length ? { live_children: named } : {}) };
   }
   if (claims.length) return { refused: 'live_claims', reason: heldReason, node_keys: claims.map(c => c.node_key) };
-  if (plans.length) return { refused: 'unfinished_plans', reason: 'finish, report or hand back these plans first', attempts: plans.map(p => p.attempt_id),
-    // Which of them have nothing left to run: the director's next step there is
-    // todo_finish, not another dispatch.
-    ...(plans.some(p => p.ready_to_finish) ? { ready_to_finish: plans.filter(p => p.ready_to_finish).map(p => p.attempt_id) } : {}) };
+  if (plans.length) {
+    // Certain rows first: the host ANSWERED for those. An unread row only blocks.
+    const certain = plans.filter(p => !p.state_unread);
+    const unread = plans.filter(p => p.state_unread).map(p => p.attempt_id);
+    if (!certain.length) return { refused: 'unverified_plans',
+      reason: 'could not read the work item for these plans; retry rather than finishing them', attempts: unread };
+    return { refused: 'unfinished_plans', reason: 'finish, report or hand back these plans first', attempts: certain.map(p => p.attempt_id),
+      // Which of them have nothing left to run: the director's next step there is
+      // todo_finish, not another dispatch.
+      ...(certain.some(p => p.ready_to_finish) ? { ready_to_finish: certain.filter(p => p.ready_to_finish).map(p => p.attempt_id) } : {}),
+      ...(unread.length ? { unverified: unread } : {}) };
+  }
   if (background.length) return { refused: 'background_processes', reason: 'jobs you started are still running; watch_process them or wait', pids: background };
   return null;
 }
@@ -653,7 +669,14 @@ export const SETTLED_READS_AT_ONCE = 4;
  *  `workSettled` answers true only when the host can prove the work item settled.
  *  FAILS CLOSED: a call that throws (host unreachable, an unknown id) or answers
  *  anything but true leaves that attempt OUT of the set, so its plan keeps
- *  blocking. This set only ever shrinks the blocking list by what the host said. */
+ *  blocking. This set only ever shrinks the blocking list by what the host said.
+ *
+ *  That is ONE of the two answers a plan can get, and this set alone cannot tell
+ *  them apart: "the host answered, not settled" and "the read failed" both leave
+ *  the id out. The answer, not the set, is the caller's to keep - `planWork` in
+ *  index.mjs records a failing id as it throws and hands the set to the views
+ *  (`unread`), because naming a failed read as unfinished work (or worse, as
+ *  ready to finish) states something nobody measured. */
 export async function settledAttempts(plans, workSettled, signal, { concurrency = SETTLED_READS_AT_ONCE } = {}) {
   const settled = new Set();
   // At most `concurrency` host reads in flight: a director with dozens of plans used to fire
@@ -681,7 +704,7 @@ export async function settledAttempts(plans, workSettled, signal, { concurrency 
   await Promise.all(plans.filter(plan => plan.remaining?.length || awaitingFinish(plan)).map(async plan => {
     let answer;
     try { answer = await attemptRead(plan.batch ?? plan.attempt_id); }
-    catch { return; /* fail closed: an unread plan is unfinished work, not settled */ }
+    catch { return; /* fail closed: an unread plan keeps blocking (the caller records it as unread) */ }
     if (answer === true) settled.add(plan.attempt_id);
   }));
   return settled;
@@ -717,26 +740,42 @@ export async function batchRedispatchRows(todo, plans, live, settled = new Set()
  *  `ready_to_finish` is the explicit marker: true when every item passed and the
  *  candidate has not been produced, so the plan's `remaining_count` is 0 and the
  *  director's next step is `todo_finish` (with no item left to run); false when
- *  items remain. A plan with items left is never reported as ready to finish. */
-export function todoSummary(plans, liveSessions, settled = new Set()) {
+ *  items remain. A plan with items left is never reported as ready to finish.
+ *
+ *  `unread` is the same per-sweep set `unfinishedWithoutChild` takes, and it makes
+ *  the same promise here: a plan whose work item could not be read keeps its row
+ *  (and its counts) but is marked `state_unread: true` and never claims
+ *  `ready_to_finish`, because nobody knows whether it is still work. The default
+ *  argument leaves every row byte-identical to before. */
+export function todoSummary(plans, liveSessions, settled = new Set(), unread = new Set()) {
   return plans.filter(p => !settled.has(p.attempt_id) && (p.remaining?.length || awaitingFinish(p)))
     .map(p => ({ attempt_id: p.attempt_id, node_key: p.node_key, next: p.next,
-      remaining_count: p.remaining?.length ?? 0, ready_to_finish: awaitingFinish(p),
-      child_alive: liveSessions.has(p.child_session) }));
+      remaining_count: p.remaining?.length ?? 0, ready_to_finish: awaitingFinish(p) && !unread.has(p.attempt_id),
+      child_alive: liveSessions.has(p.child_session),
+      ...(unread.has(p.attempt_id) ? { state_unread: true } : {}) }));
 }
 
 /** Plans the idle review must hand back: unfinished, their attempt not settled,
  *  and no live child on them. A plan whose attempt settled is history, not a
- *  blocker; a plan whose attempt the host could not answer for stays one.
+ *  blocker; a plan whose attempt the host could not answer for stays one
+ *  (`settledAttempts` fails closed).
  *
  *  `ready_to_finish` says which of them have nothing left to run: every item
  *  passed, no candidate produced, `remaining` empty. That plan is handed back so
- *  the director finishes it - it is never a list of items to dispatch again. */
-export function unfinishedWithoutChild(plans, liveSessions, settled = new Set()) {
+ *  the director finishes it - it is never a list of items to dispatch again.
+ *
+ *  `unread` names the ids whose state read FAILED (`planWork`'s per-sweep set).
+ *  Such a row is still handed back - an unread plan is never treated as settled -
+ *  but it carries `state_unread: true` and never `ready_to_finish`: the host said
+ *  nothing about it, so "finish this" is not an instruction anyone measured (on an
+ *  attempt that already settled it writes a candidate report and a git bundle for
+ *  nothing). With the default argument every row is byte-identical to before. */
+export function unfinishedWithoutChild(plans, liveSessions, settled = new Set(), unread = new Set()) {
   return plans.filter(p => !liveSessions.has(p.child_session) && !settled.has(p.attempt_id)
       && (p.remaining?.length || awaitingFinish(p)))
     .map(p => ({ attempt_id: p.attempt_id, node_key: p.node_key, next: p.next, remaining: p.remaining ?? [],
-      ready_to_finish: awaitingFinish(p) }));
+      ready_to_finish: awaitingFinish(p) && !unread.has(p.attempt_id),
+      ...(unread.has(p.attempt_id) ? { state_unread: true } : {}) }));
 }
 
 /** Whether the director may take a plan over from a named session, or why not.

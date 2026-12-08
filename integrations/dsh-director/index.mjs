@@ -351,12 +351,22 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
   // The plans, and what the host says about the work item each one is named after.
   // The two are read together because every view of "unfinished work" needs both: a
   // plan whose work has settled is not work, and one whose work the host could not
-  // answer for still is (settledAttempts fails closed).
+  // answer for still is (settledAttempts fails closed). The two answers the sweep can
+  // get are kept apart, though: `settled` is what the host proved, `unread` the ids
+  // whose read FAILED, so no view has to report the second as the first.
   const workState = op('workState');
-  const workSettled = async (id, signal) => isSettled(await workState(id, signal));
   const planWork = async signal => {
     const plans = await todo.plans(signal);
-    return { plans, settled: await settledAttempts(plans, workSettled, signal) };
+    const failed = new Set();
+    const workSettled = async (id, readSignal) => {
+      try { return isSettled(await workState(id, readSignal)); }
+      catch (error) { failed.add(id); throw error; }
+    };
+    const settled = await settledAttempts(plans, workSettled, signal);
+    // A batch sub-plan is read through its `batch` attempt, so a failed read is carried
+    // back to every plan that names it: the views key on the plan's own attempt_id.
+    const unread = new Set(plans.filter(plan => failed.has(plan.batch ?? plan.attempt_id)).map(plan => plan.attempt_id));
+    return { plans, settled, unread };
   };
   // The sessions a batch sub-plan may be bound to and still count as in flight: the
   // live native children, and the director itself (todo_rebind binds the root).
@@ -366,8 +376,8 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
     const { plans, settled } = await planWork();
     return batchRedispatchRows(todo, plans, liveSessions(), settled);
   };
-  const todoPlans = async () => { const { plans, settled } = await planWork();
-    return todoSummary(plans, children.sessionSet(), settled); };
+  const todoPlans = async () => { const { plans, settled, unread } = await planWork();
+    return todoSummary(plans, children.sessionSet(), settled, unread); };
   const watchIntervalMs = Number(config.watchIntervalMs) > 0 ? Number(config.watchIntervalMs) : 15000;
   const floorValue = config.dormantCompactMinTokens;
   const floorNumber = Number(floorValue);
@@ -790,7 +800,7 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
       },
     }));
     scope.tools.register(defineTool({ name: 'idle_dormant',
-      description: texts.tools.idle_dormant ?? `${rootOnly}Call when no authorized work is available and nothing is in flight: stops the 15-minute idle review (no model turns while nothing happens) and compacts a large context once. wake_after_minutes (${DORMANT_MIN_MINUTES}-${DORMANT_MAX_MINUTES}) is how long you choose to sleep: when it runs out with no input you get one review, so pick it from when something you wait on could have changed. You stay subscribed: any host event, owner message or child message wakes you earlier and the review resumes. Before calling it, every decision you wait on from your user must already be an open question. Refused while you have a live child, held work or an unfinished todo plan whose work item has not settled.`,
+      description: texts.tools.idle_dormant ?? `${rootOnly}Call when no authorized work is available and nothing is in flight: stops the 15-minute idle review (no model turns while nothing happens) and compacts a large context once. wake_after_minutes (${DORMANT_MIN_MINUTES}-${DORMANT_MAX_MINUTES}) is how long you choose to sleep: when it runs out with no input you get one review, so pick it from when something you wait on could have changed. You stay subscribed: any host event, owner message or child message wakes you earlier and the review resumes. Before calling it, every decision you wait on from your user must already be an open question. Refused while you have a live child, held work or an unfinished todo plan whose work item has not settled. A plan whose work item could not be READ also refuses (unverified_plans): retry that read, never finish it, because nobody knows whether it is still work.`,
       parameters: { reason: { type: 'string', required: true }, wake_after_minutes: { type: 'integer', required: true } }, output: jsonOutput,
       async execute(args, exec) {
         const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
@@ -815,7 +825,7 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
         // The reads above take time: re-reconcile before reading the plans and refusing.
         pruneChildren();
         const liveAfter = children.ids();
-        const plans = unfinishedWithoutChild(work.plans, new Set(liveAfter), work.settled);
+        const plans = unfinishedWithoutChild(work.plans, new Set(liveAfter), work.settled, work.unread);
         const background = backgroundProcesses(config.sessionId, process.pid, '/proc', sessionEnv).filter(pid => !watches.has(pid));
         const refusal = dormancyRefusal({ reason, liveChildren: liveAfter.length, childSessions: liveAfter,
           claims, plans, background, ...(texts.heldWork ? { heldReason: texts.heldWork } : {}) });
@@ -944,8 +954,8 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
     notify: async (reason = 'idle_review_due', dormancy) => {
       let todoView;
       try {
-        const { plans, settled } = await planWork();
-        todoView = { todo_unfinished: unfinishedWithoutChild(plans, children.sessionSet(), settled) };
+        const { plans, settled, unread } = await planWork();
+        todoView = { todo_unfinished: unfinishedWithoutChild(plans, children.sessionSet(), settled, unread) };
       }
       catch (error) { ctx.logger.warn(String(error)); todoView = { todo_error: String(error.message ?? error).slice(0, 1000) }; }
       await notify(texts.reviewDue + JSON.stringify({

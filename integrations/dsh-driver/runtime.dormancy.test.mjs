@@ -265,9 +265,13 @@ async function scenario(t, floor, { minuteMs } = {}) {
     assert.equal(refused.refused, 'live_claims');
     assert.deepEqual(refused.node_keys, ['n'], 'only this driver\'s live claims count');
     assert.equal(json(result('root-dormant-empty')).refused, 'reason_required');
+    // This fixture answers no get_attempt for `attempt-open`, so that plan's work item is
+    // UNREADABLE: it refuses dormancy all the same (never settled by a failed read) and is
+    // named - as an unverified blocker, not as work anybody measured (iss-0f69).
     const plans = json(result('root-dormant-plans'));
-    assert.equal(plans.refused, 'unfinished_plans', JSON.stringify(plans));
+    assert.equal(plans.refused, 'unverified_plans', JSON.stringify(plans));
     assert.deepEqual(plans.attempts, ['attempt-open']);
+    assert.equal(plans.reason, 'could not read the work item for these plans; retry rather than finishing them');
     const children = json(result('root-dormant-children'));
     assert.equal(children.refused, 'live_children', JSON.stringify(children));
     // Naming, not only counting: the refusal must carry the id of the child that

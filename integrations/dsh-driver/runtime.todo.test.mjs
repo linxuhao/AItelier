@@ -444,9 +444,11 @@ test('real pinned DSH: plans walked by native children, runtime handback, State-
     if (req.url === '/api/state/schema') return send({ operations: {} });
     if (req.url === '/api/state/query/list_director_messages') return send({ result: { items: [] } });
     // The plans' work items are LIVE attempts: this scenario is about unfinished work, so
-    // State answers get_attempt with a status the settlement check rejects. It must answer
-    // at all - a plan whose read fails is UNREADABLE, and an unread plan is never handed
-    // back as `ready_to_finish` (iss-0f69), which is the property this scenario shows.
+    // State ANSWERS get_attempt with a status the settlement check rejects. An answered
+    // "not settled" keeps the plan and still hands it back as `ready_to_finish` once every
+    // item passed, which is what this scenario measures - nothing here is unread. The
+    // other half of that rule, a plan whose read FAILS, is the unread property
+    // runtime.terminal-plan.test.mjs shows (iss-0f69).
     if (req.url === '/api/state/query/get_attempt') return send({ attempt_id: body.attempt_id, status: 'running' });
     if (req.url.endsWith('/context')) return send({ project_id: 'alpha', driver_id: 'dsh-fixture', event_seq: 10,
       nodes: [{ name: 'n', status: changed ? 'VERIFIED' : 'PENDING' }], project_note: { index: [] },
@@ -1021,7 +1023,7 @@ test('todo_rebind: a live child keeps its plan - the takeover refuses and done s
   for (const role of ['stuck', 'died', 'live']) assert.ok(!run.toolsOf(role).includes('todo_rebind'), role + ' child sees todo_rebind');
 });
 
-test('todo_rebind: dormancy refuses the stuck plan before the takeover and stops refusing it after', async (t) => {
+test('todo_rebind: dormancy refuses the stuck plan, unread because this fixture never answers its work item, before the takeover and stops refusing it after', async (t) => {
   const run = await rebindScenario(t);
   if (!run) return;
   const id = run.plans.stuck.attempt_id;

@@ -620,7 +620,10 @@ director's two views of the plans it still owns, and one rule shapes both:
   `todo_finish`. Both views keep such a plan and mark it `ready_to_finish: true`,
   with no remaining items and no `next` item, so a child killed right after its
   last `todo_done` (a host restart) is still remembered - and never offered again
-  as items to dispatch. `idle_dormant` refuses it as `unfinished_plans`; its
+  as items to dispatch. That marker describes a plan whose work item was read:
+  when the read failed the plan keeps its place but never carries
+  `ready_to_finish: true` (see the last bullet here). `idle_dormant` refuses it as
+  `unfinished_plans`, naming an unread plan beside it under `unverified`; its
   reminder is this marker, not a handback.
 - A plan with items left is unfinished work for its child: it is reported with
   `ready_to_finish: false` and its remaining items.
@@ -630,11 +633,18 @@ director's two views of the plans it still owns, and one rule shapes both:
   it again. An all-passed plan also stops counting once its candidate report
   exists, i.e. once `todo_finish` has run. A read that cannot prove either -
   State unreachable, an unknown attempt, a status neither list names - fails
-  closed: the plan keeps counting.
+  closed: the plan keeps counting, and both views report it with
+  `state_unread: true` and never `ready_to_finish: true`, so `idle_dormant`
+  refuses it as `unverified_plans` when it is the only kind left to name, or lists
+  it under `unverified` beside the readable plans. Each view reads the work items
+  again, so that failed read is retried rather than believed: retry it, never
+  finish a plan nobody could read.
 
 The idle review payload adds `todo_unfinished` - one entry per plan of those two
 kinds that also has no live child: `{attempt_id, node_key, next, remaining,
-ready_to_finish}` - or `todo_error` when the plans cannot be read.
+ready_to_finish}`, plus `state_unread: true` on a row whose work item could not be
+read (such a row never carries `ready_to_finish: true`) - or `todo_error` when the
+plans cannot be read.
 
 `idle_dormant` refuses while the director still has a live native child, and that
 refusal names them instead of only counting them:
@@ -657,10 +667,11 @@ process starts again - the name is what makes such a lost end edge visible
 Compaction. The root's `aitelier-driver-state` snapshot (bootstrap and after each
 successful compaction) adds `todo: [{attempt_id, node_key, next, remaining_count,
 ready_to_finish, child_alive}]` for the plans the director still owns, with
-`remaining_count: 0` and `ready_to_finish: true` for the all-passed ones. When
-there are none the key is absent: a settled attempt's plan and a plan whose
-candidate report exists drop out. A todo CLI failure never fails the snapshot: it
-renders `todo_error` instead.
+`remaining_count: 0` and `ready_to_finish: true` for the all-passed ones - except a
+row whose work item could not be read: it also carries `state_unread: true` and
+never `ready_to_finish: true`. When there are none the key is absent: a settled
+attempt's plan and a plan whose candidate report exists drop out. A todo CLI
+failure never fails the snapshot: it renders `todo_error` instead.
 
 A host-scoped `agent/pre-step` hook does fire for native children:
 

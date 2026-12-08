@@ -56,7 +56,11 @@ true, no remaining items and no next item, and idle_dormant refuses it as
 unfinished_plans. That is how a child killed right after its last todo_done (a host
 restart) is not forgotten: your next step there is todo_finish, never a re-dispatch
 of its items. A plan with items left is reported with ready_to_finish false and its
-remaining items. For read-only review or investigation fan-out (several independent
+remaining items. A plan whose work item could not be read carries `state_unread: true`
+and never `ready_to_finish`, whatever its other fields say: idle_dormant refuses it
+as `unverified_plans`, or names it under `unverified` beside a readable plan's
+`unfinished_plans`, and your next step in either case is to retry that read, never to
+finish the plan. For read-only review or investigation fan-out (several independent
 angles on one commit, each finding worth refuting) use the batch template
 find_verify: todo_batch_plan(template "find_verify", params with target,
 reviewed_sha, dimensions, scope, ...) under ONE work item, then give each prompt in

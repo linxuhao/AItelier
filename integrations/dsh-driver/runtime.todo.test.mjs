@@ -443,6 +443,11 @@ test('real pinned DSH: plans walked by native children, runtime handback, State-
     if (req.url === '/api/drivers/me') return send({ driver_id: 'dsh-fixture' });
     if (req.url === '/api/state/schema') return send({ operations: {} });
     if (req.url === '/api/state/query/list_director_messages') return send({ result: { items: [] } });
+    // The plans' work items are LIVE attempts: this scenario is about unfinished work, so
+    // State answers get_attempt with a status the settlement check rejects. It must answer
+    // at all - a plan whose read fails is UNREADABLE, and an unread plan is never handed
+    // back as `ready_to_finish` (iss-0f69), which is the property this scenario shows.
+    if (req.url === '/api/state/query/get_attempt') return send({ attempt_id: body.attempt_id, status: 'running' });
     if (req.url.endsWith('/context')) return send({ project_id: 'alpha', driver_id: 'dsh-fixture', event_seq: 10,
       nodes: [{ name: 'n', status: changed ? 'VERIFIED' : 'PENDING' }], project_note: { index: [] },
       private_note: { index: [] }, driver_skill: 'fixture driver skill' });
@@ -1016,18 +1021,23 @@ test('todo_rebind: a live child keeps its plan - the takeover refuses and done s
   for (const role of ['stuck', 'died', 'live']) assert.ok(!run.toolsOf(role).includes('todo_rebind'), role + ' child sees todo_rebind');
 });
 
-test('todo_rebind: dormancy refuses unfinished_plans before the takeover and stops refusing it after', async (t) => {
+test('todo_rebind: dormancy refuses the stuck plan before the takeover and stops refusing it after', async (t) => {
   const run = await rebindScenario(t);
   if (!run) return;
   const id = run.plans.stuck.attempt_id;
+  // This fixture answers no State read for the stuck plan, so the refusal is the
+  // UNVERIFIED one: still a refusal - an unread plan never settles, so it still holds
+  // dormancy off - still naming the plan whose work item could not be read (iss-0f69).
   const blocked = run.json('root-idle-blocked');
-  assert.equal(blocked.refused, 'unfinished_plans', 'dormancy was not refused by the stuck plan: ' + JSON.stringify(blocked));
+  assert.equal(blocked.refused, 'unverified_plans', 'dormancy was not refused by the stuck plan: ' + JSON.stringify(blocked));
   assert.ok((blocked.attempts ?? []).includes(id), JSON.stringify(blocked));
   // The takeover sits between the two calls and is what clears the refusal.
   assert.equal(run.json('root-todo_rebind-stuck').refused, undefined);
   assert.equal(run.json('root-todo_finish-stuck').refused, undefined);
   const after = run.json('root-idle-after');
-  assert.notEqual(after.refused, 'unfinished_plans', 'dormancy still refuses the finished plan: ' + JSON.stringify(after));
+  // Neither refusal shape is left: the finished plan blocks nothing (this replaces the
+  // old `notEqual(refused, 'unfinished_plans')`, whose whole content was the old label).
+  assert.equal(after.refused, undefined, 'the finished plan still blocks dormancy: ' + JSON.stringify(after));
   assert.ok(!(after.attempts ?? []).includes(id), JSON.stringify(after));
 });
 

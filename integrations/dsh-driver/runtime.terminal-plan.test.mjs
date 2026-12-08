@@ -334,18 +334,29 @@ test('real pinned DSH: a settled attempt stops refusing idle_dormant, while a li
   // Header, the snapshot's system clock line (message time 3.4), then the State JSON.
   const state = JSON.parse(snapshot.data.content.map(block => block.text ?? '').join('').split('\n').slice(2).join('\n'));
   assert.deepEqual((state.todo ?? []).map(plan => plan.attempt_id), [run.plans.running, run.plans.unreadable]);
+  // The plan VIEW says which row it read and which it could not (iss-0f69): the
+  // unreadable plan keeps its row and its counts, marked, while the answered one is an
+  // ordinary row. Stop passing the unread set to the plan view and the second flag is
+  // undefined, red.
+  assert.deepEqual((state.todo ?? []).map(plan => [plan.attempt_id, plan.state_unread === true]),
+    [[run.plans.running, false], [run.plans.unreadable, true]]);
 
-  // 1. Before anything settles: the live attempt and the unanswerable one block.
+  // 1. Before anything settles: the live attempt is a CERTAIN blocker (the host answered
+  //    for it) and the unanswerable one blocks too, but only as unverified - a failed
+  //    State read is never reported as work somebody measured (iss-0f69).
   //    (Delete the fail-closed guard - treat "could not ask" as settled - and this
-  //    goes red with the unreadable attempt missing.)
+  //    goes red with the unreadable attempt missing from both lists.)
   const first = run.json('root-idle-1');
   assert.equal(first.refused, 'unfinished_plans', JSON.stringify(first));
-  assert.deepEqual(first.attempts, [run.plans.running, run.plans.unreadable]);
+  assert.deepEqual(first.attempts, [run.plans.running]);
+  assert.deepEqual(first.unverified, [run.plans.unreadable]);
 
   // 2. The running attempt is reported failed: its plan stops blocking at once.
-  //    The unreadable one still does - an unanswerable State never settles a plan.
+  //    The unreadable one still does - an unanswerable State never settles a plan - and
+  //    it is now the only blocker, so the refusal says so and names the id it could not
+  //    read. (Treat unread as settled and this goes to `third`'s dormant answer, red.)
   const second = run.json('root-idle-2');
-  assert.equal(second.refused, 'unfinished_plans', JSON.stringify(second));
+  assert.equal(second.refused, 'unverified_plans', JSON.stringify(second));
   assert.deepEqual(second.attempts, [run.plans.unreadable]);
 
   // 3. Every attempt has now settled: dormancy is NOT refused for their plans.

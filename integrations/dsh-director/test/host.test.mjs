@@ -5,6 +5,7 @@ import { validateHost, OPTIONAL_OPS } from '../lib/host.mjs';
 import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { wakeEventMessage, hostNotify } from '../index.mjs';
+import { dormancyRefusal, settledAttempts, todoSummary, unfinishedWithoutChild } from '../lib/core.mjs';
 import { Outbox } from '../lib/outbox.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -178,4 +179,155 @@ test('24.2b: boot() wires notify, the outbox deliver and api.notify through thes
     'const deliver = async (text, images) => {', 'await notify(text, images); };',
     'const notifyEvent = hostNotify(outbox, notify);', 'notify: notifyEvent, eventMessage,'])
     assert.ok(index.includes(line), `index.mjs no longer has: ${line}`);
+});
+
+// ---- iss-0f692f545a8348b5: the sweep's two answers are NOT the same answer.
+//
+// `settledAttempts` fails closed, so "the host answered: not settled" and "the read
+// FAILED (abort / 5xx / timeout)" both left a plan out of `settled`. The views then
+// reported the second kind as unfinished work, and for a plan whose items had all
+// passed, as `ready_to_finish` - the director's instruction to run todo_finish,
+// which on an attempt that already settled writes a candidate report and a full git
+// bundle into the local todo store for nothing. Measured 2026-12-08T13:07Z: ten ids
+// named, two of them ready_to_finish, all ten terminal in the host. The fix keeps the
+// fail-closed blocking and carries the failed ids out of the sweep as `unread`.
+
+/** The three plans every case below is about. `child_session` names a session that is
+ *  not live (a host restart kills every child), so liveness hides nothing here. */
+const sweepPlans = () => ([
+  { attempt_id: 'attempt-open', node_key: 'execution.open', next: 'implement', remaining: ['implement'],
+    finish_reported: false, child_session: 'child-dead' },
+  { attempt_id: 'attempt-awaiting', node_key: 'execution.awaiting', next: null, remaining: [],
+    finish_reported: false, child_session: 'child-dead' },
+  { attempt_id: 'attempt-unread', node_key: 'execution.unread', next: null, remaining: [],
+    finish_reported: false, child_session: 'child-dead' },
+]);
+const OPEN = 'attempt-open', ANSWERED = 'attempt-awaiting', UNREAD = 'attempt-unread';
+
+/** The sweep as index.mjs's `planWork` runs it: first the recording `workSettled`
+ *  wrapper (the ONE thing the fix adds on the reading side), then settledAttempts,
+ *  whose own contract and return value do not change. */
+async function sweep(plans, read) {
+  const failed = new Set();
+  const settled = await settledAttempts(plans, async (id, signal) => {
+    try { return read(id, signal) === true; }
+    catch (error) { failed.add(id); throw error; }
+  });
+  const unread = new Set(plans.filter(plan => failed.has(plan.batch ?? plan.attempt_id)).map(plan => plan.attempt_id));
+  return { settled, unread };
+}
+
+/** The host's answers: it ANSWERED for two plans (one still has work, one is
+ *  all-passed and live) and the read for the third THREW - the shape a 503, an abort
+ *  or a timeout takes on the way out of the backend. */
+const answersOneFails = id => {
+  if (id === UNREAD) throw Object.assign(new Error('the work item could not be read: HTTP 503'), { status: 503 });
+  return { attempt_id: id, status: 'running' };
+};
+
+test('iss-0f69: a work-item read that FAILED is not ready to finish and not a certain blocker; one ANSWERED "not settled" is both', async () => {
+  const plans = sweepPlans();
+  const { settled, unread } = await sweep(plans, answersOneFails);
+  // The sweep still fails closed: nothing the host did not prove is settled, and the
+  // failed read is a fact of its own.
+  assert.deepEqual([...settled], []);
+  assert.deepEqual([...unread], [UNREAD]);
+
+  const work = unfinishedWithoutChild(plans, new Set(), settled, unread);
+  // (a) The failed read keeps blocking - and says which of the two it is. Delete the
+  // `&& !unread.has(...)` in unfinishedWithoutChild and `ready_to_finish` here becomes
+  // true, i.e. the director is told to finish an attempt nobody has read.
+  assert.deepEqual(work.find(p => p.attempt_id === UNREAD), {
+    attempt_id: UNREAD, node_key: 'execution.unread', next: null, remaining: [],
+    ready_to_finish: false, state_unread: true },
+  'a plan whose read threw was reported as work the host measured: ' + JSON.stringify(work));
+
+  // (b) The plan the host DID answer for is a certain blocker, items left or not, and
+  // (c) the readable all-passed plan with no candidate report is still exactly the
+  // todo_finish the director is owed. Delete `awaitingFinish` from that branch and both
+  // redden; make every row `state_unread` and the refusal below loses `attempts`.
+  assert.deepEqual(work.find(p => p.attempt_id === ANSWERED), {
+    attempt_id: ANSWERED, node_key: 'execution.awaiting', next: null, remaining: [], ready_to_finish: true },
+  'the plan the host answered for lost its ready_to_finish: ' + JSON.stringify(work));
+  const refusal = dormancyRefusal({ reason: 'nothing authorized is available', liveChildren: 0, childSessions: [], plans: work });
+  assert.deepEqual(refusal, {
+    refused: 'unfinished_plans', reason: 'finish, report or hand back these plans first',
+    attempts: [OPEN, ANSWERED], ready_to_finish: [ANSWERED], unverified: [UNREAD] },
+  'the refusal mixed up what it measured with what it could not read: ' + JSON.stringify(refusal));
+
+  // The unread plan is the ONLY blocker: the refusal says so, and says retry. Name it
+  // a certain blocker instead (drop the split) and this reddens; drop unread plans from
+  // the refusal altogether and this becomes null, i.e. dormancy granted over an
+  // unverified attempt.
+  const unreadOnly = dormancyRefusal({ reason: 'nothing authorized is available', liveChildren: 0, childSessions: [],
+    plans: work.filter(p => p.attempt_id === UNREAD) });
+  assert.deepEqual(unreadOnly, { refused: 'unverified_plans',
+    reason: 'could not read the work item for these plans; retry rather than finishing them', attempts: [UNREAD] });
+
+  // `ready_to_finish` is the todo_finish instruction, so it must rest on a read that
+  // ANSWERED even when a row claims both markers: compute it from every row again
+  // (instead of from the certain ones) and this reddens.
+  const claimed = dormancyRefusal({ reason: 'nothing authorized is available', liveChildren: 0, childSessions: [],
+    plans: [work.find(p => p.attempt_id === OPEN), { ...work.find(p => p.attempt_id === UNREAD), ready_to_finish: true }] });
+  assert.deepEqual(claimed, { refused: 'unfinished_plans', reason: 'finish, report or hand back these plans first',
+    attempts: [OPEN], unverified: [UNREAD] });
+
+  // The snapshot's PLAN view (todoSummary) makes the same promise for the same reason:
+  // an unread plan keeps its row and its counts, but never the todo_finish marker.
+  // Delete `&& !unread.has(...)` there and `ready_to_finish` here becomes true again.
+  assert.deepEqual(todoSummary(plans, new Set(), settled, unread).find(p => p.attempt_id === UNREAD), {
+    attempt_id: UNREAD, node_key: 'execution.unread', next: null, remaining_count: 0,
+    ready_to_finish: false, child_alive: false, state_unread: true },
+  'the plan view told the director to finish an attempt nobody had read');
+  // The plan the host answered for is untouched by the unread set.
+  assert.deepEqual(todoSummary(plans, new Set(), settled, unread).find(p => p.attempt_id === ANSWERED), {
+    attempt_id: ANSWERED, node_key: 'execution.awaiting', next: null, remaining_count: 0,
+    ready_to_finish: true, child_alive: false });
+});
+
+test('iss-0f69: the default arguments leave every row and every refusal byte-identical', () => {
+  const plans = sweepPlans();
+  // Today's call (three arguments: settled only) produces exactly today's rows - no
+  // extra key, same key order - so a caller that never passes `unread` is untouched.
+  assert.equal(JSON.stringify(unfinishedWithoutChild(plans, new Set(), new Set([UNREAD]))), JSON.stringify([
+    { attempt_id: OPEN, node_key: 'execution.open', next: 'implement', remaining: ['implement'], ready_to_finish: false },
+    { attempt_id: ANSWERED, node_key: 'execution.awaiting', next: null, remaining: [], ready_to_finish: true },
+  ]));
+  // With nothing known at all an unread plan is still an ordinary row: the default is
+  // additive, it never invents a state.
+  const rows = unfinishedWithoutChild(plans, new Set());
+  assert.deepEqual(rows.find(p => p.attempt_id === UNREAD), {
+    attempt_id: UNREAD, node_key: 'execution.unread', next: null, remaining: [], ready_to_finish: true });
+  // The plan view is additive in the same way: with three arguments an unread plan is
+  // an ordinary row, marking nothing and claiming nothing new.
+  assert.deepEqual(todoSummary(plans, new Set()).find(p => p.attempt_id === UNREAD), {
+    attempt_id: UNREAD, node_key: 'execution.unread', next: null, remaining_count: 0,
+    ready_to_finish: true, child_alive: false });
+  // And an unmarked row list refuses exactly as it did before `unverified` existed.
+  assert.deepEqual(dormancyRefusal({ reason: 'quiet', plans: rows }), {
+    refused: 'unfinished_plans', reason: 'finish, report or hand back these plans first',
+    attempts: [OPEN, ANSWERED, UNREAD], ready_to_finish: [ANSWERED, UNREAD] });
+});
+
+test('iss-0f69: index.mjs carries the failed reads out of the sweep, and both views pass them', () => {
+  // boot() needs a whole DSH; the wiring is read from the source, as the 24.2b wiring
+  // test above does. Each line is load-bearing: delete the recording catch and `unread`
+  // stays empty; return without it and every view lies again; drop the fourth argument
+  // at either call site and the snapshot / the refusal name failed reads as work.
+  const index = readFileSync(fileURLToPath(new URL('../index.mjs', import.meta.url)), 'utf8');
+  for (const line of [
+    'const failed = new Set();',
+    'catch (error) { failed.add(id); throw error; }',
+    'const settled = await settledAttempts(plans, workSettled, signal);',
+    'const unread = new Set(plans.filter(plan => failed.has(plan.batch ?? plan.attempt_id)).map(plan => plan.attempt_id));',
+    'return { plans, settled, unread };',
+    // the idle path (idle_dormant's refusal) ...
+    'const plans = unfinishedWithoutChild(work.plans, new Set(liveAfter), work.settled, work.unread);',
+    // ... and the snapshot's todo_unfinished.
+    'const { plans, settled, unread } = await planWork();',
+    'todoView = { todo_unfinished: unfinishedWithoutChild(plans, children.sessionSet(), settled, unread) };',
+    // ... and the snapshot's plan view, which takes the same set.
+    'const todoPlans = async () => { const { plans, settled, unread } = await planWork();',
+    'return todoSummary(plans, children.sessionSet(), settled, unread); };',
+  ]) assert.ok(index.includes(line), `index.mjs no longer has: ${line}`);
 });

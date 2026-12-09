@@ -37,16 +37,25 @@
 # rebuildable artefacts or whole-entry zstd archives with manifests) and must
 # never be handed to an age-based reaper.
 #
-# THE SECOND ExecStart RELEASES RETIRED STATE BUNDLES. Retained Git bundle bytes
-# leave the ledger when they have no live consumer any more, and an acceptance
-# receipt pins them only for 30 days (owner ruling 2026-12-09); nothing else ever
-# opened that door, so the store only grew. A daily pass is what keeps the file
-# from growing, because a release turns payload into FREE PAGES - the bytes stop
-# counting against the ledger at once, and SQLite cannot hand the space back to
-# the filesystem (PRAGMA auto_vacuum is 0). VACUUM stays a separate, attended
-# step in tools/release_bundle_store.py's header: it rewrites the whole file and
-# needs every other process that opens the database stopped, which a timer at
-# 04:40 must not assume.
+# THE RELEASE RUNS FIRST. Retained Git bundle bytes leave the ledger when they
+# have no live consumer any more, and an acceptance receipt pins them only for 30
+# days (owner ruling 2026-12-09); nothing else ever opened that door, so the store
+# only grew. A daily pass is what keeps the file from growing, because a release
+# turns payload into FREE PAGES - the bytes stop counting against the ledger at
+# once, and SQLite cannot hand the space back to the filesystem (PRAGMA
+# auto_vacuum is 0). VACUUM stays a separate, attended step in
+# tools/release_bundle_store.py's header: it rewrites the whole file and needs
+# every other process that opens the database stopped, which a timer at 04:40
+# must not assume.
+#
+# WHY IT GOES FIRST, AND WHY IT PAUSES. Type=oneshot runs ExecStarts in order and
+# stops at the first failure, so a walk that crashed would silently skip the
+# release for that day; in this order the release has already happened. And
+# because the backend refuses a State write after 10 s of waiting
+# (core/state_graph.STATE_WRITE_LOCK_SECONDS), --pause-seconds leaves the gap in
+# which a waiting writer takes the lock: one batch's whole-store selection is 5-8
+# s on the 2026-12-09 store, so without the pause a waiting writer could lose to
+# batch after batch and fail. Do not drop it without re-measuring that hold.
 [Unit]
 Description=AItelier retention reaper: delete ~/.AItelier entries past their retention (godot evidence 3d; release-watch runs, scratch and worktrees-scratch 14d) and release State bundles whose acceptance receipt is older than 30d
 Documentation=file:///home/linxuhao/AItelier/deploy/retention_reaper.py
@@ -56,10 +65,10 @@ After=local-fs.target
 [Service]
 Type=oneshot
 WorkingDirectory=/home/linxuhao/AItelier
+ExecStart=/usr/bin/python3 tools/release_bundle_store.py /home/linxuhao/.AItelier/aitelier.db --apply --actor retention-reaper@20261209 --retention-days 30 --batch-size 32 --pause-seconds 5
 ExecStart=/usr/bin/python3 -m deploy.retention_reaper --home /home/linxuhao/.AItelier --delete --json /home/linxuhao/.AItelier/logs/retention-reaper.json
-ExecStart=/usr/bin/python3 tools/release_bundle_store.py /home/linxuhao/.AItelier/aitelier.db --apply --actor retention-reaper@20261209 --retention-days 30
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-# Reclaiming disk is the point, so the walk never competes with real work.
+# Reclaiming disk is the point, so the pass never competes with real work.
 Nice=19
 IOSchedulingClass=idle
 MemoryMax=536870912

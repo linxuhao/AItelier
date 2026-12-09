@@ -127,8 +127,13 @@ def family(path, count=1):
 
 
 # --------------------------------------------------------------- the consumers
-def plant(path, consumer, commit, *, project=PROJECT):
-    """Write the ONE row that makes ``commit`` live for ``consumer``."""
+def plant(path, consumer, commit, *, project=PROJECT, age_days=None):
+    """Write the ONE row that makes ``commit`` live for ``consumer``.
+
+    ``age_days`` ages that row (today: the acceptance receipt), so an arm can
+    measure the retention window's far side instead of pinning a fixed date that
+    would drift out of the window on its own.
+    """
     with raw(path) as conn:
         if consumer == "acceptance":
             conn.execute(
@@ -142,11 +147,13 @@ def plant(path, consumer, commit, *, project=PROJECT):
                 "INSERT INTO state_acceptances(receipt_id,project_id,node_key,node_revision,attempt_id,"
                 "artifact_ref,contract_hash,dependency_snapshot,evidence_ids,reviewer,created_at) "
                 "VALUES('receipt-1',?,'n',1,'attempt-accept',?,'c','{}','[]','reviewer',"
-                # A receipt dated NOW, by SQL: it is a live consumer under the
-                # unbounded rule AND inside the acceptance-receipt window the
-                # tool defaults to, and a fixed date would slowly fall out of
-                # that window and turn this fixture into a different test.
-                "datetime('now'))", (project, commit))
+                # A receipt dated by SQL, not by hand: unless an arm ages it, it is
+                # a live consumer under the unbounded rule AND inside the
+                # acceptance-receipt window the tool defaults to, and a fixed date
+                # would slowly fall out of that window and turn this fixture into
+                # a different test.
+                + ("datetime('now')" if age_days is None else f"datetime('now','-{age_days} days')")
+                + ")", (project, commit))
         elif consumer == "live_attempt":
             conn.execute(
                 "INSERT INTO state_attempts(attempt_id,project_id,node_key,node_revision,contract_hash,"
@@ -466,6 +473,32 @@ def conn_payload(path, digest):
     with raw(path) as conn:
         return conn.execute(f"SELECT length(payload) FROM {BUNDLE_STORE} WHERE bundle_sha256=?",
                             (digest,)).fetchone()[0]
+
+
+def test_the_tool_can_still_reproduce_the_unbounded_selection(tmp_path, capsys):
+    """``--retention-days 0`` must reach the rule unchanged.
+
+    Every other arm drives the tool's DEFAULT window, so a coercion such as
+    ``retention_days = retention_days or RETENTION_DAYS`` would keep them all
+    green while making the property this change claims - that a store can be
+    re-judged under the old, unbounded rule - unreachable through the operator
+    surface. The receipt here is 40 days old: outside the default window, and
+    inside no window at all.
+    """
+    _service, path = fixture(tmp_path)
+    (_v1, commit1, digest1), (_v2, _commit2, digest2) = family(path, count=1)
+    plant(path, "acceptance", commit1, age_days=40)
+    tool = _tool()
+    assert tool.main([str(path), "--retention-days", "0"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["retention_days"] == 0
+    assert summary["rule"] == "no-live-consumer@2/retention=unbounded"
+    # The 40-day-old receipt still pins its bytes when no age bound is applied,
+    # and the delta on them still releases.
+    assert set(summary["digests"]) == {digest2}
+    # The same store under the default window releases the receipt's bytes too:
+    # that difference is exactly what the flag exists to express.
+    assert set(tool.release(str(path))["digests"]) == {digest1, digest2}
 
 
 def test_the_tool_refuses_a_database_whose_guard_was_never_narrowed(tmp_path):

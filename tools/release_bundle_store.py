@@ -6,6 +6,7 @@ Never run automatically. Usage (from the repository root)::
     python tools/release_bundle_store.py DB                       # projection only
     python tools/release_bundle_store.py DB --dry-run [--limit N] # same, explicit
     python tools/release_bundle_store.py DB --apply --actor NAME [--window-days N]
+                                                 [--retention-days N]
                                                  [--batch-size N] [--limit N]
 
 NO ARGUMENT IS A DRY RUN. Without ``--apply`` this tool writes NOTHING: it walks
@@ -15,7 +16,7 @@ takes, and the row count and byte totals of the WHOLE pass - every batch, not th
 first payload-capped one. ``--apply`` is the only way to write, and it needs
 ``--actor`` because every release row names who decided it.
 
-What a release IS (owner ruling, 2026-11-20; measured in
+What a release IS (owner rulings 2026-11-20 and 2026-12-09; measured in
 ``evidence/bundle-store-release-20261120/``): the bytes have no live consumer any
 more - no acceptance receipt, no in-flight attempt, no unretired protected
 reference, no open worktree base, no base request that can still take effect.
@@ -26,6 +27,13 @@ reference. What leaves is the payload; what stays is the identity and one
 append-only ``state_git_bundle_releases`` row per digest saying when, by whom,
 under which rule and how many bytes - so the ledger can subtract them and a
 reader can tell "released" from "missing" (``state_git_bundle_custody``).
+
+``--retention-days`` (default 30) is how long an ACCEPTANCE RECEIPT still pins a
+bundle's bytes: an accepted candidate is re-examinable while its receipt is
+younger than the window, and the receipt is not a promise to keep the bytes for
+the life of the ledger. ``0`` is no age bound at all and reproduces the
+unbounded selection; the summary's ``rule`` carries the window the pass actually
+ran under (``no-live-consumer@2/retention=30d``, or ``...=unbounded`` for 0).
 
 Space: a delete moves bytes into free pages; SQLite cannot return them to the
 filesystem while ``PRAGMA auto_vacuum`` is 0, and ``secure_delete`` is 0, so a
@@ -72,8 +80,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.state_git_artifacts import (  # noqa: E402
-    BUNDLE_STORE, CUSTODY_VIEW, MAX_BUNDLE_BYTES, RELEASE_RULE, RELEASE_TABLE,
-    release_bundles, release_plan, store_totals)
+    BUNDLE_STORE, CUSTODY_VIEW, MAX_BUNDLE_BYTES, RELEASE_TABLE,
+    recorded_rule, release_bundles, release_plan, store_totals)
 
 ARTIFACTS = "state_git_artifacts"
 NO_DELETE = "state_git_bundle_store_no_delete"
@@ -147,8 +155,8 @@ def _pinned_rows(pinned):
              "raw_size": int(row["raw_size"])} for row in pinned]
 
 
-def release(path, *, actor=None, apply=False, window_days=0, batch_size=32, limit=None,
-            max_payload_bytes=MAX_BUNDLE_BYTES, log=print):
+def release(path, *, actor=None, apply=False, window_days=0, retention_days=30, batch_size=32,
+            limit=None, max_payload_bytes=MAX_BUNDLE_BYTES, log=print):
     """Project (``apply=False``) or perform the release, one batch per transaction.
 
     ONE batch loop serves both modes, so the projection describes the pass it
@@ -158,14 +166,20 @@ def release(path, *, actor=None, apply=False, window_days=0, batch_size=32, limi
     totals - the same numbers ``--apply`` then reports. ``eligible_rows`` /
     ``eligible_payload_bytes`` are NOT those totals: they stay the rule's
     whole-store reach, read before any row is taken.
+
+    ``retention_days`` is the window that bounds an acceptance receipt (``0`` is
+    no age bound); the summary carries both it and the ``rule`` label the pass
+    ran under, so an operator quoting the projection is quoting the decision.
     """
     if apply and not actor:
         raise SystemExit("--apply needs --actor NAME: every release row names who decided it")
+    rule = recorded_rule(retention_days)
     conn = _connect(path, readonly=not apply)
     try:
         _require_schema(conn, path)
-        summary = {"database": str(path), "dry_run": not apply, "rule": RELEASE_RULE,
+        summary = {"database": str(path), "dry_run": not apply, "rule": rule,
                    "actor": actor, "window_days": window_days,
+                   "retention_days": retention_days,
                    "released_rows": 0, "released_payload_bytes": 0, "released_raw_size": 0,
                    "batches": 0, "rows": 0, "payload_bytes": 0, "raw_size": 0,
                    "digests": [], "pinned": [],
@@ -175,8 +189,8 @@ def release(path, *, actor=None, apply=False, window_days=0, batch_size=32, limi
             # What the RULE allows over the whole store, which is what
             # eligible_rows/eligible_payload_bytes have always meant. limit=0
             # selects nothing, so this is the reach read before any batch.
-            reach = release_plan(conn, window_days=window_days, limit=0,
-                                 max_payload_bytes=max_payload_bytes)
+            reach = release_plan(conn, window_days=window_days, retention_days=retention_days,
+                                 limit=0, max_payload_bytes=max_payload_bytes)
             summary.update(eligible_rows=reach["eligible_rows"],
                            eligible_payload_bytes=reach["eligible_payload_bytes"],
                            deltas=0, keyframes=0, pinned=_pinned_rows(reach["pinned"]))
@@ -188,13 +202,14 @@ def release(path, *, actor=None, apply=False, window_days=0, batch_size=32, limi
             size = batch_size if remaining is None else min(batch_size, remaining)
             if apply:
                 result = release_bundles(conn, actor=actor, admin=True, window_days=window_days,
-                                         limit=size, max_payload_bytes=max_payload_bytes)
+                                         retention_days=retention_days, limit=size,
+                                         max_payload_bytes=max_payload_bytes)
                 taken, payload, raw = (result["released_rows"], result["released_payload_bytes"],
                                        result["released_raw_size"])
             else:
                 # The same decision release_bundles makes, without its writes.
-                result = release_plan(conn, window_days=window_days, limit=size,
-                                      max_payload_bytes=max_payload_bytes)
+                result = release_plan(conn, window_days=window_days, retention_days=retention_days,
+                                      limit=size, max_payload_bytes=max_payload_bytes)
                 taken, payload, raw = result["rows"], result["payload_bytes"], result["raw_size"]
             summary["pinned"] = _pinned_rows(result["pinned"])
             if not taken:
@@ -259,6 +274,9 @@ def main(argv=None):
     parser.add_argument("--actor", help="who decided the release (required with --apply)")
     parser.add_argument("--window-days", type=int, default=0,
                         help="only release candidates older than N days (0: no window)")
+    parser.add_argument("--retention-days", type=int, default=30,
+                        help="how long an acceptance receipt still pins its bundle's bytes "
+                             "(0: no age bound, the unbounded selection; default 30)")
     parser.add_argument("--batch-size", type=int, default=32,
                         help="rows per write transaction (default 32)")
     parser.add_argument("--limit", type=int, help="release at most N rows this run")
@@ -266,13 +284,14 @@ def main(argv=None):
                         help="bound one transaction by stored bytes (default 256)")
     args = parser.parse_args(argv)
     if args.batch_size < 1 or args.max_payload_mib < 1 or args.window_days < 0 \
-            or (args.limit is not None and args.limit < 0):
-        parser.error("--batch-size/--max-payload-mib must be >= 1, --window-days/--limit >= 0")
+            or args.retention_days < 0 or (args.limit is not None and args.limit < 0):
+        parser.error("--batch-size/--max-payload-mib must be >= 1, "
+                     "--window-days/--retention-days/--limit >= 0")
     if args.apply and not args.actor:
         parser.error("--apply needs --actor NAME")
     summary = release(args.db, actor=args.actor, apply=args.apply, window_days=args.window_days,
-                      batch_size=args.batch_size, limit=args.limit,
-                      max_payload_bytes=args.max_payload_mib << 20)
+                      retention_days=args.retention_days, batch_size=args.batch_size,
+                      limit=args.limit, max_payload_bytes=args.max_payload_mib << 20)
     print(json.dumps(summary, indent=2))
     return 0
 

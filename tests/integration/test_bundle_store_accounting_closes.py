@@ -180,8 +180,8 @@ def test_a_release_leaves_a_ledger_that_closes(tmp_path):
             assert (current["rows_after"], current["payload_after"]) == \
                    (following["rows_before"], following["payload_before"])
         assert (chain[-1]["rows_after"], chain[-1]["payload_after"]) == (rows_after, payload_after)
-        assert all(row["rule"] == "no-live-consumer@1" and row["actor"] == "fixture:release"
-                   for row in chain)
+        assert all(row["rule"] == "no-live-consumer@2/retention=unbounded"
+                   and row["actor"] == "fixture:release" for row in chain)
         # The identity rows the release left alone still name their commits.
         surviving = {row[0] for row in conn.execute("SELECT commit_sha FROM state_git_artifacts")}
         assert surviving == {commit for commit, _digest in written}

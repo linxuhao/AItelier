@@ -14,10 +14,16 @@ open worktree base, or a base request that can still take effect. It is
 deliberately NOT "nothing names the commit": every historical identity row
 (attempt, observation, evidence, unprotected history link, event) keeps naming
 it after the bytes are gone, so a rule written that way releases nothing at
-all. Nothing is nulled or rewritten: the ``state_git_artifacts`` row keeps its
-commit, tree, digest and reference, the bytes leave the store, and one
-append-only ``state_git_bundle_releases`` row says when, by whom, under which
-rule, and how many bytes - so the ledger can subtract them and a reader can
+all. An acceptance receipt is a live consumer only while the receipt itself is
+younger than the retention window (owner ruling 2026-12-09, option (a): 30
+days): re-examining accepted work needs its bytes, but a receipt is not a
+promise to keep them for the life of the ledger, and an unbounded one pins
+every accepted candidate forever. ``retention_days=0`` is NO age bound and
+reproduces the rule before it exactly. Nothing is nulled or rewritten: the
+``state_git_artifacts`` row keeps its commit, tree, digest and reference, the
+bytes leave the store, and one append-only ``state_git_bundle_releases`` row
+says when, by whom, under which rule, and how many bytes - so the ledger can
+subtract them and a reader can
 tell "released" from "missing". ``state_git_bundle_custody`` is the read-side
 view of that partition. The bytes are released from the LEDGER at once; the
 file only returns the space after a compaction (``PRAGMA auto_vacuum`` is 0 and
@@ -774,11 +780,34 @@ def materialize_candidate(store, commit, destination):
 # history link, event payload) keeps naming the commit after a release; a rule
 # written as "no reference anywhere" would select nothing at all. The five live
 # classes are the ones that can still ASK State for the bytes, and each is one
-# NOT EXISTS in the one deciding statement below:
+# NOT EXISTS in the one deciding statement below.
+#
+# @2 bounds the FIRST of those classes (owner ruling 2026-12-09, option (a)): an
+# acceptance receipt pins a bundle's bytes for 30 days and no longer. The other
+# four classes keep their @1 predicates unchanged. ``retention_days=0`` means NO
+# age bound, so the same statement run with 0 selects exactly what @1 selected -
+# the ledger can therefore say which window decided a row and a database can be
+# re-judged under either.
 
-RELEASE_RULE = "no-live-consumer@1"
+RELEASE_RULE = "no-live-consumer@2"
 RELEASE_TABLE = "state_git_bundle_releases"
 CUSTODY_VIEW = "state_git_bundle_custody"
+
+
+def recorded_rule(retention_days):
+    """The rule label a release under ``retention_days`` records in the ledger.
+
+    The retention window is part of the decision, so it is part of the label: the
+    same version string with a different window is a different decision about the
+    same bytes, and a row that said only ``no-live-consumer@2`` could not be told
+    apart from one taken under another window. ``0`` is this repository's "no age
+    bound" convention (``window_days=0``, ``limit=0``) and is recorded as
+    ``unbounded`` - never as ``0d``, which reads as "the receipt pinned the bytes
+    for zero days", the opposite of what the statement did.
+    """
+    days = _nonnegative(retention_days, "retention_days")
+    return RELEASE_RULE + "/retention=" + (f"{days}d" if days else "unbounded")
+
 
 # The two column sets ``bundle_release`` reads. The full row is the trusted
 # reader's; ``RELEASE_PUBLIC_COLUMNS`` is the subset a public read of an OPENED
@@ -799,15 +828,26 @@ RELEASE_PUBLIC_COLUMNS = ("bundle_sha256", "commit_sha", "released_at", "rule")
 # the text's digest. A semantic edit must therefore edit this constant AND
 # ``RELEASE_RULE`` (a release row records the rule that decided it, so a rule
 # that changed silently would make the ledger say something false).
+#
+# Its FOUR parameters, in this order, are ``(window_days, "-<window_days> days",
+# retention_days, "-<retention_days> days")``: the age of the artifact and the
+# age of the acceptance receipt. Both pass their days as the days count and as
+# the modifier string the statement hands to ``julianday``, so neither can be a
+# value only one half of the bound knows about.
 RELEASE_RULE_SQL = """
--- no-live-consumer@1: releasable only while no live consumer can still ask for these bytes
+-- no-live-consumer@2: releasable only while no live consumer can still ask for these bytes
 SELECT a.commit_sha, a.bundle_sha256, a.created_at AS artifact_created_at,
        s.codec, s.base_sha256, s.raw_size, length(s.payload) AS payload_bytes
 FROM state_git_artifacts a
 JOIN state_git_bundle_store s ON s.bundle_sha256 = a.bundle_sha256
 WHERE (? = 0 OR julianday(a.created_at) < julianday('now', ?))
-  -- 1. an acceptance receipt: accepted work is why the ledger exists
-  AND NOT EXISTS (SELECT 1 FROM state_acceptances c WHERE c.artifact_ref = a.commit_sha)
+  -- 1. an acceptance receipt: accepted work is why the ledger exists, and it
+  --    pins these bytes only while the receipt ITSELF is younger than the
+  --    retention window (owner ruling 2026-12-09, option (a)). The first pair of
+  --    retention parameters is ``? = 0``: NO age bound, i.e. the @1 predicate
+  --    exactly, so retention_days=0 reproduces no-live-consumer@1's selection.
+  AND NOT EXISTS (SELECT 1 FROM state_acceptances c WHERE c.artifact_ref = a.commit_sha
+                    AND (? = 0 OR julianday(c.created_at) > julianday('now', ?)))
   -- 2. a NON-TERMINAL attempt: an in-flight candidate can still be relayed
   AND NOT EXISTS (SELECT 1 FROM state_attempts t WHERE t.artifact_ref = a.commit_sha
                     AND t.status IN ('reserved','launching','running','paused','unknown'))
@@ -947,12 +987,17 @@ def _nonnegative(value, name, *, allow_none=False):
     return value
 
 
-def release_plan(conn, *, window_days=0, limit=None, max_payload_bytes=None):
+def release_plan(conn, *, window_days=0, retention_days=0, limit=None, max_payload_bytes=None):
     """The digests a release under ``RELEASE_RULE`` would take, and what it pins.
 
     The single place the decision is made: ``release_bundles`` executes THIS
     plan (so a dry run cannot disagree with the release that follows it), and
     the operator tool's projection is this plan's own result set.
+
+    ``retention_days`` is how long an acceptance receipt still pins a bundle's
+    bytes; ``0`` is NO age bound and reproduces ``no-live-consumer@1``'s
+    selection exactly. The result carries both the number and the label
+    (``recorded_rule``) the decision had, so a caller reads one, not a guess.
 
     Order is the execution order and it is load-bearing: every DELTA first, then
     every keyframe. A delta's base is declared ``REFERENCES
@@ -964,11 +1009,13 @@ def release_plan(conn, *, window_days=0, limit=None, max_payload_bytes=None):
     """
     _prepare_release_connection(conn)
     window_days = _nonnegative(window_days, "window_days")
+    retention_days = _nonnegative(retention_days, "retention_days")
     limit = _nonnegative(limit, "limit", allow_none=True)
     if max_payload_bytes is not None and _nonnegative(max_payload_bytes, "max_payload_bytes") == 0:
         raise StateConflict("max_payload_bytes must be positive")
     rows = [dict(row) for row in conn.execute(
-        RELEASE_RULE_SQL, (window_days, f"-{window_days} days"))]
+        RELEASE_RULE_SQL, (window_days, f"-{window_days} days",
+                           retention_days, f"-{retention_days} days"))]
     edges = [(row[0], row[1]) for row in conn.execute(
         f"SELECT base_sha256, bundle_sha256 FROM {BUNDLE_STORE} WHERE codec='zstd-prefix'")]
     eligible = {row["bundle_sha256"] for row in rows}
@@ -1008,7 +1055,8 @@ def release_plan(conn, *, window_days=0, limit=None, max_payload_bytes=None):
     if clash:
         raise StateConflict(f"release plan would strand a delta under keyframe(s) {clash}")
     return {
-        "rule": RELEASE_RULE, "window_days": window_days, "limit": limit,
+        "rule": recorded_rule(retention_days), "window_days": window_days,
+        "retention_days": retention_days, "limit": limit,
         "max_payload_bytes": max_payload_bytes,
         "rows": len(selected), "payload_bytes": payload, "raw_size": raw_size,
         "deltas": sum(1 for row in selected if row["codec"] == "zstd-prefix"),
@@ -1021,7 +1069,7 @@ def release_plan(conn, *, window_days=0, limit=None, max_payload_bytes=None):
     }
 
 
-def release_bundles(conn, *, actor, rule=RELEASE_RULE, window_days=0, limit=200,
+def release_bundles(conn, *, actor, rule=None, window_days=0, retention_days=0, limit=200,
                     max_payload_bytes=MAX_BUNDLE_BYTES, dry_run=False, admin=False):
     """Release the bundles ``release_plan`` selects, in ONE transaction.
 
@@ -1047,21 +1095,29 @@ def release_bundles(conn, *, actor, rule=RELEASE_RULE, window_days=0, limit=200,
     ``dry_run=True`` writes nothing and returns the plan. Writing needs the
     ADMIN DOOR: the same ``ClaimError('admin_required')`` the rest of State uses
     (``core.state_portfolio.retire_context_run_protection``), so no route, tool
-    or future caller can move bytes out of the ledger by accident. ``rule`` must
-    be the rule this code executes: a row claiming a different version would
-    make the ledger describe a decision that was never made.
+    or future caller can move bytes out of the ledger by accident.
+
+    ``rule`` is DOUBLE ENTRY, not a label the caller chooses: omitted, the row
+    records ``recorded_rule(retention_days)``; supplied, it must EQUAL that
+    label or the release is refused, so a caller cannot file these bytes under a
+    decision the plan did not make (``no-live-consumer@2`` without the window it
+    ran under, or a foreign string). A row claiming a decision that was never
+    made makes the ledger describe something that did not happen.
 
     ``actor`` is recorded and is required; there is no anonymous release.
     """
     if not isinstance(actor, str) or not actor.strip() or len(actor) > 200:
         raise StateConflict("a release must name its actor")
-    if rule != RELEASE_RULE:
-        raise StateConflict(f"release records the rule it executes; this code executes {RELEASE_RULE}")
+    recorded = recorded_rule(retention_days)
+    if rule is not None and rule != recorded:
+        raise StateConflict(f"release records the rule it executes; with retention_days="
+                            f"{retention_days} this code executes {recorded}")
+    rule = recorded
     if not dry_run and admin is not True:
         from core.state_claims import ClaimError
         raise ClaimError("admin_required", "only an authenticated admin may release retained Git bundle bytes")
     if dry_run:
-        plan = release_plan(conn, window_days=window_days, limit=limit,
+        plan = release_plan(conn, window_days=window_days, retention_days=retention_days, limit=limit,
                             max_payload_bytes=max_payload_bytes)
         return {**plan, "dry_run": True, "actor": actor,
                 "released_rows": 0, "released_payload_bytes": 0, "released_raw_size": 0,
@@ -1074,7 +1130,7 @@ def release_bundles(conn, *, actor, rule=RELEASE_RULE, window_days=0, limit=200,
         # snapshot another writer has already overtaken.
         conn.execute("BEGIN IMMEDIATE")
     try:
-        plan = release_plan(conn, window_days=window_days, limit=limit,
+        plan = release_plan(conn, window_days=window_days, retention_days=retention_days, limit=limit,
                             max_payload_bytes=max_payload_bytes)
         if not plan["selected"]:
             if own:

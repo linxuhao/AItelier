@@ -22,6 +22,13 @@ The database is a scratch one (a host DBManager file plus the real State schema)
 so the host's own ``run_isolation`` tables are the shipped ones. Artifact bytes
 are written through the product writer (``store_candidate``), so the store rows
 are real raw keyframes and real zstd deltas.
+
+The recorded rule is measured here as the LABEL IT IS: ``RELEASE_RULE`` plus the
+acceptance-receipt window the decision ran under (``retention_days=0`` is no age
+bound and reads ``unbounded``, never ``0d``). The releases below take the
+unbounded default, so their rows say
+``no-live-consumer@2/retention=unbounded``; the tool's own default of 30 days is
+asserted where the tool is driven.
 """
 from __future__ import annotations
 
@@ -135,7 +142,11 @@ def plant(path, consumer, commit, *, project=PROJECT):
                 "INSERT INTO state_acceptances(receipt_id,project_id,node_key,node_revision,attempt_id,"
                 "artifact_ref,contract_hash,dependency_snapshot,evidence_ids,reviewer,created_at) "
                 "VALUES('receipt-1',?,'n',1,'attempt-accept',?,'c','{}','[]','reviewer',"
-                "'2026-11-20T00:00:00+00:00')", (project, commit))
+                # A receipt dated NOW, by SQL: it is a live consumer under the
+                # unbounded rule AND inside the acceptance-receipt window the
+                # tool defaults to, and a fixed date would slowly fall out of
+                # that window and turn this fixture into a different test.
+                "datetime('now'))", (project, commit))
         elif consumer == "live_attempt":
             conn.execute(
                 "INSERT INTO state_attempts(attempt_id,project_id,node_key,node_revision,contract_hash,"
@@ -283,7 +294,7 @@ def test_every_surviving_digest_restores_and_a_released_one_is_refused(tmp_path)
             assert "was released" in str(refused.value) and "fixture:release" in str(refused.value)
             assert "no bytes for this digest" not in str(refused.value)
             record = bundle_release(conn, digest)
-            assert record["rule"] == "no-live-consumer@1" and record["payload_bytes"] > 0
+            assert record["rule"] == "no-live-consumer@2/retention=unbounded" and record["payload_bytes"] > 0
         # The reader-side custody answer is 'released' WITH the record this
         # release actually wrote (no hand-written row), and the unchanged
         # identity row still names the commit. The known gap this replaced was
@@ -297,7 +308,7 @@ def test_every_surviving_digest_restores_and_a_released_one_is_refused(tmp_path)
         assert released_metadata["custody"] == "released"
         assert released_metadata["released"] == {
             "released_at": record["released_at"], "actor": "fixture:release",
-            "rule": "no-live-consumer@1"}
+            "rule": "no-live-consumer@2/retention=unbounded"}
         # A digest that SURVIVED is untouched by the release: the metadata is
         # what the row itself declares and ``released`` stays null.
         held = dict(conn.execute("SELECT * FROM state_git_artifacts WHERE commit_sha=?",
@@ -363,8 +374,8 @@ def test_get_attempt_answers_the_release_record_trusted_and_untrusted(tmp_path):
     with service.store.transaction(write=True) as conn:
         out = release_bundles(conn, actor="fixture:release", admin=True)
         record = bundle_release(conn, present["bundle_sha256"])
-    assert out["released_rows"] == 1 and out["rule"] == "no-live-consumer@1"
-    assert record["rule"] == "no-live-consumer@1" and record["actor"] == "fixture:release"
+    assert out["released_rows"] == 1 and out["rule"] == "no-live-consumer@2/retention=unbounded"
+    assert record["rule"] == "no-live-consumer@2/retention=unbounded" and record["actor"] == "fixture:release"
 
     released = service.get_attempt(attempt_id)["git_artifact"]
     assert set(released) == GIT_ARTIFACT_KEYS
@@ -372,7 +383,7 @@ def test_get_attempt_answers_the_release_record_trusted_and_untrusted(tmp_path):
     assert set(released["released"]) == RELEASED_TRUSTED_KEYS
     assert released["released"] == {"released_at": record["released_at"],
                                     "actor": "fixture:release",
-                                    "rule": "no-live-consumer@1"}
+                                    "rule": "no-live-consumer@2/retention=unbounded"}
     # The identity the release left alone is still named, and the derived
     # custody is the ONLY thing that moved.
     assert {k: released[k] for k in ("commit_sha", "tree_sha", "bundle_sha256",
@@ -387,7 +398,7 @@ def test_get_attempt_answers_the_release_record_trusted_and_untrusted(tmp_path):
     assert set(public["released"]) == RELEASED_UNTRUSTED_KEYS
     assert "actor" not in public["released"]
     assert public["released"]["released_at"] == record["released_at"]
-    assert public["released"]["rule"] == "no-live-consumer@1"
+    assert public["released"]["rule"] == "no-live-consumer@2/retention=unbounded"
     # And the omission is a real boundary, not a nulled value: the ledger is
     # still a PRIVATE table and that connection cannot read the actor column or
     # a whole row of it.
@@ -426,12 +437,18 @@ def test_the_release_tool_with_no_argument_writes_nothing_and_reports_the_counts
         assert conn.execute(f"SELECT count(*) FROM {BUNDLE_STORE}").fetchone()[0] == 3
         assert conn.execute(f"SELECT count(*) FROM {RELEASE_TABLE}").fetchone()[0] == 0
     assert summary["dry_run"] is True and summary["released_rows"] == 0
+    # The summary carries the decision: the tool's default window is 30 days, so
+    # the receipt planted a moment ago holds commit1 and the label says which
+    # window decided that.
+    assert summary["retention_days"] == 30
+    assert summary["rule"] == "no-live-consumer@2/retention=30d"
     # What it reports is exactly what --apply then does.
     assert summary["rows"] == 2 and set(summary["digests"]) == {digest2, digest3}
     assert summary["payload_bytes"] == sum(conn_payload(path, digest) for digest in (digest2, digest3))
     assert [row["bundle_sha256"] for row in summary["pinned"]] == []
     held = sum(conn_payload(path, digest) for digest in (digest1, digest2, digest3))
     applied = tool.release(str(path), actor="fixture:release", apply=True)
+    assert applied["rule"] == "no-live-consumer@2/retention=30d"
     assert applied["released_rows"] == summary["rows"]
     assert applied["released_payload_bytes"] == summary["payload_bytes"]
     assert applied["released_raw_size"] == summary["raw_size"]

@@ -9,6 +9,11 @@ order (deltas first, keyframes last) is not decoration.
 Both halves are measured on a real State schema with a real raw keyframe and a
 real zstd delta: the assertions are about the shipped trigger text, not about a
 test-local copy of it.
+
+The ``rule`` a release writes is measured here too, because it is DOUBLE ENTRY:
+the ledger records the decision that was actually taken - the version string
+AND the acceptance-receipt window it ran under - so a caller cannot file these
+bytes under a label the plan did not have.
 """
 from __future__ import annotations
 
@@ -20,8 +25,8 @@ import pytest
 
 from core.state_database import StateDatabase
 from core.state_git_artifacts import (
-    BUNDLE_STORE, RELEASE_TABLE, load_stored_bundle, release_bundles, release_plan,
-    store_bundle, store_candidate, typed_ref)
+    BUNDLE_STORE, RELEASE_TABLE, load_stored_bundle, recorded_rule, release_bundles,
+    release_plan, store_bundle, store_candidate, typed_ref)
 from core.state_graph import StateConflict
 from core.state_service import StateService
 
@@ -64,7 +69,13 @@ def connect(path):
 
 
 def release_row(conn, digest, **overrides):
-    """Insert the release record a DELETE has to name, from the store's own row."""
+    """Insert the release record a DELETE has to name, from the store's own row.
+
+    ``rule`` defaults to the FIRST version string on purpose: a synthetic row
+    standing for a record written before the acceptance-receipt window existed
+    is what the ledger really holds, and it keeps @1 rows forever (the rule text
+    moved on, the rows written under it did not).
+    """
     stored = conn.execute(f"SELECT codec,base_sha256,raw_size,length(payload) AS n "
                           f"FROM {BUNDLE_STORE} WHERE bundle_sha256=?", (digest,)).fetchone()
     assert stored is not None, digest
@@ -204,11 +215,41 @@ def test_the_release_needs_an_admin_actor_and_the_rule_this_code_executes(tmp_pa
     assert getattr(refused.value, "code", None) == "admin_required", refused.value
     with pytest.raises(StateConflict, match="rule"):
         release_bundles(conn, actor="fixture:release", admin=True, rule="anything-else@2")
+    # The label is DOUBLE ENTRY, not a string the caller picks: under a 30-day
+    # window the decision's own label carries the window, so the bare version
+    # string and the unbounded label are both refused for a bounded release.
+    with pytest.raises(StateConflict, match="rule"):
+        release_bundles(conn, actor="fixture:release", admin=True, retention_days=30,
+                        rule="no-live-consumer@2")
+    with pytest.raises(StateConflict, match="rule"):
+        release_bundles(conn, actor="fixture:release", admin=True, retention_days=30,
+                        rule="no-live-consumer@2/retention=unbounded")
     with pytest.raises(StateConflict, match="actor"):
         release_bundles(conn, actor="  ", admin=True)
-    # Nothing was written by any of the three refusals.
+    # Nothing was written by any of the five refusals.
     assert conn.execute(f"SELECT count(*) FROM {RELEASE_TABLE}").fetchone()[0] == 0
     assert conn.execute(f"SELECT count(*) FROM {BUNDLE_STORE}").fetchone()[0] == 1
+    conn.close()
+
+
+def test_the_release_records_the_retention_the_decision_had(tmp_path):
+    """The supply-side arm: the label the decision had is the label written.
+
+    ``0`` is this repository's "no age bound" convention, and the ledger says so
+    in words - ``unbounded``, never ``0d``, which would read as "the receipt
+    pinned the bytes for zero days".
+    """
+    assert recorded_rule(0) == "no-live-consumer@2/retention=unbounded"
+    assert recorded_rule(30) == "no-live-consumer@2/retention=30d"
+    conn = connect(state_db(tmp_path))
+    capture(conn, blob(21, 256 * 1024))
+    released = release_bundles(conn, actor="fixture:release", admin=True,
+                               rule=recorded_rule(0))
+    assert released["released_rows"] == 1
+    assert released["rule"] == "no-live-consumer@2/retention=unbounded"
+    assert released["retention_days"] == 0
+    assert conn.execute(f"SELECT rule FROM {RELEASE_TABLE}").fetchone()[0] == \
+        "no-live-consumer@2/retention=unbounded"
     conn.close()
 
 

@@ -16,10 +16,13 @@ deliberately NOT "nothing names the commit": every historical identity row
 it after the bytes are gone, so a rule written that way releases nothing at
 all. An acceptance receipt is a live consumer only while the receipt itself is
 younger than the retention window (owner ruling 2026-12-09, option (a): 30
-days): re-examining accepted work needs its bytes, but a receipt is not a
-promise to keep them for the life of the ledger, and an unbounded one pins
-every accepted candidate forever. ``retention_days=0`` is NO age bound and
-reproduces the rule before it exactly. Nothing is nulled or rewritten: the
+days, the number ``RETENTION_DAYS``, applied where the decision to delete is
+taken - ``tools/release_bundle_store.py`` and the daily unit - while a caller
+that forgets the argument here keeps the bytes): re-examining accepted work
+needs its bytes, but a receipt is not a promise to keep them for the life of
+the ledger, and an unbounded one pins every accepted candidate forever.
+``retention_days=0`` is NO age bound, this module's own default, and reproduces
+the rule before it exactly. Nothing is nulled or rewritten: the
 ``state_git_artifacts`` row keeps its commit, tree, digest and reference, the
 bytes leave the store, and one append-only ``state_git_bundle_releases`` row
 says when, by whom, under which rule, and how many bytes - so the ledger can
@@ -790,6 +793,13 @@ def materialize_candidate(store, commit, destination):
 # re-judged under either.
 
 RELEASE_RULE = "no-live-consumer@2"
+# How long an acceptance receipt pins a bundle's bytes before they have no live
+# consumer any more (owner ruling 2026-12-09, option (a)). The number lives here
+# once and is applied where the decision to delete is taken - the operator tool's
+# default and the daily unit - because the functions below keep 0 (no age bound)
+# as their own default on purpose: this module deletes bytes, so an argument
+# somebody forgot must fall back to keeping them rather than to the ruling.
+RETENTION_DAYS = 30
 RELEASE_TABLE = "state_git_bundle_releases"
 CUSTODY_VIEW = "state_git_bundle_custody"
 
@@ -804,6 +814,12 @@ def recorded_rule(retention_days):
     bound" convention (``window_days=0``, ``limit=0``) and is recorded as
     ``unbounded`` - never as ``0d``, which reads as "the receipt pinned the bytes
     for zero days", the opposite of what the statement did.
+
+    NOT carried here: ``window_days``, the artifact-age window. It is 0 on every
+    shipped path (the operator tool defaults to 0 and no unit sets it), so a
+    second suffix would name a decision that has never varied; if some path
+    starts setting it, this label has to grow it too, because the argument above
+    applies to that window word for word.
     """
     days = _nonnegative(retention_days, "retention_days")
     return RELEASE_RULE + "/retention=" + (f"{days}d" if days else "unbounded")
@@ -996,8 +1012,13 @@ def release_plan(conn, *, window_days=0, retention_days=0, limit=None, max_paylo
 
     ``retention_days`` is how long an acceptance receipt still pins a bundle's
     bytes; ``0`` is NO age bound and reproduces ``no-live-consumer@1``'s
-    selection exactly. The result carries both the number and the label
-    (``recorded_rule``) the decision had, so a caller reads one, not a guess.
+    selection exactly. The default HERE is 0 on purpose: this module deletes
+    bytes, so an argument somebody forgot has to fall back to keeping them, and
+    the owner's 30-day ruling is applied where the decision to delete is actually
+    taken - ``RETENTION_DAYS``, by the operator tool and the daily unit, which
+    record the window they used on every row. A caller that wants the ruling asks
+    for it. The result carries both the number and the label (``recorded_rule``)
+    the decision had, so a caller reads one, not a guess.
 
     Order is the execution order and it is load-bearing: every DELTA first, then
     every keyframe. A delta's base is declared ``REFERENCES

@@ -1,13 +1,24 @@
 #!/usr/bin/env python3
 """Release retained Git bundle bytes that no LIVE consumer can still ask for.
 
-Never run automatically. Usage (from the repository root)::
+Two shapes are sanctioned, and what separates them is whether the database is
+QUIET. The attended, whole-pass shape belongs inside the compaction window (see
+"Space" below)::
 
     python tools/release_bundle_store.py DB                       # projection only
     python tools/release_bundle_store.py DB --dry-run [--limit N] # same, explicit
     python tools/release_bundle_store.py DB --apply --actor NAME [--window-days N]
                                                  [--retention-days N]
                                                  [--batch-size N] [--limit N]
+
+The unattended, LIVE shape is one batch at a time, with a pause so a waiting
+writer can take the lock in the gap (``deploy/aitelier-retention-reaper.service``
+runs exactly this)::
+
+    python tools/release_bundle_store.py DB --apply --actor NAME --pause-seconds 5
+
+Which shape is safe where is not a matter of taste: "Cost" below carries the
+measured per-batch lock hold and the server's own writer budget.
 
 NO ARGUMENT IS A DRY RUN. Without ``--apply`` this tool writes NOTHING: it walks
 the SAME batch loop the release would take, and reports the digests the rule
@@ -51,13 +62,27 @@ compaction, exactly as ``tools/migrate_bundle_store.py`` documents:
        start the server, materialize one surviving candidate, check one released
        commit is REFUSED as released (not as corrupt), then remove the old file.
 
-``--apply`` is step 3, AFTER the server stops, and that order is not stylistic:
-every batch of it runs the rule's whole-store selection inside its own
+``--apply`` is step 3, AFTER the server stops, and for a COMPACTION that order is
+not stylistic: every batch runs the rule's whole-store selection inside its own
 ``BEGIN IMMEDIATE`` (``core/state_git_artifacts.release_bundles`` opens the
 transaction before calling ``release_plan``), and while a server is up that is
 the one SQLite write lock every driver's State write waits on. The projection in
-step 1 writes nothing, so it may run against a live database; only the release
-needs the quiet one.
+step 1 writes nothing, so it may run against a live database.
+
+A LIVE release is a different shape, and it is bounded by the server's own
+budget rather than by hope. The backend gives up on a State write after
+``core/state_graph.STATE_WRITE_LOCK_SECONDS`` (10 s) of waiting and raises the
+typed, retryable ``StateWriteBusy``; one batch of this tool holds the lock for
+the rule's whole-store selection, measured 2026-12-09 on the live 2,700-row /
+86.6 GB store as 4.7-6.7 s for that selection and ~8 s per batch end to end (a
+ten-batch projection at ``--batch-size 200 --max-payload-mib 1024`` took 81.8 s).
+ONE batch therefore fits inside a waiter's budget while
+a back-to-back loop does not: ``--pause-seconds`` sleeps between batches, so a
+writer waiting out one batch takes the lock in the gap and its worst case stays
+one batch instead of the whole pass. That is why the daily unit runs
+``--batch-size 32 --pause-seconds 5``; the pause is part of the safety argument,
+not a throttle - re-measure the batch hold against the 10 s budget before
+removing it or raising ``--batch-size``.
 
 Cost, measured on this host 2026-11-26 (2,109 rows, an 18.4 GB database): one
 batch's ``release_plan`` is the expensive term at a few seconds warm (3.1 s,
@@ -65,7 +90,10 @@ measured twice), the whole two-batch projection measured 24.46 s at 13:26Z and
 12.42 s at 14:41Z on a store that grew between those two runs, and the
 store-wide counter ``store_totals`` is milliseconds (``length(blob)`` reads the
 record header, not the payload). Counts and times both grow with the store, so
-re-project before quoting any of these. ``--batch-size`` and
+re-project before quoting any of these. Re-measured 2026-12-09 (2,700 rows, an
+86.6 GB database, ``--retention-days 30``): the ten-batch projection of 1,215
+rows / 10,012,470,260 payload bytes ran 81.8 s end to end, i.e. ~8 s per batch,
+and the rule's own selection alone 4.7-6.7 s. ``--batch-size`` and
 ``--max-payload-mib`` bound one transaction's work; the WAL is truncated after
 each batch.
 """
@@ -75,12 +103,13 @@ import argparse
 import json
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.state_git_artifacts import (  # noqa: E402
-    BUNDLE_STORE, CUSTODY_VIEW, MAX_BUNDLE_BYTES, RELEASE_TABLE,
+    BUNDLE_STORE, CUSTODY_VIEW, MAX_BUNDLE_BYTES, RELEASE_TABLE, RETENTION_DAYS,
     recorded_rule, release_bundles, release_plan, store_totals)
 
 ARTIFACTS = "state_git_artifacts"
@@ -155,8 +184,9 @@ def _pinned_rows(pinned):
              "raw_size": int(row["raw_size"])} for row in pinned]
 
 
-def release(path, *, actor=None, apply=False, window_days=0, retention_days=30, batch_size=32,
-            limit=None, max_payload_bytes=MAX_BUNDLE_BYTES, log=print):
+def release(path, *, actor=None, apply=False, window_days=0, retention_days=RETENTION_DAYS,
+            batch_size=32, limit=None, max_payload_bytes=MAX_BUNDLE_BYTES, pause_seconds=0,
+            log=print):
     """Project (``apply=False``) or perform the release, one batch per transaction.
 
     ONE batch loop serves both modes, so the projection describes the pass it
@@ -170,6 +200,11 @@ def release(path, *, actor=None, apply=False, window_days=0, retention_days=30, 
     ``retention_days`` is the window that bounds an acceptance receipt (``0`` is
     no age bound); the summary carries both it and the ``rule`` label the pass
     ran under, so an operator quoting the projection is quoting the decision.
+
+    ``pause_seconds`` sleeps between batches, holding no lock, so a live
+    database's other writers get the write lock in the gap: it is what bounds a
+    waiting writer's worst case at one batch. ``0`` (the default) keeps the
+    attended, quiet-database pass back-to-back.
     """
     if apply and not actor:
         raise SystemExit("--apply needs --actor NAME: every release row names who decided it")
@@ -199,6 +234,10 @@ def release(path, *, actor=None, apply=False, window_days=0, retention_days=30, 
         remaining = limit
         last = None
         while remaining is None or remaining > 0:
+            if summary["batches"] and pause_seconds > 0:
+                # No transaction is open here, so this gap is where a waiting
+                # writer takes the lock; it bounds that writer at one batch.
+                time.sleep(pause_seconds)
             size = batch_size if remaining is None else min(batch_size, remaining)
             if apply:
                 result = release_bundles(conn, actor=actor, admin=True, window_days=window_days,
@@ -274,24 +313,31 @@ def main(argv=None):
     parser.add_argument("--actor", help="who decided the release (required with --apply)")
     parser.add_argument("--window-days", type=int, default=0,
                         help="only release candidates older than N days (0: no window)")
-    parser.add_argument("--retention-days", type=int, default=30,
+    parser.add_argument("--retention-days", type=int, default=RETENTION_DAYS,
                         help="how long an acceptance receipt still pins its bundle's bytes "
-                             "(0: no age bound, the unbounded selection; default 30)")
+                             "(0: no age bound, the unbounded selection; "
+                             f"default {RETENTION_DAYS})")
     parser.add_argument("--batch-size", type=int, default=32,
                         help="rows per write transaction (default 32)")
     parser.add_argument("--limit", type=int, help="release at most N rows this run")
     parser.add_argument("--max-payload-mib", type=int, default=MAX_BUNDLE_BYTES >> 20,
                         help="bound one transaction by stored bytes (default 256)")
+    parser.add_argument("--pause-seconds", type=float, default=0.0,
+                        help="sleep this long between batches, holding no lock, so a live "
+                             "database's other writers get the write lock in the gap "
+                             "(default 0: back-to-back, for a quiet database)")
     args = parser.parse_args(argv)
     if args.batch_size < 1 or args.max_payload_mib < 1 or args.window_days < 0 \
-            or args.retention_days < 0 or (args.limit is not None and args.limit < 0):
+            or args.retention_days < 0 or args.pause_seconds < 0 \
+            or (args.limit is not None and args.limit < 0):
         parser.error("--batch-size/--max-payload-mib must be >= 1, "
-                     "--window-days/--retention-days/--limit >= 0")
+                     "--window-days/--retention-days/--limit/--pause-seconds >= 0")
     if args.apply and not args.actor:
         parser.error("--apply needs --actor NAME")
     summary = release(args.db, actor=args.actor, apply=args.apply, window_days=args.window_days,
                       retention_days=args.retention_days, batch_size=args.batch_size,
-                      limit=args.limit, max_payload_bytes=args.max_payload_mib << 20)
+                      limit=args.limit, max_payload_bytes=args.max_payload_mib << 20,
+                      pause_seconds=args.pause_seconds)
     print(json.dumps(summary, indent=2))
     return 0
 

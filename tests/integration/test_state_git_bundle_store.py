@@ -167,7 +167,11 @@ def test_measured_ratio_at_the_acceptance_bound_decides_the_codec(tmp_path):
     measures 0.656347 and must stay a keyframe: above the bound but below 0.66,
     so a bound raised to 0.66 makes it a delta and reds that case.  All three
     ratios come from the module's own encode_delta and all three successors
-    restore exactly."""
+    restore exactly.  The accepted and refused cases together pin the INTERVAL
+    the bound has to fall in (0.578274, 0.656347), not the constant itself: the
+    shipped value is a point inside it on purpose, because the bound is a
+    judgement about a measured band, and a value moved within the interval is
+    still that judgement."""
     conn = schema_db(tmp_path / "s.db")
     base = blob(40, 4 * 1024 * 1024)
     assert store_bundle(conn, sha(base), base)[0] == "raw"

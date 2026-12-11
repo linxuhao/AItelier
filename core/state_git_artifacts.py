@@ -348,15 +348,24 @@ BUNDLE_STORE = "state_git_bundle_store"
 # 510,654,319 B -> target 46518bfe..., commit 870be6d1, 510,660,994 B: payload
 # 184,720,613 B) and 0.3641 against an older 510 MB keyframe (30d75966...,
 # commit 35f69c6a), and both payloads restored their raw bytes EXACTLY through
-# this module's own decode_delta. The only pair stored as a delta that day
-# measured 0.348, i.e. 0.002 under the bound then shipped -- so 0.35 sat BELOW
-# the production band and every ~510 MB candidate became a full raw keyframe
-# even though the encode had already been paid. At the measured fraction a delta
-# stores 184.7 MB instead of 510.7 MB -- 2.8x smaller -- so the bound sits above the
-# measured band, as the former 0.25 did not for its own band (every candidate of
-# that class was then stored as a full 451-465 MB raw keyframe). To re-measure:
-# take a stored raw keyframe and a successor candidate, call
-# encode_delta(keyframe, successor), and compare len(payload) / len(successor).
+# this module's own decode_delta. That band sat ABOVE the 0.35 bound shipped
+# then: the day's only stored delta of that size class measured 0.348 (payload
+# 177,688,828 B of raw 510,578,445 B), a 0.002 near miss, and the other 17 rows
+# of the class became full raw keyframes even though the encode had already been
+# paid. At the measured fraction a delta stores 184.7 MB instead of 510.7 MB --
+# 2.8x smaller -- as the former 0.25 did not for its own band (every candidate
+# of that class was then stored as a full 451-465 MB raw keyframe).
+#
+# The margin over the band is sized by drift, not taste: the band itself moves
+# (a 2026-12-05 keyframe measures 0.3736 against the 2026-12-11 candidate, about
+# +0.002/day, and the recorded band went from 0.259082-0.308700 to 0.36 within
+# two weeks), so a bound just above today's band is crossed by the next shift;
+# 0.6 leaves ~1.6x over the newest measurement. The trade is that a delta can
+# never serve as a base, so fewer keyframes means fewer bases: a candidate that
+# drifts past this bound becomes a keyframe, which KEYFRAME_MAX_DEPENDENTS also
+# forces every 200 deltas. To re-measure: take a stored raw keyframe and a
+# successor candidate, call encode_delta(keyframe, successor), and compare
+# len(payload) / len(successor).
 DELTA_MAX_FRACTION = 0.6
 KEYFRAME_MAX_DEPENDENTS = 200
 # Keyframes tried per new bundle: the most recent ones of comparable size

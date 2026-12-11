@@ -49,6 +49,10 @@ import { GroupTurns, GROUP_SOURCE, createGroupSetup, groupReplies, filterCompact
 import { registerChannelTools } from './lib/channel-tools.mjs';
 import { registerGroupTools } from './lib/group-tools.mjs';
 
+// A failed phase report is sent again after 5 s, doubling to at most 5 min.
+const REPORT_RETRY_MIN_MS = 5000;
+const REPORT_RETRY_MAX_MS = 5 * 60 * 1000;
+
 export const name = 'dsh-director';
 /** The context hash a plan binds when its host has none (config.planKeysOptional). */
 export const PLAN_KEYS_UNSET = 'unset';
@@ -413,14 +417,32 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
   const progress = op('progress');
   // Dormant is still idle, reported apart so a dashboard can say "asleep", not "idle".
   const currentPhase = () => waiting ? completionError ? 'failed' : idleReview?.dormant ? 'dormant' : 'waiting' : 'running';
-  const report = (phase, error = statusError({ completion: completionError, host: hostError, route: routeFlag, basics: basicsFlag }), event) => {
-    // One report per call, in order; `phaseReport` names the live child SESSIONS,
-    // reconciled against the registry, never the runIds the registry cannot answer for.
-    const body = phaseReport({ phase, children, error, event });
+  // A report that fails is sent again until it lands or a newer report replaces it:
+  // a lost one leaves the row on whatever was said before it, and an idle driver may
+  // say nothing else for days (the steward sat on `starting` 2026-12-07..11).
+  // What is re-sent is always the NEWEST report, never the one that happened to fail first.
+  let retry, retryMs = REPORT_RETRY_MIN_MS, latest;
+  const send = body => {
+    latest = body;
     activity = activity.catch(() => {}).then(() => progress(body));
-    activity.catch(error => ctx.logger.warn(String(error)));
+    activity.then(() => { if (body === latest) retryMs = REPORT_RETRY_MIN_MS; }, error => {
+      ctx.logger.warn(String(error));
+      if (disposed || retry) return;
+      retry = setTimeout(() => {
+        retry = undefined;
+        // The phase only: a history entry already pushed once is not pushed again.
+        const { event: _entry, ...again } = latest;
+        if (!disposed) void send(again);
+      }, retryMs);
+      retry.unref?.();
+      retryMs = Math.min(retryMs * 2, REPORT_RETRY_MAX_MS);
+    });
     return activity;
   };
+  const report = (phase, error = statusError({ completion: completionError, host: hostError, route: routeFlag, basics: basicsFlag }), event) =>
+    // One report per call, in order; `phaseReport` names the live child SESSIONS,
+    // reconciled against the registry, never the runIds the registry cannot answer for.
+    send(phaseReport({ phase, children, error, event }));
   // Two distinct producers, two distinct kinds. A host event is NOT the user
   // speaking: labelling both `user` made a driver unable to tell "work changed"
   // from "the owner wrote to me", which is exactly how a routine tick gets
@@ -1103,6 +1125,10 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
   // is logged and never stops the boot.
   await resumeWorkers().catch(error => ctx.logger.warn('resume: ' + String(error?.stack ?? error)));
   events = await host.events(api);
+  // The boot said `running`; a resumed session with nothing queued never changes
+  // status, so no agent/status corrects it. Say the status the agent is actually in.
+  waiting = agent.status === 'idle';
+  void report(currentPhase());
   const pump = Promise.resolve(events?.done).catch(async error => {
     if (!disposed) {
       await report('failed', String(error).slice(0, 2000));

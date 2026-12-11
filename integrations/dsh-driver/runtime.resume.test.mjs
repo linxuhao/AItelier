@@ -221,3 +221,28 @@ test('real pinned DSH: a worker whose turn ENDED (a model error) before the rest
     assert.equal(proc().exitCode, null, output().slice(-2000));
   }, { modelError: true });
 });
+
+test('real pinned DSH: a resumed root with nothing queued reports itself waiting at boot, not stuck at the host\'s "starting"', { timeout: 180000 }, async t => {
+  // A resumed session with no input never changes status, so no agent/status event
+  // fires; before the boot report the row kept start()'s `starting` until the first
+  // message (the steward showed 启动中 for four days, 2026-12-07..11).
+  await world(t, async ({ launch, stop, until, seen, root, output, proc }) => {
+    const phases = async () => (await readFile(join(root, 'progress.jsonl'), 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line).phase);
+    let current = [];
+    const poll = async (what, met) => { const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) { current = await phases(); if (met(current)) return; await new Promise(resolve => setTimeout(resolve, 100)); }
+      assert.fail(what + ' ' + JSON.stringify(current) + '\n' + output().slice(-2000)); };
+    launch('i1');
+    await until('the first boot never answered its start task', () => seen.some(e => e.boot === 'i1' && e.sid === 'res-root' && e.event.type === 'assistant/message'));
+    await poll('the first boot never reported waiting', list => list.at(-1) === 'waiting');
+    await stop();
+    const before = (await phases()).length;
+    launch('i2');
+    await poll('the second boot never reported its phase', list => list.length > before);
+    await new Promise(resolve => setTimeout(resolve, 2000)); current = await phases();
+    // The boot's own `running`, then the status the agent is really in.
+    assert.equal(current.slice(before).at(-1), 'waiting', JSON.stringify(current.slice(before)));
+    assert.equal(seen.filter(e => e.boot === 'i2' && e.sid === 'res-root' && e.event.type === 'turn/start').length, 0, 'the boot report needed a turn');
+    assert.equal(proc().exitCode, null, output().slice(-2000));
+  });
+});

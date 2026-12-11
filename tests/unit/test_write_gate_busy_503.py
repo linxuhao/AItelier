@@ -25,6 +25,11 @@ b. locked once, then the token resolves -> the route runs exactly once and the
    answer is the ordinary 200 with no `Retry-After`;
 c. any OTHER failure of the same lookup -> still 500, and not retried.
 
+The refusal is TYPED in `api.authz._lookup_token` (the one place a registry
+lookup happens) and RETRIED in `api.authz.write_verdict`, which owns the ONE
+budget these arms count; `api.main` keeps neither the mapping nor the numbers
+(`iss-2acb3052e3a84d6c`).
+
 Do not edit `tests/unit/test_write_gate_denial.py`: every existing 403 verdict
 and denial code must stay byte-identical, and it passes untouched.
 """
@@ -75,7 +80,7 @@ class _ScriptedRegistry:
         self.calls += 1
         assert self.calls <= len(self._answers), (
             f"lookup #{self.calls} was not scripted - the gate retried past the "
-            f"budget it declares ({main._GATE_LOOKUP_ATTEMPTS})")
+            f"budget it declares ({authz._GATE_LOOKUP_ATTEMPTS})")
         answer = self._answers[self.calls - 1]
         if isinstance(answer, BaseException):
             raise answer
@@ -119,7 +124,7 @@ def _retry_after_headers(response):
 def test_locked_on_every_attempt_answers_the_retryable_busy_shape(armed, monkeypatch):
     """Arm a: nothing was written, so a 500 is the wrong answer and a 403 is not
     the truth either - the caller could not be identified, not denied."""
-    registry = _ScriptedRegistry(*[_locked() for _ in range(main._GATE_LOOKUP_ATTEMPTS)])
+    registry = _ScriptedRegistry(*[_locked() for _ in range(authz._GATE_LOOKUP_ATTEMPTS)])
     monkeypatch.setattr(authz, "driver_registry", lambda: registry)
     seen = []
 
@@ -138,7 +143,7 @@ def test_locked_on_every_attempt_answers_the_retryable_busy_shape(armed, monkeyp
     assert body["retry_after"] == StateWriteBusy("x").retry_after
     assert STATE_WRITE_BUSY_CODE in body["detail"]
     # Bounded, not one shot and not unbounded.
-    assert registry.calls == main._GATE_LOOKUP_ATTEMPTS
+    assert registry.calls == authz._GATE_LOOKUP_ATTEMPTS
     # And the armed gate answered INSTEAD of the route.
     assert seen == []
 

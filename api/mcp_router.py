@@ -55,6 +55,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field
 
 from api import authz
+from core.state_graph import StateWriteBusy
 from core.tool_guards import (bad_config_name, bad_tool_name,
                               tool_source_error)
 
@@ -244,6 +245,19 @@ def _wrap(mcp: FastMCP, fn: Callable, name: str) -> Callable:
                 from mcp.server.fastmcp.exceptions import ToolError as MCPToolError
                 raise MCPToolError(f"denied: {e}") from e
             return {"error": f"denied: {e}"}
+        except StateWriteBusy as busy:
+            # The authorization verdict could not READ the driver registry:
+            # another writer held SQLite's write lock, so this call was never
+            # authorized (or denied) and nothing ran. `api.authz._lookup_token`
+            # re-typed the refusal, and on an HTTP route
+            # `api.state_http.apply_state_write_busy` would answer it 503 +
+            # `Retry-After` with the shared busy body - but FastMCP returns a
+            # tool FAILURE as a result, so there is no status line and no
+            # header to carry any of it (`iss-2acb3052e3a84d6c`). The same
+            # machine-readable fields ride in the result instead, alongside the
+            # message, which names the code and the wait in prose too.
+            return {"error": str(busy), "code": busy.code,
+                    "retry_after": busy.retry_after}
         try:
             # Every tool body but `wait_for_run` is SYNCHRONOUS, and some of them are
             # slow: run_pipeline shells out to git (workspace setup), the edit tools

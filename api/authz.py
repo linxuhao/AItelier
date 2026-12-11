@@ -6,12 +6,22 @@
 
 import hmac
 import os
+import sqlite3
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from fastapi import HTTPException, Request
 
 from core import cf_access
+# The busy shape's owner, imported at module level because `RegistryLookupBusy`
+# below is a SUBCLASS of it and a class needs its base at import time.
+# `core.state_graph` imports nothing from `api` (it reaches only
+# core.state_privacy / core.state_schema_migration), so this edge cannot cycle,
+# and every module that imports `api.authz` already reaches this one through
+# `api.state_http` or `api.main`.
+from core.state_graph import (STATE_WRITE_BUSY_CODE, STATE_WRITE_BUSY_RETRY_AFTER,
+                              StateWriteBusy, _is_write_lock_error)
 
 WRITERS = {
     e.strip().lower()
@@ -159,8 +169,79 @@ def _resolved(key, compute):
     return kept[key]
 
 
+class RegistryLookupBusy(StateWriteBusy):
+    """A driver-registry token lookup that SQLite refused the write lock for.
+
+    A DISTINCT subclass, not `StateWriteBusy` itself, because the one retry
+    (`write_verdict`) must be able to say "this is the lookup refusal, try it
+    again" without GUESSING. Two other refusals in this tree are
+    `StateWriteBusy`s that were already retried inside their own bounded budget,
+    and they are indistinguishable from this one by base class or by cause:
+
+    * `core.dsh_driver.DriverStampBusy` is also a `sqlite3.OperationalError`
+      raised `from` a lock `OperationalError`, and SQLite's own words
+      (`database is locked`) survive in its message - so it passes
+      `_is_write_lock_error` AND has a lock cause;
+    * `core.state_claims.WaitRegistrationBusy` is raised `from` a lock cause too.
+
+    A predicate built on either signal would hand those a SECOND budget on top
+    of the one they spent (`iss-2acb3052e3a84d6c`). Matching this type is exact.
+
+    Every existing `except StateWriteBusy` keeps answering it identically, since
+    it IS one: `api.state_http`'s `_call` clause and the app-wide handler
+    (`apply_state_write_busy`), `api.main.write_gate`, `api.mcp_router._wrap`,
+    and `api.state_only._BearerAuth`'s own answer.
+    """
+
+
 def _lookup_token(registry, token):
-    return _resolved(("token", registry, token), lambda: registry.lookup_token(token))
+    """The ONE registry lookup behind every identity and every write verdict.
+
+    `DriverRegistry.lookup_token` is a SELECT **plus** a throttled "last seen"
+    timestamp UPDATE + COMMIT (`core/drivers.py`), so it needs SQLite's WRITE lock;
+    under contention pysqlite raises `OperationalError: database is locked`. Nothing
+    was written and the identical request is worth repeating, so the refusal is
+    re-typed HERE - the one place a lookup happens - into `RegistryLookupBusy`
+    (a `StateWriteBusy`), the typed refusal
+    `api.state_http.state_write_busy_response` already answers with 503 +
+    `Retry-After` + the shared busy body. Every caller inherits that mapping by
+    construction: the `/api/state/*` routes, the
+    `Depends(authz.require_writer)` / `require_reader` dependencies, the
+    `write_gate` middleware, the MCP write tools (`api.mcp_router._authorize`),
+    `api.state_only._BearerAuth` and `api.steward_gateway.steward_driver`. Before
+    this sat here, each of those answered the bare `OperationalError` as an
+    opaque 500 (`iss-2acb3052e3a84d6c`; the middleware half was
+    `iss-d7efeef1c8624afd`).
+
+    Only CONTENTION is re-typed. Any other failure of the same lookup -
+    `no such table: drivers`, a `RuntimeError` - would say the same thing on a
+    second attempt, so it is re-raised untouched and still answers the 500 it
+    always did. How many times a WRITE verdict retries is `write_verdict`'s
+    bounded budget, not this function's: one identity question is one lookup.
+    """
+    def compute():
+        try:
+            return registry.lookup_token(token)
+        except sqlite3.OperationalError as error:
+            if not _is_write_lock_error(error):
+                raise
+            raise RegistryLookupBusy(
+                f"{STATE_WRITE_BUSY_CODE}: the driver registry could not be read - "
+                f"another writer held SQLite's write lock; nothing was changed, so "
+                f"retry the same request after {STATE_WRITE_BUSY_RETRY_AFTER} s",
+                STATE_WRITE_BUSY_RETRY_AFTER) from error
+    return _resolved(("token", registry, token), compute)
+
+
+def lookup_driver(registry, token):
+    """The public spelling of `_lookup_token`, for the doors that hold a registry
+    of their own and resolve a token without going through a FastAPI verdict:
+    `api.state_only._BearerAuth` (an ASGI middleware) and
+    `api.steward_gateway.steward_driver`. Going through it is what gives them the
+    ONE lock-refusal mapping; no module outside `api.authz` (and `core.drivers`,
+    which DEFINES the method) may call `DriverRegistry.lookup_token` directly.
+    """
+    return _lookup_token(registry, token)
 
 
 def request_identity(request):
@@ -234,7 +315,11 @@ def _token_authorizes(request, token: str) -> bool:
     registry = driver_registry()
     if registry is None:
         return bool(ADMIN_TOKEN and hmac.compare_digest(token, ADMIN_TOKEN))
-    return registry.lookup_token(token) is not None
+    # Through `_lookup_token`, not `registry.lookup_token`: the lock-refusal
+    # mapping lives there, and a second call site would be a second answer to
+    # the same question ("somebody is writing, ask again") - a 500 here, a 503
+    # there (`iss-2acb3052e3a84d6c`).
+    return _lookup_token(registry, token) is not None
 
 
 def local_admin_authority(request) -> bool:
@@ -248,7 +333,8 @@ def local_admin_authority(request) -> bool:
     registry = driver_registry()
     if registry is None:
         return bool(ADMIN_TOKEN and hmac.compare_digest(token, ADMIN_TOKEN))
-    row = registry.lookup_token(token)
+    # Same reason as `_token_authorizes`: one lookup, one lock-refusal answer.
+    row = _lookup_token(registry, token)
     return bool(row and row["is_admin"])
 
 
@@ -357,8 +443,94 @@ def write_denial_reason(request: Request) -> str | None:
 
 
 def request_can_write(request: Request) -> bool:
-    """Whether a request is authorized to write (the verdict alone)."""
+    """Whether a request is authorized to write (the verdict alone).
+
+    SINGLE attempt by design: this is called from `async` handlers (`/api/me`,
+    `api/project_routers.py`), so it must not sleep on the loop. A registry
+    lookup the write lock refuses still surfaces as `StateWriteBusy` (re-typed in
+    `_lookup_token`), which the app-level handler answers 503 + `Retry-After` -
+    the caller retries; this function does not.
+    """
     return write_denial_reason(request) is None
+
+
+# ── The ONE bounded retry of a write verdict ─────────────────────────────────
+# How many times ONE write verdict re-runs its driver-registry lookup when
+# SQLite refuses the lock. Deliberately BOUNDED and small: `lookup_token` opens
+# its connection without `timeout=` (`core/db_manager.py`), so a single attempt
+# already spends pysqlite's 5 s budget before raising, and this runs on the
+# threadpool for EVERY mutating request - two attempts bound the gate's
+# worst-case stall to ~2x that budget. A writer still holding the lock past both
+# is contention to REPORT as retryable, not to queue the whole API behind
+# (`iss-d7efeef1c8624afd`). The numbers live HERE and nowhere else: a second copy
+# in a caller is a second budget (`iss-2acb3052e3a84d6c`).
+_GATE_LOOKUP_ATTEMPTS = 2
+# Breathe between those attempts: the holder is usually committing right then, so
+# yielding briefly is cheaper than re-entering the connection's 5 s wait.
+_GATE_LOOKUP_PAUSE_SECONDS = 0.25
+
+
+def write_verdict(request: Request):
+    """`write_denial_reason`, retried ONLY while SQLite refuses a lock.
+
+    A WORKER-THREAD call, never the event loop: it SLEEPS between attempts, and
+    the verdict itself is not free (one connection open/close plus a throttled
+    "last seen" COMMIT - measured as 2.81 s of a loop stall in
+    `iss-ecea53516eb543c4`). The write gate wraps it in `run_in_threadpool`;
+    `require_writer` / `require_reader` are sync dependencies, which FastAPI
+    already runs on the threadpool.
+
+    WHAT IT RETRIES, exactly two shapes and nothing else:
+
+    * `RegistryLookupBusy` - the typed refusal `_lookup_token` raises when the
+      token lookup itself could not take the write lock;
+    * a BARE `sqlite3.OperationalError` that `_is_write_lock_error` classifies,
+      because a lock refusal can land ANYWHERE in the verdict: `driver_registry()`
+      CONSTRUCTS the registry on first use per process/db (`executescript` of the
+      schema plus a `BEGIN IMMEDIATE` seed), so that write can be refused before
+      a lookup ever happens. The write gate's original loop wrapped the whole
+      verdict in `except OperationalError` for exactly this reason, and dropping
+      it turned that input from a 503 into a bare 500 (`iss-2acb3052e3a84d6c`).
+
+    Everything else propagates untouched after ONE attempt: `no such table:
+    drivers`, a `RuntimeError`, and - specifically - every OTHER
+    `StateWriteBusy`, which already spent its own bounded budget. `DriverStampBusy`
+    is also an `sqlite3.OperationalError` carrying SQLite's own `database is
+    locked` wording and is raised `from` a lock error, so it would satisfy either
+    of the naive predicates; the `isinstance(..., StateWriteBusy)` guard below is
+    what keeps this loop from doubling a bounded wait.
+
+    COST, measured by a non-author reviewer against a real lock: ONE lookup that
+    waits out pysqlite's 5 s patience twice took **10.26 s for exactly 2
+    lookups**, so this budget's worst case is ~2x that patience plus the 0.25 s
+    pause - and a mutating request on the main app can pay it TWICE, once in the
+    `write_gate` middleware and again in a route's `Depends(require_writer)`
+    verdict. That is deliberate: the alternative measured worse (2.81 s of event
+    loop stall per request, `iss-ecea53516eb543c4`), and a writer still holding
+    the lock past the budget gets a retryable answer instead of queueing the
+    whole API behind it.
+    """
+    last_error = None
+    for attempt in range(1, _GATE_LOOKUP_ATTEMPTS + 1):
+        try:
+            return write_denial_reason(request)
+        except RegistryLookupBusy as refusal:
+            last_error = refusal
+        except sqlite3.OperationalError as error:
+            if isinstance(error, StateWriteBusy) or not _is_write_lock_error(error):
+                # A `StateWriteBusy` subclass is not "a bare OperationalError":
+                # `DriverStampBusy` was retried inside its own stamp budget, and
+                # a second retry here would be a second budget for one refusal.
+                raise
+            last_error = error
+        if attempt < _GATE_LOOKUP_ATTEMPTS:
+            time.sleep(_GATE_LOOKUP_PAUSE_SECONDS)
+    raise StateWriteBusy(
+        f"{STATE_WRITE_BUSY_CODE}: the write gate could not read the driver "
+        f"registry - another writer held SQLite's write lock for all "
+        f"{_GATE_LOOKUP_ATTEMPTS} attempts and nothing was changed; retry the same "
+        f"request after {STATE_WRITE_BUSY_RETRY_AFTER} s",
+        STATE_WRITE_BUSY_RETRY_AFTER) from last_error
 
 
 def denial_body(code: str) -> dict:
@@ -371,10 +543,14 @@ def denial_body(code: str) -> dict:
 def require_writer(request: Request) -> None:
     """FastAPI dependency: 403 unless the request may write. Locks read (GET)
     endpoints to writers. Bypassed in test mode, mirroring the write_gate
-    middleware so the test suite's TestClient is unaffected."""
+    middleware so the test suite's TestClient is unaffected.
+
+    A sync dependency, so FastAPI runs it on the threadpool - which is why it may
+    use the RETRYING verdict (`write_verdict`, which sleeps between attempts).
+    """
     if getattr(request.app.state, "_test_mode", False):
         return
-    code = write_denial_reason(request)
+    code = write_verdict(request)
     if code:
         raise HTTPException(status_code=403, detail=DENIAL_MESSAGES[code])
 
@@ -391,10 +567,12 @@ def require_reader(request: Request) -> None:
     body keeps the flat `{"detail": "..."}` shape `require_writer` already had,
     and the header lets a client tell a read refusal from a write refusal without
     parsing prose.
+
+    Sync, like `require_writer`, so the retrying verdict is on the threadpool.
     """
     if getattr(request.app.state, "_test_mode", False):
         return
-    code = write_denial_reason(request)
+    code = write_verdict(request)
     if code:
         read_code = _READ_DENIAL_CODES[code]
         raise HTTPException(status_code=403,

@@ -28,6 +28,14 @@ from core.dsh_driver import DshDrivers, fallback_restart, media_root, role_for_p
 # restart it looks like.
 STARTUP_DECISION_SECONDS = 120.0
 
+# A spawn still alive this long that never reported a serving phase even once is hung
+# in boot, and is stopped and counted as a failed start (then retried with the usual
+# backoff). Measured 2026-12-07..11: the steward came up while the backend was still
+# down, hung before its first report and sat four days that way - it never died, so
+# nothing restarted it. A healthy boot reports in within ~25 s; `dormant` is a serving
+# phase, so a quiet healthy driver is never this.
+BOOT_HANG_SECONDS = 600.0
+
 # The row phases only the runtime writes, when it reports in over /activity: a row
 # showing one of them has served. `starting` is what `start()` writes and `failed`
 # is a death, so neither is evidence of a working driver.
@@ -773,9 +781,31 @@ async def supervise(runtime, stopped, *, interval=1, media=None):
                                 # record, no line, just the ordinary retry below.
                             elif spawned is not None and now - spawned >= STARTUP_DECISION_SECONDS:
                                 # Alive far past any boot without ever reporting in:
-                                # a real defect, but not this spawn's start outcome.
+                                # a real defect, but not this spawn's start outcome -
+                                # the hung-boot check below stops it at BOOT_HANG_SECONDS.
                                 spawned_at.pop(project)
                                 served.discard(project)
+                            if (watching is not None and not watching["served"] and not serving
+                                    and alive and now - watching["started"] >= BOOT_HANG_SECONDS):
+                                waited = now - watching["started"]
+                                children.pop(project, None)
+                                spawned_at.pop(project, None)
+                                served.discard(project)
+                                # A restart, not an owner stop: the row stays enabled.
+                                await runtime.stop(project, preserve_enabled=True)
+                                alive = False
+                                failures[project] = failures.get(project, 0) + 1
+                                error = _bounded(f"no serving phase reported {waited:.0f}s after start; "
+                                                 "stopped as a hung boot")
+                                last_errors[project] = error
+                                record_startup_failure(runtime, row, failures[project], error)
+                                print(f"DSH host {project}: {row['driver_id']} hung in boot, "
+                                      f"failed start {failures[project]} in a row: {error}", flush=True)
+                                try:
+                                    stamp_start_failure(runtime, row, failures[project], error)
+                                except Exception as exc:
+                                    print(f"DSH host {project}: cannot stamp the failure "
+                                          f"on its row: {exc}", flush=True)
                             if (failures.get(project) and spawned is None and not alive
                                     and _overwritten_by_runtime_exit(row["last_error"])):
                                 # `DshDrivers._observe` diagnoses the same death

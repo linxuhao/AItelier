@@ -1334,3 +1334,73 @@ def test_the_runtime_exit_line_is_bounded_and_credential_free(tmp_path):
     assert 'token=<redacted>' in line, line
     assert 'deadbeef1234' not in line, line
     assert 'second line' not in line, line
+
+
+@pytest.fixture
+def hangs(tmp_path):
+    """`alpha`'s child stays up and never reports in: a boot that hung (the steward,
+    2026-12-07..11). Each spawn records its pid."""
+    spawns = tmp_path / 'alpha-spawns'
+    script = tmp_path / 'child.py'
+    script.write_text(
+        "import os, time\n"
+        f"open({str(spawns)!r}, 'a').write(str(os.getpid()) + '\\n')\n"
+        "time.sleep(90)\n")
+    db = StateDatabase(str(tmp_path / 'state.sqlite'))
+    service = StateService(db, actor='fixture', project_read_trusted=True)
+    service.store.create_project('alpha', 'Alpha')
+    registry = DriverRegistry(db, 'host-fixture-pepper-' * 3)
+    registry.seed('fixture-owner')
+    root = tmp_path / 'drivers'; root.mkdir()
+    (root / 'runtime.json').write_text('{"mode":"host"}')
+    backend = DshDrivers(db, registry, root)
+    host = DshDrivers(db, registry, root, host_controller=True,
+                      command=[sys.executable, str(script)])
+    return backend, host, spawns
+
+
+def spawn_pids(path):
+    return [int(value) for value in path.read_text().split()] if path.exists() else []
+
+
+async def test_a_spawn_that_never_reports_in_is_stopped_as_a_hung_boot(hangs, monkeypatch, capsys):
+    """Alive past BOOT_HANG_SECONDS with no serving phase: stopped, counted, respawned."""
+    monkeypatch.setattr('core.dsh_host.BOOT_HANG_SECONDS', 1.5)
+    backend, host, spawns = hangs
+    row = await backend.start('alpha', actor='fixture')
+    record = host.root / row['driver_id'] / 'startup-failures.json'
+    stopped = asyncio.Event()
+    task = asyncio.create_task(supervise(host, stopped, interval=0.01))
+    try:
+        await eventually(lambda: len(spawn_pids(spawns)) >= 1)
+        first = spawn_pids(spawns)[0]
+        text = await journal(capsys, lambda out: 'hung in boot' in out)
+        line = [l for l in text.splitlines() if 'alpha' in l and 'hung in boot' in l]
+        assert len(line) == 1 and 'failed start 1 in a row' in line[0], text
+        assert json.loads(record.read_text())['attempts'] == 1
+        await eventually(lambda: 'stopped as a hung boot' in (backend.get('alpha')['last_error'] or ''))
+        assert backend.get('alpha')['enabled'], 'a hung boot must stay enabled'
+        with pytest.raises(ProcessLookupError):
+            os.kill(first, 0)
+        # The usual backoff (30 s after one failed start) brings it back.
+        await for_at_most(45, lambda: len(spawn_pids(spawns)) >= 2)
+    finally:
+        stopped.set(); await task
+
+
+async def test_a_quiet_driver_that_reported_dormant_is_not_a_hung_boot(hangs, monkeypatch):
+    """Dormant is a serving phase: a driver that reported it is left alone however long it is quiet."""
+    monkeypatch.setattr('core.dsh_host.BOOT_HANG_SECONDS', 1.5)
+    backend, host, spawns = hangs
+    await backend.start('alpha', actor='fixture')
+    stopped = asyncio.Event()
+    task = asyncio.create_task(supervise(host, stopped, interval=0.01))
+    try:
+        await eventually(lambda: len(spawn_pids(spawns)) >= 1)
+        backend.update('alpha', phase='dormant')
+        await asyncio.sleep(3.0)
+        assert spawn_pids(spawns) == spawn_pids(spawns)[:1]
+        os.kill(spawn_pids(spawns)[0], 0)  # still alive
+        assert backend.get('alpha')['phase'] == 'dormant'
+    finally:
+        stopped.set(); await task

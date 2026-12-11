@@ -17,8 +17,10 @@ import secrets
 from fastapi import FastAPI
 from starlette.responses import JSONResponse
 
-from api.state_http import create_state_router
+from api import authz
+from api.state_http import create_state_router, state_write_busy_response
 from core.state_database import StateDatabase
+from core.state_graph import StateWriteBusy
 from core.state_service import StateService
 
 
@@ -61,9 +63,29 @@ class _BearerAuth:
             presented = driver_header[0]
         if not accepted and presented and self.registry is not None:
             try:
-                row = self.registry.lookup_token(presented.decode('utf-8'))
+                looked_up = presented.decode('utf-8')
             except UnicodeDecodeError:
-                row = None
+                looked_up = None
+            row = None
+            if looked_up is not None:
+                try:
+                    # Through the ONE lookup function: it is what re-types a
+                    # write-lock refusal into `StateWriteBusy` instead of letting
+                    # a bare `OperationalError` escape (`iss-2acb3052e3a84d6c`).
+                    row = authz.lookup_driver(self.registry, looked_up)
+                except StateWriteBusy as busy:
+                    # ANSWERED HERE, not by the app-level handler. An ASGI
+                    # middleware added with `add_middleware` runs OUTSIDE
+                    # `ExceptionMiddleware` (ServerErrorMiddleware -> user
+                    # middleware -> ExceptionMiddleware -> router), so
+                    # `apply_state_write_busy(app)` can never see an exception
+                    # raised in this call - it would reach ServerErrorMiddleware
+                    # as an opaque 500 with no `Retry-After` and no code. The
+                    # SAME response object the other doors use is returned, so the
+                    # two cannot drift into disagreeing shapes
+                    # (`iss-2acb3052e3a84d6c`; same shape as api.main.write_gate).
+                    await state_write_busy_response(busy)(scope, receive, send)
+                    return
             if row is not None:
                 accepted = True
                 caller = ('driver:' + row['driver_id'], row['driver_id'])

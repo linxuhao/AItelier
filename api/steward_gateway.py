@@ -232,7 +232,14 @@ def steward_driver(request: Request) -> dict | None:
     registry = authz.driver_registry()
     if registry is None:
         return None
-    row = registry.lookup_token(token)
+    # Through the ONE lookup function, not `DriverRegistry.lookup_token`: a write
+    # lock SQLite refuses becomes `StateWriteBusy` there instead of a bare
+    # `OperationalError`. `admit` and its routes run INSIDE
+    # `ExceptionMiddleware`, so the app-wide handler
+    # (`api.state_http.apply_state_write_busy`) answers the refusal 503 +
+    # `Retry-After` with the shared busy body - no clause needed here
+    # (`iss-2acb3052e3a84d6c`).
+    row = authz.lookup_driver(registry, token)
     capabilities = (row or {}).get("capabilities")
     if not isinstance(capabilities, dict) or capabilities.get("role") != "steward":
         return None

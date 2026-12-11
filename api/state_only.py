@@ -15,6 +15,7 @@ from pathlib import Path
 import secrets
 
 from fastapi import FastAPI
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 from api import authz
@@ -69,10 +70,21 @@ class _BearerAuth:
             row = None
             if looked_up is not None:
                 try:
-                    # Through the ONE lookup function: it is what re-types a
-                    # write-lock refusal into `StateWriteBusy` instead of letting
-                    # a bare `OperationalError` escape (`iss-2acb3052e3a84d6c`).
-                    row = authz.lookup_driver(self.registry, looked_up)
+                    # OFF THE EVENT LOOP, because this lookup is not a read. It is
+                    # a SELECT plus a throttled session-stamp UPDATE + COMMIT
+                    # (`core/drivers.py`), so it needs SQLite's write lock and,
+                    # while another writer holds it, pysqlite waits out its busy
+                    # timeout (5 s on the host's connections, 10 s here). Inline
+                    # in this middleware that wait is paid by the loop, so every
+                    # other request of this deployment waits behind it - including
+                    # the ones carrying the dedicated token, which never consult
+                    # the registry at all.
+                    # The worker changes only the thread: it is still the ONE
+                    # lookup function, which is what re-types a write-lock
+                    # refusal into `StateWriteBusy` instead of letting a bare
+                    # `OperationalError` escape (`iss-2acb3052e3a84d6c`), and a
+                    # raised refusal travels back out of the await.
+                    row = await run_in_threadpool(authz.lookup_driver, self.registry, looked_up)
                 except StateWriteBusy as busy:
                     # ANSWERED HERE, not by the app-level handler. An ASGI
                     # middleware added with `add_middleware` runs OUTSIDE

@@ -520,7 +520,11 @@ _MARKER_SPACE_ARG = re.compile(
 #: qualify.
 _ARG_THEN_MARKER = re.compile(
     r"\b(?:extra_body\.)?(?P<name>" + _INJECTED_NAME_ALT + r")\b"
-    r"\s*[:=]?\s*(?:is|are|was|were)?\s*(?:an?\s+)?" + _REFUSAL_MARKER,
+    r"\s*[:=]?\s*(?:is|are|was|were)?\s*(?:an?\s+)?"
+    # OpenCode's gateway in front of its Responses-API models (muse-ember,
+    # iceman, subq, 2026-12-11): "extra_body: cannot be represented by
+    # openai-responses; use scoped provider_options ...".
+    r"(?:" + _REFUSAL_MARKER + r"|cannot\s+be\s+represented\b)",
     re.IGNORECASE)
 
 #: OpenAI-shaped error bodies carry the offending argument in their own `param`

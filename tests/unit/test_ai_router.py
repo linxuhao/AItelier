@@ -1269,3 +1269,42 @@ def test_the_one_refusal_message_shape_is_the_shared_guards(capsys, monkeypatch)
                            "flash, session s1):")
     assert f"{caught.value.measured_bytes:,} bytes > 4,000 bound" in line
     assert "largest messages[0]" in line
+
+
+class TestAResponsesGatewayRefusalIsAttributed:
+    """OpenCode's free Responses-API models refuse an injected key in their own words.
+
+    Measured 2026-12-11 through litellm on opencodego/muse-ember-1.1-free (iceman
+    and subq answer the same): "thinking: cannot be represented by
+    openai-responses; use scoped provider_options when the destination has an
+    equivalent option". The name comes first and none of the usual markers
+    follows it, so the refusal was not attributed and the turn raised. The
+    effort must survive the drop: the same endpoint honours `reasoning_effort`
+    (max ~1.6-1.9k reasoning tokens vs low ~0.6-1.3k on one coding task).
+    """
+
+    REFUSAL = ("OpenAIException - thinking: cannot be represented by "
+               "openai-responses; use scoped provider_options when the "
+               "destination has an equivalent option")
+
+    def test_thinking_is_dropped_and_the_effort_kept(self):
+        gw = AIGateway("opencodego/muse-ember-1.1-free", enable_thinking=True,
+                       thinking_effort="max")
+        seen = _stub_transport(gw, litellm.exceptions.BadRequestError(
+            self.REFUSAL, "m", "p"))
+        response = gw._complete_prebuilt(
+            gw._build_kwargs([{"role": "user", "content": "x"}]))
+        assert response is not None, "the turn must not die on a key WE injected"
+        assert len(seen) == 2, "one drop, one retry"
+        assert "thinking" in seen[0]["extra_body"]
+        assert seen[1]["extra_body"] == {"reasoning_effort": "max"}, seen[1]
+        assert _recorded(gw, gw.active_model) == {"thinking"}
+        later = _stub_transport(gw)
+        gw._complete_prebuilt(gw._build_kwargs([{"role": "user", "content": "y"}]))
+        assert later[0]["extra_body"] == {"reasoning_effort": "max"}, (
+            "later turns must not rebuild the refused key")
+
+    def test_prose_that_says_cannot_about_something_else_is_not_a_refusal(self):
+        from core.ai_router import _named_injected_param
+        assert _named_injected_param(
+            "thinking cannot be disabled for this model") is None

@@ -343,16 +343,21 @@ def _normalize_candidate(raw, input_sha, commit):
 BUNDLE_STORE = "state_git_bundle_store"
 # A new bundle becomes a raw keyframe when its delta would exceed this share of
 # its raw size.
-# MEASURED, not assumed: the shipped encoder produced payload/raw = 0.259082
-# (451,275,880 B raw -> 116,917,275 B payload) and 0.308700 (465,206,502 B raw ->
-# 143,609,277 B payload) for consecutive large candidate bundles, and both
-# payloads restored their raw bytes EXACTLY through this module's own
-# decode_delta. At the former 0.25 every candidate of that class was stored as a
-# full 451-465 MB raw keyframe even though the encode had already been paid, so
-# the bound sits above the measured band. To re-measure: take a stored raw
-# keyframe and a successor candidate, call encode_delta(keyframe, successor), and
-# compare len(payload) / len(successor).
-DELTA_MAX_FRACTION = 0.35
+# MEASURED, not assumed: on 2026-12-11 the two newest wuxia-myth candidate
+# bundles measured payload/raw = 0.3617 (base c04bbb8e..., commit 792b5f07,
+# 510,654,319 B -> target 46518bfe..., commit 870be6d1, 510,660,994 B: payload
+# 184,720,613 B) and 0.3641 against an older 510 MB keyframe (30d75966...,
+# commit 35f69c6a), and both payloads restored their raw bytes EXACTLY through
+# this module's own decode_delta. The only pair stored as a delta that day
+# measured 0.348, i.e. 0.002 under the bound then shipped -- so 0.35 sat BELOW
+# the production band and every ~510 MB candidate became a full raw keyframe
+# even though the encode had already been paid. At the measured fraction a delta
+# stores 184.7 MB instead of 510.7 MB -- 2.8x smaller -- so the bound sits above the
+# measured band, as the former 0.25 did not for its own band (every candidate of
+# that class was then stored as a full 451-465 MB raw keyframe). To re-measure:
+# take a stored raw keyframe and a successor candidate, call
+# encode_delta(keyframe, successor), and compare len(payload) / len(successor).
+DELTA_MAX_FRACTION = 0.6
 KEYFRAME_MAX_DEPENDENTS = 200
 # Keyframes tried per new bundle: the most recent ones of comparable size
 # (within 2x either way). Different repositories' candidates interleave, and a

@@ -155,21 +155,40 @@ def test_keyframe_then_depth_one_deltas_round_trip_exactly(tmp_path):
 def test_measured_ratio_at_the_acceptance_bound_decides_the_codec(tmp_path):
     """The bound is pinned from BOTH sides by ratios MEASURED with the encoder.
 
-    The near successor (0.32 of the 4 MiB base rewritten, 20 of its 64 slots)
-    measures 0.312624 and must be accepted as a delta: below the 0.35 bound but
-    above 0.30, so a bound lowered to 0.30 turns it into a keyframe and reds this
-    case -- and 0.30 is inside the production band (0.259082-0.308700).  The far
-    successor (0.38 rewritten, 24 slots) measures 0.375123 and must stay a
-    keyframe: above the bound but below 0.40, so a bound raised to 0.40 makes it
-    a delta and reds this case.  Both ratios come from the module's own
-    encode_delta and both restore exactly."""
+    The production-band successor (0.36 of the 4 MiB base rewritten, 23 of its 64
+    slots) measures 0.359478 -- the band the two newest 510 MB production
+    candidates actually sit in (0.3617 and 0.3641 measured 2026-12-11) and above
+    the former 0.35 bound -- and must be stored as a delta: under 0.35 it was
+    stored as a full raw keyframe, which is the defect this case witnesses, so it
+    runs FIRST and a bound lowered back into that band reds here.  The near
+    successor (0.58 rewritten, 37 slots) measures 0.578274 and must be accepted
+    as a delta: below the 0.6 bound, so a bound lowered to 0.57 turns it into a
+    keyframe and reds that case.  The far successor (0.66 rewritten, 42 slots)
+    measures 0.656347 and must stay a keyframe: above the bound but below 0.66,
+    so a bound raised to 0.66 makes it a delta and reds that case.  All three
+    ratios come from the module's own encode_delta and all three successors
+    restore exactly."""
     conn = schema_db(tmp_path / "s.db")
     base = blob(40, 4 * 1024 * 1024)
     assert store_bundle(conn, sha(base), base)[0] == "raw"
-    near = rewrite_fraction(base, 41, 0.32)
+    # The production band, measured: above the former 0.35 bound, so a raw
+    # keyframe here is exactly the defect that stored every ~510 MB candidate
+    # in full although the encode had already been paid.
+    production = rewrite_fraction(base, 44, 0.36)
+    production_ratio = measured_ratio(base, production)
+    assert 0.3517 < production_ratio < 0.37
+    codec, size = store_bundle(conn, sha(production), production)
+    assert codec == "zstd-prefix" and size < len(production)
+    rows = {r["bundle_sha256"]: r for r in store_rows(conn)}
+    assert rows[sha(production)]["codec"] == "zstd-prefix"
+    assert rows[sha(production)]["base_sha256"] == sha(base)
+    assert rows[sha(production)]["n"] == size
+    assert load_stored_bundle(conn, sha(production)) == production
+    # Within the bound shipped now, and close enough to it that a bound lowered
+    # to 0.57 refuses this successor.
+    near = rewrite_fraction(base, 43, 0.58)
     ratio = measured_ratio(base, near)
-    # Above the share the former bound refused, within the bound shipped now.
-    assert 0.25 < ratio <= sga.DELTA_MAX_FRACTION
+    assert 0.57 < ratio <= sga.DELTA_MAX_FRACTION
     codec, size = store_bundle(conn, sha(near), near)
     assert codec == "zstd-prefix" and size < len(near)
     rows = {r["bundle_sha256"]: r for r in store_rows(conn)}
@@ -177,10 +196,11 @@ def test_measured_ratio_at_the_acceptance_bound_decides_the_codec(tmp_path):
     assert rows[sha(near)]["base_sha256"] == sha(base)
     assert rows[sha(near)]["n"] == size
     assert load_stored_bundle(conn, sha(near)) == near
-    # A successor whose rewrite pushes it just over the bound: a new keyframe.
-    far = rewrite_fraction(base, 42, 0.38)
+    # A successor whose rewrite pushes it over the bound: a new keyframe.
+    far = rewrite_fraction(base, 45, 0.66)
     far_ratio = measured_ratio(base, far)
     assert far_ratio > sga.DELTA_MAX_FRACTION
+    assert far_ratio < 0.66
     assert store_bundle(conn, sha(far), far)[0] == "raw"
     assert load_stored_bundle(conn, sha(far)) == far
 

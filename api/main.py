@@ -14,6 +14,7 @@
 import asyncio as _asyncio
 import hashlib as _hashlib
 import os as _os
+import sqlite3 as _sqlite3
 import threading as _threading
 import time as _time
 
@@ -31,6 +32,11 @@ from core import cf_access
 # the shared implementation.
 from core.source_identity import (SOURCE_IDENTITY_MODULES,  # noqa: F401
                                   capture as _capture_source_identity)
+# The gate answers a locked registry lookup with the SAME typed refusal every
+# other busy State write answers, so it takes the shape's owner, its code and
+# its wait from here rather than restating them (iss-d7efeef1c8624afd).
+from core.state_graph import (STATE_WRITE_BUSY_CODE, STATE_WRITE_BUSY_RETRY_AFTER,
+                              StateWriteBusy, _is_write_lock_error)
 from api import _read_cache
 from api import authz
 from starlette.routing import Route as _StarletteRoute
@@ -546,7 +552,7 @@ app.include_router(novel_router)
 # A project-privacy refusal raised at the `execute` chokepoint answers 403 on every
 # route of the product app — including one a route author forges by reusing the real
 # guard and declaring a public action, because such a handler still reaches `execute`.
-from api.state_http import apply_project_privacy, apply_state_write_busy
+from api.state_http import apply_project_privacy, apply_state_write_busy, state_write_busy_response
 apply_project_privacy(app)
 # The same placement for the retryable write refusal: a State write that could not
 # take SQLite's lock inside its budget answers 503 + Retry-After on EVERY route,
@@ -661,14 +667,84 @@ async def _write_denial_reason(request: Request):
     and `list_connections` above already hands this exact call to
     `run_in_threadpool`. This middleware, being `async`, was the one place the
     same blocking verdict ran on the loop.
+
+    A lookup that SQLite refuses the write lock for raises `StateWriteBusy`
+    instead of a bare `sqlite3.OperationalError` (see `_write_verdict`); the
+    CALLER answers it, because an exception raised in a `@app.middleware("http")`
+    can never reach `api.state_http.apply_state_write_busy`
+    (`iss-d7efeef1c8624afd`).
     """
     from starlette.concurrency import run_in_threadpool
-    return await run_in_threadpool(authz.write_denial_reason, request)
+    return await run_in_threadpool(_write_verdict, request)
+
+
+# How many times ONE mutating request re-runs the gate's driver-registry lookup
+# when SQLite refuses it the lock. Deliberately BOUNDED and small: `lookup_token`
+# opens its connection without `timeout=` (core/db_manager.py), so a single
+# attempt already spends pysqlite's 5 s budget before raising, and this runs on
+# the threadpool for EVERY mutating request - two attempts bound the gate's
+# worst-case stall to ~2x that budget. A writer still holding the lock past both
+# is contention to REPORT as retryable, not to queue the whole API behind
+# (`iss-d7efeef1c8624afd`).
+_GATE_LOOKUP_ATTEMPTS = 2
+# Breathe between those attempts: the holder is usually committing right then, so
+# yielding briefly is cheaper than re-entering the connection's 5 s wait.
+_GATE_LOOKUP_PAUSE_SECONDS = 0.25
+
+
+def _write_verdict(request: Request):
+    """One verdict, retried ONLY while SQLite refuses the registry write lock.
+
+    `lookup_token` touches `last_seen_at`, so it needs the write lock; under
+    contention pysqlite raises `OperationalError: database is locked` and the
+    gate used to let that escape as an opaque 500 - on a real request a peer
+    runtime's POST /api/dsh-drivers/<peer>/completion. Nothing was written and
+    the identical request is worth repeating, so the refusal is re-typed as
+    `StateWriteBusy` once the bounded budget is spent, and the middleware above
+    answers it 503 + `Retry-After` with the one busy body shape this tree has.
+
+    Only contention is retried and re-typed. Any OTHER failure of the same
+    lookup - `no such table: drivers`, a `RuntimeError` - would say the same
+    thing on a second attempt, so it is re-raised untouched and still answers
+    the 500 it always did.
+    """
+    last_error = None
+    for attempt in range(1, _GATE_LOOKUP_ATTEMPTS + 1):
+        try:
+            return authz.write_denial_reason(request)
+        except _sqlite3.OperationalError as error:
+            if not _is_write_lock_error(error):
+                raise
+            last_error = error
+            if attempt < _GATE_LOOKUP_ATTEMPTS:
+                _time.sleep(_GATE_LOOKUP_PAUSE_SECONDS)
+    raise StateWriteBusy(
+        f"{STATE_WRITE_BUSY_CODE}: the write gate could not read the driver "
+        f"registry - another writer held SQLite's write lock for all "
+        f"{_GATE_LOOKUP_ATTEMPTS} attempts and nothing was changed; retry the same "
+        f"request after {STATE_WRITE_BUSY_RETRY_AFTER} s",
+        STATE_WRITE_BUSY_RETRY_AFTER) from last_error
 
 
 @app.middleware("http")
 async def write_gate(request: Request, call_next):
     """Require write authorization for mutating requests."""
+    try:
+        return await _write_gate_verdict(request, call_next)
+    except StateWriteBusy as busy:
+        # Answered HERE, not by `api.state_http.apply_state_write_busy`. The
+        # middleware stack is ServerErrorMiddleware -> user middlewares ->
+        # ExceptionMiddleware -> router, so an exception raised in this dispatch
+        # never reaches an `@app.exception_handler`; it reached
+        # ServerErrorMiddleware and became an opaque 500 with no `Retry-After`
+        # and no machine-readable code. Same response object, so the two doors
+        # cannot drift into disagreeing shapes (`iss-d7efeef1c8624afd`).
+        return state_write_busy_response(busy)
+
+
+async def _write_gate_verdict(request: Request, call_next):
+    """`write_gate`'s routing and verdict, apart so the busy answer it may raise
+    can be caught and returned by the middleware itself."""
     if getattr(request.app.state, "_test_mode", False) or not authz.gate_enabled():
         return await call_next(request)
     if request.method in _SAFE_METHODS or request.url.path == "/health":

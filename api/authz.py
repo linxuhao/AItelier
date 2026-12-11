@@ -197,9 +197,9 @@ class RegistryLookupBusy(StateWriteBusy):
 def _lookup_token(registry, token):
     """The ONE registry lookup behind every identity and every write verdict.
 
-    `DriverRegistry.lookup_token` is a SELECT **plus** a throttled `last_seen_at`
-    UPDATE + COMMIT (`core/drivers.py`), so it needs SQLite's WRITE lock; under
-    contention pysqlite raises `OperationalError: database is locked`. Nothing
+    `DriverRegistry.lookup_token` is a SELECT **plus** a throttled "last seen"
+    timestamp UPDATE + COMMIT (`core/drivers.py`), so it needs SQLite's WRITE lock;
+    under contention pysqlite raises `OperationalError: database is locked`. Nothing
     was written and the identical request is worth repeating, so the refusal is
     re-typed HERE - the one place a lookup happens - into `RegistryLookupBusy`
     (a `StateWriteBusy`), the typed refusal
@@ -475,7 +475,7 @@ def write_verdict(request: Request):
 
     A WORKER-THREAD call, never the event loop: it SLEEPS between attempts, and
     the verdict itself is not free (one connection open/close plus a throttled
-    `last_seen_at` COMMIT - measured as 2.81 s of a loop stall in
+    "last seen" COMMIT - measured as 2.81 s of a loop stall in
     `iss-ecea53516eb543c4`). The write gate wraps it in `run_in_threadpool`;
     `require_writer` / `require_reader` are sync dependencies, which FastAPI
     already runs on the threadpool.

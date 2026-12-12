@@ -176,6 +176,26 @@ def test_probe_assembles_context_bundle(tmp_path):
     assert json.loads((out / "probe.json").read_text(encoding="utf-8"))["next_chapter"] == 1
 
 
+def test_probe_carries_the_last_five_chapters_in_full_and_the_rule_docs(tmp_path):
+    _seed(tmp_path)
+    for n in range(1, 8):
+        d = ns.chapter_dir(tmp_path, n)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "prose.md").write_text(f"开头{n}。" + "正文。" * 600 + f"结尾{n}。", encoding="utf-8")
+    bib = ns.bible_dir(tmp_path)
+    (bib / "canon.md").write_text("C019 投影不能载人", encoding="utf-8")
+    (bib / "author-feedback.md").write_text("赵灵不能随行", encoding="utf-8")
+    (bib / "world02-plan.md").write_text("第二卷未定稿计划", encoding="utf-8")
+    out = tmp_path / "probe"
+    state_probe(workspace_root=str(tmp_path), out_dir=str(out))
+    pack = (out / "novel_context.md").read_text(encoding="utf-8")
+    # openings prove full text, not the 800-char ending excerpt
+    assert [n for n in range(1, 8) if f"开头{n}。" in pack] == [3, 4, 5, 6, 7]
+    assert pack.index("开头3。") < pack.index("开头7。")
+    assert "C019 投影不能载人" in pack and "赵灵不能随行" in pack
+    assert "第二卷未定稿计划" not in pack      # only the named rule documents
+
+
 # ── continuity_check (mechanical only) ───────────────────────────────────────
 
 def test_continuity_passes_clean_prose(tmp_path):

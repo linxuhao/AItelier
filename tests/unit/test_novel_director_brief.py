@@ -107,13 +107,29 @@ def test_omitted_or_blank_brief_is_a_complete_default_seed(tmp_path, kwargs):
 
 
 def test_submitted_text_is_preserved_at_all_execution_boundaries(tmp_path):
-    brief = "  # Director Brief\n只推进，不完成。\n" + "重要约束。" * 5000 + "\n末尾约束\n"
+    brief = "  # Director Brief\n只推进，不完成。\n" + "重要约束。" * 300 + "\n末尾约束\n"
     result, project, seen = launch(tmp_path, seed_text=brief)
     assert result["status"] == "started"
     assert seen == [brief, brief, brief]
     content = ContextResolver(project).resolve(
         [{"source": {"config": CONFIG, "output": SEED}}], current_config=CONFIG)
     assert content[f"{CONFIG}/{SEED}"] == brief
+
+
+@pytest.mark.parametrize("kwargs", [{"seed_text": "字" * 2001},
+                                   {"seed_inputs": {SEED: "字" * 2001}}])
+def test_an_overlong_brief_is_refused_before_anything_is_created(tmp_path, kwargs):
+    result, project, seen = launch(tmp_path, **kwargs)
+    assert result["status"] == "error"
+    assert "2001" in result["message"] and "2000" in result["message"]
+    assert seen == [] and not project.exists()
+    assert launch(tmp_path, seed_text="字" * 2000)[0]["status"] == "started"
+
+
+@pytest.mark.parametrize("cap", [0, -1, "2000", True])
+def test_invalid_seed_caps_fail(cap):
+    with pytest.raises(ValueError, match="seed_max_chars"):
+        ConfigManifest(CONFIG, graph, seed_file=SEED, seed_max_chars=cap)
 
 
 def test_named_seed_inputs_keep_their_existing_precedence(tmp_path):

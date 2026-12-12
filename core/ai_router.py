@@ -2017,6 +2017,18 @@ class AIGateway:
             per_endpoint = None
         return per_endpoint or effort
 
+    def _binding_max_output(self) -> int:
+        """The output cap for the bound endpoint: the caller's, or the route
+        table's `max_output` for this endpoint when that is larger. Read at
+        bind time for the same reason as `_binding_effort`."""
+        from core.model_routes import get_routes
+        try:
+            per_endpoint = get_routes(self._routes_path).max_output_for(
+                self.internal_model or "", self.active_model or "")
+        except (RuntimeError, OSError, ValueError):
+            per_endpoint = None
+        return max(self.max_output_tokens, per_endpoint or 0)
+
     def _apply_binding(self, kwargs: dict) -> dict:
         """(Re)write the keys that depend on WHICH endpoint is bound.
 
@@ -2030,6 +2042,8 @@ class AIGateway:
         """
         self._apply_session_headers(kwargs)
         kwargs["model"] = self.litellm_model
+        if "max_tokens" in kwargs:
+            kwargs["max_tokens"] = self._binding_max_output()
         # DeepSeek direct reads images through the OpenAI-compatible path (owner
         # 2026-11-23). Whether litellm's native `deepseek/` provider forwards an
         # image depends on the litellm version and its model map: older releases

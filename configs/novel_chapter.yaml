@@ -9,7 +9,8 @@
 #
 # 章循环：
 #   probe(tool) → outline(章纲：读 probe bundle 做完整规划)
-#   → outline_review(Red) → outline_gate(CP#1 人讨论：restage 显示 Red 已审章纲)
+#   → outline_review(Red) → outline_canon(Red 设定/前文冲突，看不到 brief) →
+#   outline_gate(CP#1 人讨论：restage 显示 Red 已审章纲)
 #   → draft(整章成文)
 #   → draft_review(Red 审【未润色初稿】的实质：OOC/战力/时间线/章纲忠实, fail 回 draft)
 #   → humanize(独立去AI味——只润已过审的稿, 不做无用功)
@@ -36,20 +37,25 @@ x-aitelier:
   label: "Novel Chapter"
   scheduler_owned: true
   seed_file: "director_brief.md"
+  # 效果好的旧章 brief 只有几百字；2026-12 涨到约 2.5 万字后，它复述并改写了设定，
+  # 各步把它当成最高指令，盖过了上下文包。所以限长，超出在启动时拒绝。
+  seed_max_chars: 2000
   seed_default: >-
     本章未提供额外 director_brief。按 bible、剧情前沿与有效 checkpoint 裁定规划本章；
     不推测上一章导演意图，不增加任何已发生的事实。
   output_step: "finalize"
   input_hint: >-
     对已运行过 novel_init 的项目写下一章，章号由 probe 自动计算。可选 seed_text 是
-    本章 director_brief（目的/读者体验/推进与禁止推进/人物/伏笔/节奏）；省略或空白则
-    无额外导演指令。run_pipeline 用 against_project 指向小说仓库，每次创建独立
+    本章 director_brief，最多 2000 字，只写本章特有的意图（目的/读者体验/推进与禁止推进/
+    人物重点/伏笔/节奏）。设定、前情、作者裁定、章纲结构、写作规则和审查清单流水线都已
+    自带，不要复述或改写；brief 优先级最低，与它们冲突时不采用。省略或空白则无额外导演指令。run_pipeline 用 against_project 指向小说仓库，每次创建独立
     execution project，brief 不继承到下一章。checkpoints=ask 保留章纲与终稿审批；
     reject+反馈修订，approve 不携带反馈。brief 是计划，不是 bible 或已发生事件。
   labels:
     probe: "上下文装配"
     outline: "章纲"
     outline_review: "章纲审查 (Red)"
+    outline_canon: "章纲设定冲突审查 (Red)"
     outline_gate: "章纲人工讨论"
     draft: "正文"
     humanize: "去AI味润色"
@@ -88,12 +94,13 @@ steps:
   - id: "outline"
     step_type: "agent"
     agent_config: "novel_outliner"
-    timeout_seconds: 600
+    timeout_seconds: 1200
     context:
       - source: { config: "novel_chapter", output: "director_brief.md" }
-      - source: { step: "probe" }            # 整本 bible + 上章结尾 + 滚动摘要
+      - source: { step: "probe" }            # 整本 bible + 前5章全文 + 滚动摘要
       - source: { step: "outline" }          # 上一版章纲（修订时保留未被指出的部分，防打地鼠）
       - source: { step: "outline_review" }   # Red 驳回意见（首轮为空）
+      - source: { step: "outline_canon" }    # 设定/前文冲突的驳回证据（首轮为空）
       # 记账库按需读面：novel/state/index.yaml（反向索引：人物/地点/节点/伏笔→章号）
       # 定位，novel/chapters/chNNNN/{events.yaml,summary.md} 取账。probe 包只给
       # 余额两点（初始→现在）；要查"王老在哪几章/蜂巢发生过什么"用这里的 read/search。
@@ -112,7 +119,7 @@ steps:
   - id: "outline_review"
     step_type: "agent"
     agent_config: "novel_outline_reviewer"
-    timeout_seconds: 300
+    timeout_seconds: 900
     context:
       - source: { config: "novel_chapter", output: "director_brief.md" }
       - source: { step: "probe" }
@@ -133,10 +140,44 @@ steps:
             passed: { type: boolean }
             feedback: { type: string }
     transitions:
-      - to: "outline_gate"                                # Red 过 → 人工讨论
+      - to: "outline_canon"                               # Red 过 → 查设定冲突
         match: { from_file: "review_verdict.json", field: "passed", value: true }
       - to: "outline"                                     # Red 驳回 → 自主重修（不惊动人工）
         match: { from_file: "review_verdict.json", field: "passed", value: false }
+        max_loop: 3
+
+  # ── 设定/前文冲突审查（Red，窄，看不到 brief）──────────────────────────────
+  # outline_review 看得到 director_brief，所以 brief 自己写错的设定会被它当成有意安排
+  # 放行：2026-12-11 一份让女主提出「一起进去」的章纲（投影不能载人、她不出屋）连过
+  # 两轮，把前文全文和正典都给它也照样放行；拿掉 brief、要求逐拍写出前提后才抓得到。
+  # 因此本步【不得】加 director_brief 这个 source。
+  - id: "outline_canon"
+    step_type: "agent"
+    agent_config: "novel_canon_reviewer"
+    timeout_seconds: 900
+    context:
+      - source: { step: "probe" }
+      - source: { step: "outline" }
+      - source: { feedback_of: "outline" }   # 用户明确改设定的裁定以其为准
+    output:
+      mode: "content"
+      fixed:
+        verdict: { file: "canon_verdict.json", on_exists: "new", format: '{"premises": [{"beat": str, "claim": str, "requires": str, "evidence": str, "holds": bool}, ...], "passed": bool, "feedback": str, "suggestions": [str, ...]}' }
+    validation:
+      - files: ["canon_verdict.json"]
+        tool: "json_schema"
+        inline_schema:
+          type: object
+          required: [premises, passed]
+          properties:
+            premises: { type: array }
+            passed: { type: boolean }
+            feedback: { type: string }
+    transitions:
+      - to: "outline_gate"
+        match: { from_file: "canon_verdict.json", field: "passed", value: true }
+      - to: "outline"
+        match: { from_file: "canon_verdict.json", field: "passed", value: false }
         max_loop: 3
 
   # ── 章纲人工讨论（Red 通过后才到这；CP#1）─────────────────────────────────
@@ -147,7 +188,7 @@ steps:
     step_type: "tool"
     tool_name: "restage"
     tool_params:
-      from_steps: ["outline", "outline_review"]
+      from_steps: ["outline", "outline_review", "outline_canon"]
       out_dir: "$STEP_DIR"
     checkpoint: true
     checkpoint_label: "章纲讨论（Red 已通过；reject+反馈=改章纲，approve=开写正文）"
@@ -159,7 +200,7 @@ steps:
   - id: "draft"
     step_type: "agent"
     agent_config: "novel_writer"
-    timeout_seconds: 900
+    timeout_seconds: 1200
     context:
       - source: { config: "novel_chapter", output: "director_brief.md" }
       - source: { feedback_of: "outline" }
@@ -186,7 +227,7 @@ steps:
   - id: "draft_review"
     step_type: "agent"
     agent_config: "novel_chapter_reviewer"
-    timeout_seconds: 600
+    timeout_seconds: 900
     context:
       - source: { config: "novel_chapter", output: "director_brief.md" }
       - source: { feedback_of: "outline" }
@@ -218,11 +259,12 @@ steps:
   - id: "humanize"
     step_type: "agent"
     agent_config: "novel_humanizer"
-    timeout_seconds: 600
+    timeout_seconds: 1200
     context:
       - source: { config: "novel_chapter", output: "director_brief.md" }
       - source: { feedback_of: "outline" }
       - source: { feedback_of: "draft" }
+      - source: { step: "probe" }            # 设定 + 前5章全文（润色不得改出矛盾）
       - source: { step: "draft" }            # 实质已过审的初稿（润色基底）
       - source: { step: "humanize" }         # 上一版润色（continuity 打回时保留、只修违规处）
       - source: { step: "continuity" }       # 机检违规清单（首轮为空）

@@ -3,7 +3,7 @@ description: >
   Head-of-loop tool for novel_chapter. Fails LOUD if the novel bible is missing
   (run novel_init first — no silent fallback). Otherwise computes the next
   chapter number and ASSEMBLES the writing context the agents need — the whole
-  (small) bible + rolling digest + the previous chapter's ending — into
+  (small) bible + rolling digest + the last five chapters in full — into
   novel_context.md in its step dir. Downstream agent steps read it via a
   {step: probe} context source, so the bible reaches the prompt with zero agent
   read-turns even though it lives in the code repo (which native context sources
@@ -24,6 +24,10 @@ parameters:
   recent_summaries:
     type: integer
     description: "How many recent chapter summaries to include verbatim (default 3)"
+    required: false
+  recent_full:
+    type: integer
+    description: "How many recent chapters to include in FULL, prose verbatim (default 5; 0 = none)"
     required: false
   thread_horizon:
     type: integer

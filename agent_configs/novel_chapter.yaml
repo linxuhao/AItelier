@@ -18,8 +18,18 @@ novel_outliner:
     enable: true
 
 novel_outline_reviewer:
-  model: "flash"
+  # 章纲 vs 设定/前文的冲突审查是判断题：与正文评审同路由，且不同于章纲作者的模型。
+  model: "novel_alt"
   template: "novel_outline_review.md"
+  tools: []
+  native_tool_calling: true
+  fallback_to_json_mode: true
+  thinking:
+    enable: true
+
+novel_canon_reviewer:
+  model: "novel_alt"
+  template: "novel_canon_review.md"
   tools: []
   native_tool_calling: true
   fallback_to_json_mode: true

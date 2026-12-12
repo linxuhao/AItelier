@@ -718,6 +718,32 @@ def test_effort_must_map_endpoint_to_string(tmp_path):
         model_routes.ModelRoutes(str(routes))
 
 
+def test_route_max_output_raises_the_cap_and_follows_a_failover(tmp_path, monkeypatch):
+    """One route spans a 270K-output endpoint and smaller ones. The table only
+    raises the caller's cap, and a failover drops back to the new endpoint's."""
+    w = _effort_wiring(tmp_path, monkeypatch, {})
+    table = json.loads(open(w[1], encoding="utf-8").read())
+    table["model_a"]["max_output"] = {"alpha/m-1": 262144, "beta/m-1": 100}
+    open(w[1], "w", encoding="utf-8").write(json.dumps(table))
+    model_routes.reset_cache()
+    g = gw(w, "model_a", max_output_tokens=32768)
+    kwargs = g._build_kwargs([{"role": "user", "content": "x"}])
+    assert kwargs["max_tokens"] == 262144
+    assert g._failover(litellm.exceptions.ServiceUnavailableError(
+        "down", model="m-1", llm_provider="alpha"))
+    assert g._apply_binding(kwargs)["max_tokens"] == 32768
+
+
+@pytest.mark.parametrize("bad", ["64000", 0, -1, True, 1.5])
+def test_max_output_must_be_a_positive_integer(tmp_path, bad):
+    routes = tmp_path / "model_routes.json"
+    routes.write_text(json.dumps(
+        {"model_a": {"rotate": ["alpha/m-1"], "max_output": {"alpha/m-1": bad}}}),
+        encoding="utf-8")
+    with pytest.raises(RuntimeError, match="'max_output' must map"):
+        model_routes.ModelRoutes(str(routes))
+
+
 # ── context headroom ─────────────────────────────────────────────────────
 #
 # The wall a small endpoint puts up is not the overflow, it is the asymptote.

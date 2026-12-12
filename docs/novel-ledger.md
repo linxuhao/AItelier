@@ -4,7 +4,7 @@ A novel repo keeps two different things:
 
 | What | Where | Who reads it |
 |---|---|---|
-| **Current state** — character cards (incl. `voice`), world, threads, arcs; overwritten every chapter | `novel/bible/` | Everyone, via the `state_probe` context pack (`novel_context.md`, step `probe`). This is what you write from. |
+| **Current state** — character cards (incl. `voice`), world, threads, arcs; overwritten every chapter | `novel/bible/` | Everyone, via the `state_probe` context pack (`novel_context.md`, step `probe`). This is what you write from. The pack also carries the last five chapters in full, plus `canon.md` and `author-feedback.md` when the bible has them. |
 | **History** — one append-only row per change / appearance / hint / node, per chapter | `novel/ledger/<kind>/<entity>.jsonl`, kind ∈ `characters` `factions` `settings` `threads` `arcs` | Looked up **on demand** with the ledger query. Never pasted whole into a prompt. |
 
 Rules for anyone writing or reviewing a chapter:

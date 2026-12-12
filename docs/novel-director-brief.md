@@ -24,11 +24,13 @@ Give the established supporting character an independent decision. No combat.
 
 The MCP launch creates a fresh execution project sharing the selected book source. It publishes `novel_chapter/_seed/director_brief.md` before execution. Every chapter needs a fresh execution project. Retrying identical input in that execution project is idempotent; replacing its published seed is refused. Resuming a running or paused chapter uses its exact run ID, not another launch.
 
-Omitted, empty or whitespace-only input publishes the configured nonempty no-extra-direction default. This keeps ordinary no-brief chapter launches runnable without relaxing the scheduler's complete-seed gate. A named `seed_inputs["director_brief.md"]` retains the launcher's existing precedence over `seed_text`. Nonblank submitted text is preserved in publication and native resolution; normal downstream model/context limits still apply. Keep production briefs compact rather than treating this as unlimited prompt storage.
+Omitted, empty or whitespace-only input publishes the configured nonempty no-extra-direction default. This keeps ordinary no-brief chapter launches runnable without relaxing the scheduler's complete-seed gate. A named `seed_inputs["director_brief.md"]` retains the launcher's existing precedence over `seed_text`. Nonblank submitted text is preserved in publication and native resolution; normal downstream model/context limits still apply. A brief longer than `seed_max_chars` (2000 characters) is refused before the launch creates anything.
 
 The optional host metadata `seed_default` must be nonempty text and requires `seed_file`. Only `novel_chapter` opts in. Configs without this metadata retain their existing required-seed behaviour. Registering a project alone is not a launch: a fresh seed-reading project still waits for publication. Existing in-flight graphs remain pinned; merely updating files does not migrate their seeds or prove a deployed process has loaded the change.
 
 ## Readers and authority
+
+The brief has the LOWEST authority: author rulings, then booked chapters and canon, then the rest of the bible, then the pipeline's own templates, then the brief. It adds intent specific to this chapter and must not restate or replace what the pipeline already supplies: settings, recap, author rulings, outline structure, writing rules or review checklists. `outline_canon`, the settings-conflict reviewer, is deliberately not shown the brief, because a reviewer that sees it accepts a setting error the brief contains.
 
 Outline, outline review, draft, draft review, humanize, finalizer and ledger auditor read the same native current-execution-project source. The probe bundle stays separate and authoritative for existing facts. The narrow humanize fidelity reviewer continues comparing the approved draft against the polished final version.
 

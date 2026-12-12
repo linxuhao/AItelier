@@ -109,8 +109,19 @@ def test_novel_chapter_reviews_outline_before_human_checkpoint():
     review = resolver.get_node("outline_review")
     routes = {t.match.get("value"): t.to for t in review.transitions
               if t.match and t.match.get("from_file")}
-    assert routes.get(True) == "outline_gate"
+    assert routes.get(True) == "outline_canon"
     assert routes.get(False) == "outline"
+
+    # The conflict reviewer must stay BLIND to the director's brief: shown it,
+    # the reviewer waves through a setting error the brief itself contains.
+    canon = resolver.get_node("outline_canon")
+    sources = [c.get("source") or c for c in canon.context]
+    assert {"probe", "outline"} == {s["step"] for s in sources if "step" in s}
+    assert not any("director_brief" in str(s) for s in sources)
+    routes = {t.match.get("value"): t.to for t in canon.transitions
+              if t.match and t.match.get("from_file") == "canon_verdict.json"}
+    assert routes == {True: "outline_gate", False: "outline"}
+    assert "outline_canon" in {(c.get("source") or c).get("step") for c in outline.context}
 
     gate = resolver.get_node("outline_gate")
     assert gate.checkpoint is True and gate.step_type == "tool"

@@ -92,6 +92,10 @@ class ModelRoutes:
         # role cannot name a string that is valid everywhere; the table states
         # the concrete string each endpoint accepts.
         self._effort: dict[str, dict[str, str]] = {}
+        # route -> {endpoint: output-token cap}. Raises, never lowers, the cap
+        # the caller asked for: a route that mixes a 270K-output endpoint with
+        # smaller ones cannot name one number that suits them all.
+        self._max_output: dict[str, dict[str, int]] = {}
         # endpoint -> input kinds, from the top-level `_input` table. A
         # candidate it does not list takes text only.
         self._input: dict[str, list[str]] = {}
@@ -137,12 +141,14 @@ class ModelRoutes:
                 pool = candidates.get("rotate")
                 tail = candidates.get("fallback", [])
                 effort = candidates.get("effort", {})
-                unknown = set(candidates) - {"rotate", "fallback", "effort"}
+                max_output = candidates.get("max_output", {})
+                unknown = set(candidates) - {"rotate", "fallback", "effort",
+                                             "max_output"}
                 if unknown:
                     raise RuntimeError(
                         f"{self._path}: route '{name}' has unknown key(s) "
-                        f"{sorted(unknown)} — only 'rotate', 'fallback' "
-                        f"and 'effort'")
+                        f"{sorted(unknown)} — only 'rotate', 'fallback', "
+                        f"'effort' and 'max_output'")
                 if not isinstance(effort, dict) or not all(
                         isinstance(k, str) and isinstance(v, str)
                         for k, v in effort.items()):
@@ -150,6 +156,13 @@ class ModelRoutes:
                         f"{self._path}: route '{name}': 'effort' must map "
                         f"'provider/model' to an effort string")
                 self._effort[name] = dict(effort)
+                if not isinstance(max_output, dict) or not all(
+                        isinstance(k, str) and type(v) is int and v > 0
+                        for k, v in max_output.items()):
+                    raise RuntimeError(
+                        f"{self._path}: route '{name}': 'max_output' must map "
+                        f"'provider/model' to a positive integer")
+                self._max_output[name] = dict(max_output)
                 if (not isinstance(pool, list) or not pool
                         or not isinstance(tail, list)):
                     raise RuntimeError(
@@ -265,6 +278,10 @@ class ModelRoutes:
         a model without the role having to know that vocabulary.
         """
         return (self._effort.get(model_name) or {}).get(endpoint)
+
+    def max_output_for(self, model_name: str, endpoint: str) -> int | None:
+        """The output-token cap this route wants on this endpoint, or None."""
+        return (self._max_output.get(model_name) or {}).get(endpoint)
 
     def resolve(self, model_name: str, rotate: bool = False) -> list[str]:
         """Candidates for `model_name`, best first.

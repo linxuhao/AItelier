@@ -131,7 +131,7 @@ def test_every_novel_graph_role_uses_a_tested_template():
         graph = PipelineGraph.from_yaml(ROOT / 'configs' / f'{name}.yaml')
         used.update(s.agent_config for s in graph.steps if s.step_type == 'agent')
     assert used == set(ROLES)
-    assert len(used) == 11
+    assert len(used) == 12
 
 
 def test_semantic_fixture_format_and_balanced_coverage_not_model_behavior():

@@ -163,8 +163,10 @@ def _response(step_id: str, schemas: dict, *, chapter: int, revised_outline: boo
         return json.dumps({"thoughts": "synthetic bible", "actions": [
             _action("apply_patch", patch=_bible_patch())
         ]}, ensure_ascii=False)
-    if step_id.endswith("_review") or step_id == "design_review":
+    if step_id.endswith("_review") or step_id == "outline_canon":
         verdict = {"passed": True, "feedback": "事实、因果和账本对应", "suggestions": []}
+        if step_id == "outline_canon":
+            verdict["premises"] = []
         return json.dumps({"thoughts": "independent red review", "actions": [
             _action("write_verdict", content=json.dumps(verdict, ensure_ascii=False))
         ]}, ensure_ascii=False)
@@ -220,7 +222,7 @@ async def _drive(sf, db, host_ws, run_id, monkeypatch, *, chapter=0,
             if row["status"] == "paused":
                 checkpoint = {
                     "design_review": "design_gate",
-                    "outline_review": "outline_gate",
+                    "outline_canon": "outline_gate",
                     "finalize_review": "final_gate",
                 }.get(executed[-1], executed[-1])
                 if stop_at_checkpoint == checkpoint:
@@ -394,6 +396,8 @@ async def test_two_chapter_delivery_cycle_in_real_linked_worktrees(tmp_path, mon
             ][-1]
             assert REVISION in revised_review["context"]
             assert "茶盏下" in revised_review["context"]
+            canon = [o for o in observations if o["step"] == "outline_canon"][-1]
+            assert "茶盏下" in canon["context"] and BRIEF not in canon["context"]
         chapter_root = Path(rec["worktree_path"])
         chapter_dir = ns.chapter_dir(chapter_root, chapter)
         prose = (chapter_dir / "prose.md").read_text(encoding="utf-8")

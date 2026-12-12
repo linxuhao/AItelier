@@ -127,6 +127,15 @@ def start_config_run(db, ws, config_name: str, project_id: str, *,
     if manifest is None:
         return {"status": "error", "message": f"Unknown config '{config_name}'"}
 
+    # Before any project/workspace/seed effect, so a refused launch leaves nothing.
+    limit = getattr(manifest, "seed_max_chars", None)
+    submitted = (seed_inputs or {}).get(manifest.seed_file or "") or seed_text
+    if (isinstance(limit, int) and isinstance(submitted, str)
+            and len(submitted) > limit):
+        return {"status": "error", "message": (
+            f"{manifest.seed_file} is {len(submitted)} characters; '{config_name}' accepts at "
+            f"most {limit}. {manifest.input_hint}")}
+
     # Pin a readonly producer before project/workspace/seed/run effects. Legacy
     # callers without an exact candidate keep their existing path/HEAD policy.
     if against_run != "" or against_commit != "":

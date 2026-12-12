@@ -19,6 +19,7 @@ Declared keys (all optional; defaults in :data:`_DEFAULTS`):
     has_task_loop    True  → DPE-style per-task loop (tasks table, manifest sync)
     seed_file        workspace file the start path writes the seed input into
     seed_default     optional nonempty text used for an absent/blank seed
+    seed_max_chars   optional cap on the submitted seed; longer is refused at launch
     output_step      step id whose output is the run's final artifact
     checkpoint_kind  default kind for every checkpoint ("file-review"|"conversational")
     checkpoint_kinds per-step override map {step_id: kind}
@@ -43,6 +44,7 @@ _DEFAULTS: dict = {
     "has_task_loop": False,
     "seed_file": None,
     "seed_default": None,
+    "seed_max_chars": None,
     "output_step": None,
     "registers_generated_pipeline": False,
     "registers_generated_addon": False,
@@ -97,6 +99,8 @@ class ConfigManifest:
     seed_file: str | None = None
     # Nonempty input published when an optional seed is absent or blank.
     seed_default: str | None = field(default=None, kw_only=True)
+    # Longest submitted seed this config accepts, in characters. None = no cap.
+    seed_max_chars: int | None = field(default=None, kw_only=True)
     output_step: str | None = None
     # Self-description for the butler's pipeline catalog: what SEED this config
     # expects, in what shape. A human "what it does" line is derived from the
@@ -136,6 +140,9 @@ class ConfigManifest:
             if (not isinstance(self.seed_default, str)
                     or not self.seed_default.strip() or not self.seed_file):
                 raise ValueError("seed_default requires a seed_file and nonempty text")
+        if self.seed_max_chars is not None:
+            if type(self.seed_max_chars) is not int or self.seed_max_chars <= 0 or not self.seed_file:
+                raise ValueError("seed_max_chars requires a seed_file and a positive integer")
 
     @property
     def _graph(self):
@@ -187,6 +194,7 @@ class ConfigManifest:
             "scheduler_owned": self.scheduler_owned,
             "seed_file": self.seed_file,
             "seed_default": self.seed_default,
+            "seed_max_chars": self.seed_max_chars,
             "output_step": self.output_step,
             "preamble_steps": self.preamble_steps,
         }
@@ -322,6 +330,7 @@ class ConfigRegistry:
             scheduler_owned=bool(hints.get("scheduler_owned")),
             seed_file=hints.get("seed_file"),
             seed_default=hints.get("seed_default"),
+            seed_max_chars=hints.get("seed_max_chars"),
             output_step=hints.get("output_step"),
             input_hint=hints.get("input_hint") or "",
             registers_generated_pipeline=bool(hints.get("registers_generated_pipeline")),

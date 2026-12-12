@@ -21,6 +21,9 @@ import yaml
 from aitelier import novel_state as ns
 
 ENDING_CHARS = 800  # 上章结尾节选长度（文风衔接用）
+# bible 里由作者/导演手写的规则文档（可缺省）：原文整份进包。
+RULE_DOCS = (("canon.md", "## 设定正典（canon，硬约束）"),
+             ("author-feedback.md", "## 作者裁定记录（硬约束；同一事项以最新一条为准）"))
 
 
 def _read(p: Path) -> str:
@@ -91,6 +94,7 @@ def voice_table(characters: dict[str, dict], names: list[str]) -> list[dict]:
 
 def state_probe(*, project_root: str = "", workspace_root: str = "",
                 out_dir: str = "", recent_summaries: int = 3,
+                recent_full: int = 5,
                 thread_horizon: int = 12, **kwargs) -> dict:
     base = project_root or workspace_root or "."
     if not ns.bible_exists(base):
@@ -110,6 +114,11 @@ def state_probe(*, project_root: str = "", workspace_root: str = "",
     compass = _read(bib / "compass.md")
     if compass.strip():
         parts += ["## 指南针（终局方向与活跃长线，不可违背）", "", compass.strip(), ""]
+
+    for fname, title in RULE_DOCS:
+        doc = _read(bib / fname)
+        if doc.strip():
+            parts += [title, "", doc.strip(), ""]
 
     world = ns.load_yaml(bib / "world.yaml", {}) or {}
     if world:
@@ -243,6 +252,14 @@ def state_probe(*, project_root: str = "", workspace_root: str = "",
     digest = _read(ns.state_dir(base) / "digest.md")
     if digest.strip() and len(done) > int(recent_summaries):
         parts += ["## 前情摘要（近细远粗）", "", digest.strip(), ""]
+    full = done[-int(recent_full):] if int(recent_full) > 0 else []
+    if full:
+        parts += [f"## 前{len(full)}章正文全文（已入册的既成事实；本章的章纲、正文与评审都必须先通读，"
+                  "不得与之矛盾，也不得让角色重新「发现」里面已经知道的事）"]
+        for m in full:
+            prose = _read(ns.chapter_dir(base, m) / "prose.md").strip()
+            parts += ["", f"### 第{m}章全文", "", prose]
+        parts += [""]
     if done:
         prev = ns.chapter_dir(base, done[-1]) / "prose.md"
         if prev.is_file():
@@ -269,7 +286,7 @@ def state_probe(*, project_root: str = "", workspace_root: str = "",
             "by_thread / by_node → 章号列表；`chapters:` 每章锚点行（人物/地点/节点/"
             "伏笔/单行摘要）。写到旧地点、久未出场的配角、历史伏笔时，先在这里定位章号。",
             "- **单章明细** `novel/chapters/chNNNN/`：`events.yaml`（该章全部状态变更"
-            "分录）、`summary.md`（摘要）、`prose.md`（全文，慎读，很长）。",
+            "分录）、`summary.md`（摘要）、`prose.md`（全文，很长；最近几章的全文已在本包里）。",
             "- **记账本（ledger，只供查询）** `novel/ledger/<kind>/<名>.jsonl`，kind ∈ "
             "characters/factions/settings/threads/arcs，每行一条逐章分录。按实体+章号查用 "
             "`ledger_query`（如 kind=characters, name=尹骁, field=右臂, chapter_from=8），"

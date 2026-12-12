@@ -77,6 +77,15 @@ novel_humanize_reviewer:
   thinking:
     enable: true
 
+novel_style_reviewer:
+  model: "novel_alt"
+  template: "novel_style_review.md"
+  tools: []
+  native_tool_calling: true
+  fallback_to_json_mode: true
+  thinking:
+    enable: true
+
 novel_finalizer:
   model: "flash"
   template: "novel_finalize.md"

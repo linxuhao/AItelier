@@ -169,13 +169,26 @@ def test_humanize_fidelity_review_closes_the_chain_of_custody():
 
     routes = {t.match.get("value"): t.to for t in hr.transitions
               if t.match and t.match.get("from_file")}
-    assert routes.get(True) == "finalize"
+    assert routes.get(True) == "style_review"
     assert routes.get(False) == "humanize"   # not draft: polish drift → re-polish
 
     # humanize gets the fidelity evidence on the re-polish loop
     h_srcs = {(s.get("source") or s).get("step")
               for s in resolver.get_node("humanize").context}
     assert "humanize_review" in h_srcs
+
+
+def test_style_review_never_fails_a_run():
+    # Two re-polishes, then the remaining findings go to the human at CP#2.
+    resolver = GraphResolver(PipelineGraph.from_yaml(ROOT / "configs" / "novel_chapter.yaml"))
+    node = resolver.get_node("style_review")
+    sources = [c.get("source") or c for c in node.context]
+    assert {"probe", "humanize"} <= {s.get("step") for s in sources}
+    failed = [(t.to, t.max_loop) for t in node.transitions if t.match.get("value") is False]
+    assert failed == [("humanize", 2), ("finalize", None)]
+    assert "style_review" in {(c.get("source") or c).get("step")
+                              for c in resolver.get_node("humanize").context}
+    assert "style_review" in resolver.get_node("final_gate").tool_params["from_steps"]
 
 
 def test_continuity_gate_loops_back_to_humanize():
@@ -253,7 +266,8 @@ def test_journal_audit_gates_the_booking():
     gate = resolver.get_node("final_gate")
     assert gate.checkpoint is True and gate.tool_name == "restage"
     assert gate.checkpoint_reject_to == "draft"
-    assert set(gate.tool_params["from_steps"]) == {"humanize", "finalize", "finalize_review"}
+    assert set(gate.tool_params["from_steps"]) == {
+        "humanize", "style_review", "finalize", "finalize_review"}
     approve = [t for t in gate.transitions
                if t.match and t.match.get("from") == "checkpoint"][0]
     assert approve.to == "apply_state"

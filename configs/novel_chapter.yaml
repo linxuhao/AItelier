@@ -16,6 +16,7 @@
 #   → humanize(独立去AI味——只润已过审的稿, 不做无用功)
 #   → continuity(确定性硬gate：字数/元标记/套话密度 + 对照初稿的保真三条, fail 回 humanize)
 #   → humanize_review(Red 保真对照：除了语言还有别的变了吗, fail 回 humanize)
+#   → style_review(Red 按 bible/style.md 语言层逐条核对, fail 回 humanize；两次未改好带意见进 CP#2)
 #   → finalize(提取记账分录) → finalize_review(Red 审计分录 vs 正文：虚报节点/漏记/
 #     hint≠resolve, fail 回 finalize) → final_gate(CP#2: 终稿+分录+审计一屏人批)
 #   → apply_state(记账+对账+git commit)。
@@ -61,6 +62,7 @@ x-aitelier:
     humanize: "去AI味润色"
     continuity: "一致性硬门槛"
     humanize_review: "润色保真对照 (Red)"
+    style_review: "作者文风审查 (Red)"
     draft_review: "正文审查 (Red)"
     finalize: "摘要与记账分录"
     finalize_review: "记账审计 (Red)"
@@ -269,6 +271,7 @@ steps:
       - source: { step: "humanize" }         # 上一版润色（continuity 打回时保留、只修违规处）
       - source: { step: "continuity" }       # 机检违规清单（首轮为空）
       - source: { step: "humanize_review" }  # 保真对照的驳回证据（首轮为空）
+      - source: { step: "style_review" }     # 作者文风的驳回证据（首轮为空）
     output:
       mode: "content"
       fixed:
@@ -325,11 +328,45 @@ steps:
             passed: { type: boolean }
             feedback: { type: string }
     transitions:
-      - to: "finalize"
+      - to: "style_review"
         match: { from_file: "review_verdict.json", field: "passed", value: true }
       - to: "humanize"                        # 改了剧情 → 拿着对照证据回去重润
         match: { from_file: "review_verdict.json", field: "passed", value: false }
         max_loop: 2
+
+  # ── 作者文风审查（Red，窄）────────────────────────────────────────────────
+  # 按 bible/style.md 的语言层逐条核对。内容层（要改情节/对白才能满足）归 draft_review。
+  # 两次没改好就带着剩余意见往下走，由 CP#2 的人裁决：文风不值得让整章 run 失败。
+  - id: "style_review"
+    step_type: "agent"
+    agent_config: "novel_style_reviewer"
+    timeout_seconds: 900
+    context:
+      - source: { step: "probe" }
+      - source: { feedback_of: "draft" }      # 用户对正文的裁定优先于手册条目
+      - source: { step: "humanize" }
+    output:
+      mode: "content"
+      fixed:
+        verdict: { file: "style_verdict.json", on_exists: "new", format: '{"checks": [{"rule": str, "quote": str, "ok": bool}, ...], "passed": bool, "feedback": str, "suggestions": [str, ...]}' }
+    validation:
+      - files: ["style_verdict.json"]
+        tool: "json_schema"
+        inline_schema:
+          type: object
+          required: [checks, passed]
+          properties:
+            checks: { type: array }
+            passed: { type: boolean }
+            feedback: { type: string }
+    transitions:
+      - to: "finalize"
+        match: { from_file: "style_verdict.json", field: "passed", value: true }
+      - to: "humanize"
+        match: { from_file: "style_verdict.json", field: "passed", value: false }
+        max_loop: 2
+      - to: "finalize"                        # 上一条边用尽后才会走到
+        match: { from_file: "style_verdict.json", field: "passed", value: false }
 
   # ── 记账分录提取 + 终稿人批 ───────────────────────────────────────────────
   - id: "finalize"
@@ -465,7 +502,7 @@ steps:
     step_type: "tool"
     tool_name: "restage"
     tool_params:
-      from_steps: ["humanize", "finalize", "finalize_review"]
+      from_steps: ["humanize", "style_review", "finalize", "finalize_review"]
       out_dir: "$STEP_DIR"
     checkpoint: true
     checkpoint_label: "终稿与状态变更确认（Red 已审计分录；reject+反馈=正文返工重走全链）"

@@ -185,6 +185,7 @@ def test_probe_carries_the_last_five_chapters_in_full_and_the_rule_docs(tmp_path
     bib = ns.bible_dir(tmp_path)
     (bib / "canon.md").write_text("C019 投影不能载人", encoding="utf-8")
     (bib / "author-feedback.md").write_text("赵灵不能随行", encoding="utf-8")
+    (bib / "style.md").write_text("引号只用「」", encoding="utf-8")
     (bib / "world02-plan.md").write_text("第二卷未定稿计划", encoding="utf-8")
     out = tmp_path / "probe"
     state_probe(workspace_root=str(tmp_path), out_dir=str(out))
@@ -193,6 +194,7 @@ def test_probe_carries_the_last_five_chapters_in_full_and_the_rule_docs(tmp_path
     assert [n for n in range(1, 8) if f"开头{n}。" in pack] == [3, 4, 5, 6, 7]
     assert pack.index("开头3。") < pack.index("开头7。")
     assert "C019 投影不能载人" in pack and "赵灵不能随行" in pack
+    assert "## 作者文风手册" in pack and "引号只用「」" in pack
     assert "第二卷未定稿计划" not in pack      # only the named rule documents
 
 

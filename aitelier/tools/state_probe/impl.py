@@ -23,7 +23,8 @@ from aitelier import novel_state as ns
 ENDING_CHARS = 800  # 上章结尾节选长度（文风衔接用）
 # bible 里由作者/导演手写的规则文档（可缺省）：原文整份进包。
 RULE_DOCS = (("canon.md", "## 设定正典（canon，硬约束）"),
-             ("author-feedback.md", "## 作者裁定记录（硬约束；同一事项以最新一条为准）"))
+             ("author-feedback.md", "## 作者裁定记录（硬约束；同一事项以最新一条为准）"),
+             ("style.md", "## 作者文风手册（写稿与润色必须执行）"))
 
 
 def _read(p: Path) -> str:

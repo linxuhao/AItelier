@@ -167,6 +167,9 @@ def _response(step_id: str, schemas: dict, *, chapter: int, revised_outline: boo
         verdict = {"passed": True, "feedback": "事实、因果和账本对应", "suggestions": []}
         if step_id == "outline_canon":
             verdict["premises"] = []
+        if step_id == "style_review":
+            # Chapter 2's reviewer is never satisfied: the run must still finish.
+            verdict.update(checks=[], passed=chapter != 2)
         return json.dumps({"thoughts": "independent red review", "actions": [
             _action("write_verdict", content=json.dumps(verdict, ensure_ascii=False))
         ]}, ensure_ascii=False)
@@ -449,7 +452,9 @@ async def test_two_chapter_delivery_cycle_in_real_linked_worktrees(tmp_path, mon
     assert route_by_role["novel_humanizer"] == "novel_alt"
     assert route_by_role["novel_humanize_reviewer"] == "flash"
     assert sum(o["step"] == "draft" for o in all_observations) == 2
-    assert sum(o["step"] == "humanize_review" for o in all_observations) == 2
+    # chapter 1 once; chapter 2 polishes again twice, then goes on to the human
+    for step in ("humanize", "humanize_review", "style_review"):
+        assert sum(o["step"] == step for o in all_observations) == 4
     routes = json.loads((ROOT / "model_routes.example.json").read_text(encoding="utf-8"))
     assert {"novel", "novel_alt", "flash"} <= set(routes)
 

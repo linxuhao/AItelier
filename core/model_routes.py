@@ -96,6 +96,11 @@ class ModelRoutes:
         # the caller asked for: a route that mixes a 270K-output endpoint with
         # smaller ones cannot name one number that suits them all.
         self._max_output: dict[str, dict[str, int]] = {}
+        # route -> {endpoint: service tier}. A per-endpoint request option
+        # (Gemini's "flex" is half price for slower, best-effort serving): it
+        # belongs to the endpoint, so a failover onto a provider that has no
+        # such tier never receives it.
+        self._service_tier: dict[str, dict[str, str]] = {}
         # endpoint -> input kinds, from the top-level `_input` table. A
         # candidate it does not list takes text only.
         self._input: dict[str, list[str]] = {}
@@ -142,13 +147,21 @@ class ModelRoutes:
                 tail = candidates.get("fallback", [])
                 effort = candidates.get("effort", {})
                 max_output = candidates.get("max_output", {})
+                service_tier = candidates.get("service_tier", {})
                 unknown = set(candidates) - {"rotate", "fallback", "effort",
-                                             "max_output"}
+                                             "max_output", "service_tier"}
                 if unknown:
                     raise RuntimeError(
                         f"{self._path}: route '{name}' has unknown key(s) "
                         f"{sorted(unknown)} — only 'rotate', 'fallback', "
-                        f"'effort' and 'max_output'")
+                        f"'effort', 'max_output' and 'service_tier'")
+                if not isinstance(service_tier, dict) or not all(
+                        isinstance(k, str) and isinstance(v, str) and v
+                        for k, v in service_tier.items()):
+                    raise RuntimeError(
+                        f"{self._path}: route '{name}': 'service_tier' must map "
+                        f"'provider/model' to a tier string")
+                self._service_tier[name] = dict(service_tier)
                 if not isinstance(effort, dict) or not all(
                         isinstance(k, str) and isinstance(v, str)
                         for k, v in effort.items()):
@@ -278,6 +291,10 @@ class ModelRoutes:
         a model without the role having to know that vocabulary.
         """
         return (self._effort.get(model_name) or {}).get(endpoint)
+
+    def service_tier_for(self, model_name: str, endpoint: str) -> str | None:
+        """The service tier this route asks for on this endpoint, or None."""
+        return (self._service_tier.get(model_name) or {}).get(endpoint)
 
     def max_output_for(self, model_name: str, endpoint: str) -> int | None:
         """The output-token cap this route wants on this endpoint, or None."""

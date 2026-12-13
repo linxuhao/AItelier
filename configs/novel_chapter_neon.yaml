@@ -1,0 +1,283 @@
+# configs/novel_chapter_neon.yaml — 网文章节循环的「底稿 + Neon 主笔」变体（一次 run = 一章）
+#
+# 和 novel_chapter 的分工不同：因果底稿在流水线外写好（导演在宿主机用
+# scripts/novel_base_draft.py 调 codex 上的 Astra），作为本 run 的 seed；
+# 流水线只让 Neon 写正文、便宜模型查因果、Neon 修补有问题的段落。
+#
+#   probe(tool) → base_gate(CP#1 人批底稿；reject+意见 = 按意见写，不重写底稿)
+#   → write(tool：Neon 一次写整章)
+#   → causal(Red 只查因果，≤5 条，不改稿)
+#   → revise(tool：Neon 一次只换有问题的段落；没问题就原样过，不调用)
+#   → recheck(Red 复查，只作 CP#2 参考，不再打回)
+#   → finalize → finalize_review → final_gate(CP#2；reject+意见 = 回 revise 按意见改)
+#   → apply_state(记账+对账+git commit)。
+#
+# 不走 humanize：那一步用别的模型整篇重写，会洗掉 Neon 的文风。
+# 每轮 Neon 最多两次调用（write + revise）；CP#2 每被打回一次再加一次。
+
+name: "novel_chapter_neon"
+description: "网文章节：外部因果底稿 → Neon 一次写整章 → 查因果 → Neon 局部修补 → 记账"
+
+x-aitelier:
+  label: "Novel Chapter (Neon)"
+  scheduler_owned: true
+  seed_file: "director_brief.md"
+  seed_max_chars: 2000
+  output_step: "finalize"
+  input_hint: >-
+    对已运行过 novel_init 的项目写下一章，章号由 probe 自动计算。seed_text 必填：本章的
+    因果底稿（最多 2000 字），写这一章里实际发生了什么、主角凭什么知道、为什么必然如此；
+    不是分场、不是措辞。用 scripts/novel_base_draft.py 生成（宿主机 codex 上的 Astra）。
+    run_pipeline 用 against_project 指向小说仓库，checkpoints=ask：CP#1 批底稿，
+    CP#2 批终稿与记账分录。正文模型是 model_routes.json 里的 neon。
+  labels:
+    probe: "上下文装配"
+    base_gate: "底稿确认"
+    write: "正文 (Neon)"
+    causal: "因果检查 (Red)"
+    revise: "局部修补 (Neon)"
+    recheck: "因果复查 (Red)"
+    finalize: "摘要与记账分录"
+    finalize_review: "记账审计 (Red)"
+    final_gate: "终稿人工终审"
+    apply_state: "记账入册"
+
+begin: "probe"
+
+end_conditions:
+  combinator: or
+  conditions:
+    - type: node_reached
+      node: "apply_state"
+      result: "completed"
+      require_completed: true
+
+steps:
+  - id: "probe"
+    step_type: "tool"
+    tool_name: "state_probe"
+    tool_params:
+      out_dir: "$STEP_DIR"
+    transitions:
+      - to: "base_gate"
+
+  # ── CP#1：人批底稿 ─────────────────────────────────────────────────────
+  # 底稿写在流水线外，这里只摆出来给人看。approve = 照底稿写；reject+意见 =
+  # 意见存进 _feedback/write.md，Neon 写正文时以作者意见为准（不重跑底稿）。
+  - id: "base_gate"
+    step_type: "tool"
+    tool_name: "restage"
+    tool_params:
+      from_steps: ["_seed"]
+      out_dir: "$STEP_DIR"
+    checkpoint: true
+    checkpoint_label: "底稿确认（approve=照底稿写；reject+意见=按意见写正文）"
+    checkpoint_reject_to: "write"
+    transitions:
+      - to: "write"
+        match: { from: "checkpoint", value: "approved" }
+
+  - id: "write"
+    step_type: "tool"
+    tool_name: "novel_neon"
+    timeout_seconds: 1800
+    tool_params:
+      mode: "write"
+      out_dir: "$STEP_DIR"
+    transitions:
+      - to: "causal"
+
+  # ── 只查因果（Red），不改稿；问题交给 revise ───────────────────────────────
+  - id: "causal"
+    step_type: "agent"
+    agent_config: "novel_causal_checker"
+    timeout_seconds: 900
+    context:
+      - source: { config: "novel_chapter_neon", output: "director_brief.md" }
+      - source: { feedback_of: "write" }
+      - source: { step: "probe" }
+      - source: { step: "write" }
+    output:
+      mode: "content"
+      fixed:
+        verdict: { file: "causal_verdict.json", on_exists: "new", format: '{"issues": [{"quote": str, "problem": str, "fix": str}, ...], "passed": bool}' }
+    validation:
+      - files: ["causal_verdict.json"]
+        tool: "json_schema"
+        inline_schema:
+          type: object
+          required: [issues, passed]
+          properties:
+            issues: { type: array }
+            passed: { type: boolean }
+    transitions:
+      - to: "revise"
+
+  # 首轮按 causal 的问题改；CP#2 打回后按作者最新一轮意见改；两样都没有就原样过。
+  - id: "revise"
+    step_type: "tool"
+    tool_name: "novel_neon"
+    timeout_seconds: 1800
+    tool_params:
+      mode: "revise"
+      out_dir: "$STEP_DIR"
+    transitions:
+      - to: "recheck"
+
+  # 复查只供 CP#2 参考：再打回就是第三次 Neon 调用，改不改由人定。
+  - id: "recheck"
+    step_type: "agent"
+    agent_config: "novel_causal_checker"
+    timeout_seconds: 900
+    context:
+      - source: { config: "novel_chapter_neon", output: "director_brief.md" }
+      - source: { feedback_of: "write" }
+      - source: { feedback_of: "revise" }
+      - source: { step: "probe" }
+      - source: { step: "revise" }
+    output:
+      mode: "content"
+      fixed:
+        verdict: { file: "causal_verdict.json", on_exists: "new", format: '{"issues": [{"quote": str, "problem": str, "fix": str}, ...], "passed": bool}' }
+    validation:
+      - files: ["causal_verdict.json"]
+        tool: "json_schema"
+        inline_schema:
+          type: object
+          required: [issues, passed]
+          properties:
+            issues: { type: array }
+            passed: { type: boolean }
+    transitions:
+      - to: "finalize"
+
+  # ── 记账分录（沿用 novel_chapter 的角色与模板）──────────────────────────
+  - id: "finalize"
+    step_type: "agent"
+    agent_config: "novel_finalizer"
+    timeout_seconds: 300
+    context:
+      - source: { config: "novel_chapter_neon", output: "director_brief.md" }
+      - source: { step: "probe" }
+      - source: { step: "revise" }
+      - source: { feedback_of: "write" }
+      - source: { feedback_of: "revise" }
+      - source: { step: "finalize" }
+      - source: { step: "finalize_review" }
+    output:
+      mode: "content"
+      fixed:
+        events:
+          file: "chapter_events.json"
+          format: '{"chapter": int, "title": str, "summary": str, "events": [{}], "appearances": [{}], "locations": [str], "thread_updates": [{}], "arc_updates": [{}]}'
+    validation:
+      - files: ["chapter_events.json"]
+        tool: "json_schema"
+        inline_schema:
+          type: object
+          required: [chapter, title, summary, events, appearances,
+                     thread_updates, arc_updates]
+          properties:
+            chapter: { type: integer, minimum: 1 }
+            title: { type: string, minLength: 1 }
+            summary: { type: string, minLength: 10 }
+            events:
+              type: array
+              items:
+                type: object
+                required: [entity_type, entity_name, changes, reason]
+                properties:
+                  entity_type: { type: string, enum: [character, protagonist, faction, world_setting] }
+                  entity_name: { type: string, minLength: 1 }
+                  create: { type: boolean }
+                  changes: { type: object }
+                  reason: { type: string }
+            appearances:
+              type: array
+              items:
+                type: object
+                required: [name]
+                properties:
+                  name: { type: string, minLength: 1 }
+                  importance: { type: integer }
+            locations:
+              type: array
+              items: { type: string, minLength: 1 }
+            thread_updates:
+              type: array
+              items:
+                type: object
+                required: [name, action]
+                properties:
+                  name: { type: string, minLength: 1 }
+                  action: { type: string, enum: [hint, resolve, register, abandon] }
+                  detail: { type: string }
+            arc_updates:
+              type: array
+              items:
+                type: object
+                required: [name, nodes_completed]
+                properties:
+                  name: { type: string, minLength: 1 }
+                  nodes_completed:
+                    type: array
+                    items: { type: string }
+                  notes: { type: string }
+    transitions:
+      - to: "finalize_review"
+
+  - id: "finalize_review"
+    step_type: "agent"
+    agent_config: "novel_finalize_reviewer"
+    timeout_seconds: 300
+    context:
+      - source: { config: "novel_chapter_neon", output: "director_brief.md" }
+      - source: { feedback_of: "write" }
+      - source: { feedback_of: "revise" }
+      - source: { step: "probe" }
+      - source: { step: "revise" }
+      - source: { step: "finalize" }
+    output:
+      mode: "content"
+      fixed:
+        verdict: { file: "review_verdict.json", on_exists: "new", format: '{"passed": bool, "feedback": str, "suggestions": [str, ...]}' }
+    validation:
+      - files: ["review_verdict.json"]
+        tool: "json_schema"
+        inline_schema:
+          type: object
+          required: [passed]
+          properties:
+            passed: { type: boolean }
+            feedback: { type: string }
+    transitions:
+      - to: "final_gate"
+        match: { from_file: "review_verdict.json", field: "passed", value: true }
+      - to: "finalize"
+        match: { from_file: "review_verdict.json", field: "passed", value: false }
+        max_loop: 2
+
+  # ── CP#2：终稿 + 复查意见 + 分录 + 审计，一屏批完 ─────────────────────────
+  # reject+意见 → revise：Neon 按作者最新一轮意见只改有关段落（一次调用），
+  # 再复查、重记账，回到这里。
+  - id: "final_gate"
+    step_type: "tool"
+    tool_name: "restage"
+    tool_params:
+      from_steps: ["revise", "recheck", "finalize", "finalize_review"]
+      out_dir: "$STEP_DIR"
+    checkpoint: true
+    checkpoint_label: "终稿与状态变更确认（附因果复查意见；reject+意见=Neon 按意见改有关段落）"
+    checkpoint_reject_to: "revise"
+    transitions:
+      - to: "apply_state"
+        match: { from: "checkpoint", value: "approved" }
+
+  - id: "apply_state"
+    step_type: "tool"
+    tool_name: "apply_state"
+    tool_params:
+      prose_step: "revise"
+      out_dir: "$STEP_DIR"
+    transitions:
+      - to: null

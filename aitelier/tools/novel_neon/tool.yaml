@@ -1,0 +1,35 @@
+name: novel_neon
+description: >
+  The prose writer of novel_chapter_neon, as a TOOL step so each chapter pass
+  costs exactly one model call (an agent step re-sends the whole context every
+  turn; the writer took 4-18 turns per draft in novel_chapter). mode=write: one
+  call writes the whole chapter from the probe bundle + the base draft (the
+  run's seed) + the author's CP#1 notes, into chapter_draft.md. mode=revise:
+  one call returns only the paragraphs to change, for the causal checker's
+  issues (first pass) or the author's latest CP#2 notes (a rejected round);
+  with neither it copies the text through and calls nothing. Writes
+  chapter_final.md and neon_call.json (endpoint, usage, seconds).
+parameters:
+  mode:
+    type: string
+    description: "write | revise"
+    required: true
+  model:
+    type: string
+    description: "Internal model name in model_routes.json (default neon)."
+    required: false
+  workspace_root:
+    type: string
+    description: "Skillflow workspace root (auto-injected)."
+    required: false
+  config_name:
+    type: string
+    description: "Graph name (auto-injected); sibling steps live at <ws>/<config>/<step>."
+    required: false
+  out_dir:
+    type: string
+    description: "This step's output dir ($STEP_DIR)."
+    required: false
+
+output:
+  target: artifact

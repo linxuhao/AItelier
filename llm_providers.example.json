@@ -38,5 +38,9 @@
   "ollamacloud": {
     "base_url": "https://ollama.com/v1",
     "api_key_env": "OLLAMA_API_KEY"
+  },
+  "gemini": {
+    "base_url": "https://generativelanguage.googleapis.com/v1beta",
+    "api_key_env": "GEMINI_API_KEY"
   }
 }

@@ -40,7 +40,15 @@ parameters:
     required: false
   prose_step_dir:
     type: string
-    description: "Dir containing chapter_final.md (defaults to novel_chapter/humanize)"
+    description: "Dir containing chapter_final.md (defaults to <config>/<prose_step>)"
+    required: false
+  config_name:
+    type: string
+    description: "Graph name (auto-injected); step outputs live under <ws>/<config>/. Defaults to novel_chapter."
+    required: false
+  prose_step:
+    type: string
+    description: "Step whose chapter_final.md is booked (default humanize; novel_chapter_neon uses revise)."
     required: false
 
 # Reports/metadata are artifacts even when invoked by a code-producing agent.

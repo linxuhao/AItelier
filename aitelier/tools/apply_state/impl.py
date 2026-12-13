@@ -35,7 +35,8 @@ from aitelier import novel_state as ns
 
 def apply_state(*, project_root: str = "", workspace_root: str = "",
                 out_dir: str = "", finalize_step_dir: str = "",
-                prose_step_dir: str = "", **kwargs) -> dict:
+                prose_step_dir: str = "", config_name: str = "",
+                prose_step: str = "humanize", **kwargs) -> dict:
     # novel/ tree lives in the code repo (project_root); agent step outputs
     # (finalize/humanize) live in the skillflow workspace (workspace_root). In
     # unit tests both point at the same tmp dir.
@@ -50,8 +51,10 @@ def apply_state(*, project_root: str = "", workspace_root: str = "",
             f"(got project_root={project_root!r}, workspace_root={workspace_root!r}) "
             "— refusing to resolve against the process CWD")
 
+    # The graph's own subdir: novel_chapter_neon books from its own steps.
+    graph_dir = stage / (config_name or "novel_chapter")
     fin_dir = Path(finalize_step_dir) if finalize_step_dir \
-        else stage / "novel_chapter" / "finalize"
+        else graph_dir / "finalize"
     events_path = fin_dir / "chapter_events.json"
     if not events_path.is_file():
         raise ValueError(f"apply_state: chapter_events.json not found at {events_path}")
@@ -61,7 +64,7 @@ def apply_state(*, project_root: str = "", workspace_root: str = "",
         raise ValueError(f"apply_state: chapter_events.json is not valid JSON: {e}")
 
     prose_dir = Path(prose_step_dir) if prose_step_dir \
-        else stage / "novel_chapter" / "humanize"
+        else graph_dir / prose_step
     prose_path = prose_dir / "chapter_final.md"
     if not prose_path.is_file():
         raise ValueError(f"apply_state: chapter_final.md not found at {prose_path}")

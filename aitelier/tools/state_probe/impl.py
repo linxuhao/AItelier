@@ -15,11 +15,18 @@ Two jobs, both deterministic:
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import yaml
 
 from aitelier import novel_state as ns
+from core.context_bounds import BOUNDED_UPSTREAM_MARKER
+
+# The settings material (everything but the earlier chapters' full text), in
+# characters. 2026-12-13: 46,442 for 《灵气复苏，任侠》 at chapter 3, growing
+# with every batch of author rulings.
+SETTINGS_MAX_CHARS = 60000
 
 ENDING_CHARS = 800  # 上章结尾节选长度（文风衔接用）
 # bible 里由作者/导演手写的规则文档（可缺省）：原文整份进包。
@@ -97,7 +104,8 @@ def voice_table(characters: dict[str, dict], names: list[str]) -> list[dict]:
 def state_probe(*, project_root: str = "", workspace_root: str = "",
                 out_dir: str = "", recent_summaries: int = 3,
                 recent_full: int = 5,
-                thread_horizon: int = 12, **kwargs) -> dict:
+                thread_horizon: int = 12,
+                settings_max_chars: int = SETTINGS_MAX_CHARS, **kwargs) -> dict:
     base = project_root or workspace_root or "."
     if not ns.bible_exists(base):
         raise ValueError(
@@ -108,7 +116,8 @@ def state_probe(*, project_root: str = "", workspace_root: str = "",
     bib = ns.bible_dir(base)
 
     # ── Assemble the context bundle (whole bible + rolling recap + last ending) ──
-    parts: list[str] = [f"# 第{n}章 创作上下文（自动装配，来自 bible 真相源）", ""]
+    parts: list[str] = [BOUNDED_UPSTREAM_MARKER,
+                        f"# 第{n}章 创作上下文（自动装配，来自 bible 真相源）", ""]
 
     overview = _read(bib / "overview.md")
     if overview.strip():
@@ -255,13 +264,16 @@ def state_probe(*, project_root: str = "", workspace_root: str = "",
     if digest.strip() and len(done) > int(recent_summaries):
         parts += ["## 前情摘要（近细远粗）", "", digest.strip(), ""]
     full = done[-int(recent_full):] if int(recent_full) > 0 else []
+    # The earlier chapters go in whole and unbounded; everything else is the
+    # settings material, which is measured before they are spliced in here.
+    full_at, full_parts = len(parts), []
     if full:
-        parts += [f"## 前{len(full)}章正文全文（已入册的既成事实；本章的章纲、正文与评审都必须先通读，"
+        full_parts += [f"## 前{len(full)}章正文全文（已入册的既成事实；本章的章纲、正文与评审都必须先通读，"
                   "不得与之矛盾，也不得让角色重新「发现」里面已经知道的事）"]
         for m in full:
             prose = _read(ns.chapter_dir(base, m) / "prose.md").strip()
-            parts += ["", f"### 第{m}章全文", "", prose]
-        parts += [""]
+            full_parts += ["", f"### 第{m}章全文", "", prose]
+        full_parts += [""]
     if done:
         prev = ns.chapter_dir(base, done[-1]) / "prose.md"
         if prev.is_file():
@@ -300,6 +312,9 @@ def state_probe(*, project_root: str = "", workspace_root: str = "",
             "（如 `read(path='chapter_draft.md', source='step:draft')`），"
             "不要拼 `novel/chapters/` 路径。", ""]
 
+    check_settings_size("\n".join(parts), int(settings_max_chars))
+    parts[full_at:full_at] = full_parts
+
     result = {"next_chapter": n, "has_previous": bool(done)}
     if out_dir:
         out = Path(out_dir)
@@ -311,6 +326,27 @@ def state_probe(*, project_root: str = "", workspace_root: str = "",
             json.dumps(prior_chapters(base, n, full), ensure_ascii=False, indent=2),
             encoding="utf-8")
     return result
+
+
+def check_settings_size(settings: str, cap: int) -> None:
+    """Refuse a settings bundle past its cap instead of letting a prompt clip it.
+
+    The bundle is the bible, rulings, style manual, cards, frontier, summaries:
+    every one a hard constraint for the writer and the checkers. A silent cut
+    drops whichever comes last; the fix is an editorial decision about what the
+    book still needs in front of every chapter, so it belongs to the author or
+    director, and the error names the biggest sections to start from."""
+    if len(settings) <= cap:
+        return
+    marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^(##? .+)$", settings)]
+    sizes = sorted(((b - a, h) for (a, h), (b, _) in zip(marks, marks[1:] + [(len(settings), "")])),
+                   reverse=True)[:8]
+    biggest = "；".join(f"{h[:40]} {size} 字" for size, h in sizes)
+    raise ValueError(
+        f"state_probe: 设定材料 {len(settings)} 字，超过上限 {cap} 字（不含前几章正文全文）。"
+        f"不截断：截掉哪一段都是丢一条硬约束。最大的几节：{biggest}。"
+        "请精简 novel/bible（已不再适用的作者裁定归档、只管某一章的条目移出常驻材料、"
+        "角色卡与世界设定只留当前状态），或经作者同意后调高本步骤的 settings_max_chars。")
 
 
 def prior_chapters(base, chapter: int, full: list[int]) -> dict:

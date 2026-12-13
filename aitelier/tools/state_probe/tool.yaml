@@ -8,6 +8,10 @@ description: >
   {step: probe} context source, so the bible reaches the prompt with zero agent
   read-turns even though it lives in the code repo (which native context sources
   can't inject). No LLM, no mention-based filtering — the whole bible goes in.
+  The settings part is capped in characters (settings_max_chars) and an
+  oversized one FAILS the step; the earlier chapters are then appended whole,
+  unbounded. The bundle carries core.context_bounds' marker, so the prompt
+  assembler never clips it by line count.
 parameters:
   project_root:
     type: string
@@ -28,6 +32,10 @@ parameters:
   recent_full:
     type: integer
     description: "How many recent chapters to include in FULL, prose verbatim (default 5; 0 = none)"
+    required: false
+  settings_max_chars:
+    type: integer
+    description: "设定材料（除前几章正文全文外的全部内容）字数上限，默认 60000。超过就报错、不截断；前几章正文全文不计、不限。"
     required: false
   thread_horizon:
     type: integer

@@ -189,3 +189,31 @@ def test_apply_state_looks_in_the_graph_it_was_called_from(tmp_path):
     with pytest.raises(ValueError, match=f"{CFG}/revise/chapter_final.md"):
         apply_state(project_root=str(tmp_path), workspace_root=str(tmp_path),
                     config_name=CFG, prose_step="revise")
+
+
+# ── the host-side base-draft script ──────────────────────────────────────────
+
+def _script():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "novel_base_draft", ROOT / "scripts" / "novel_base_draft.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_base_draft_prompt_is_the_task_then_the_probe_bundle_then_the_intent(tmp_path):
+    from tests.unit.test_novel_tools import _seed
+    repo = tmp_path / "novel"
+    _seed(repo)
+    prompt, chapter = _script().build_prompt(repo, "本章意图：定位园区。")
+    task = (ROOT / "templates" / "novel_base_draft.md").read_text(encoding="utf-8").strip()
+    assert prompt.startswith(task)
+    assert prompt.index("# 材料") < prompt.index("林凡") < prompt.index("# 导演对本章的意图")
+    assert prompt.rstrip().endswith("本章意图：定位园区。")
+    assert chapter == 1
+
+
+def test_base_draft_seed_cap_matches_the_pipeline():
+    graph = yaml.safe_load((ROOT / "configs" / f"{CFG}.yaml").read_text(encoding="utf-8"))
+    assert _script().SEED_MAX_CHARS == graph["x-aitelier"]["seed_max_chars"]

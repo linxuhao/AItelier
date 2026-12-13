@@ -42,6 +42,18 @@ def test_each_pass_calls_neon_at_most_twice():
     assert [t["to"] for t in steps["recheck"]["transitions"]] == ["finalize"]
 
 
+def test_the_base_draft_is_checked_before_anyone_reviews_it():
+    """probe -> seed_check -> base_gate: a stale or misnumbered draft stops the
+    run before the author reads it and before Neon is called."""
+    steps = _steps()
+    assert [t["to"] for t in steps["probe"]["transitions"]] == ["seed_check"]
+    assert steps["seed_check"]["tool_name"] == "novel_neon"
+    assert steps["seed_check"]["tool_params"]["mode"] == "check"
+    assert [t["to"] for t in steps["seed_check"]["transitions"]] == ["base_gate"]
+    assert {sid for sid, st in steps.items() for t in st.get("transitions") or []
+            if t.get("to") == "base_gate"} == {"seed_check"}
+
+
 def test_checkpoints_reject_into_neon_with_the_authors_notes():
     steps = _steps()
     assert steps["base_gate"]["checkpoint"] is True
@@ -171,6 +183,68 @@ def test_a_rejected_round_applies_only_the_latest_author_notes(ws, calls):
     assert result["source"] == "author"
 
 
+# ── the stamp: a base draft names the bundle it was written from ────────────
+
+def _manifest(ws, chapter, full):
+    p = ws / CFG / "probe" / "prior_chapters.json"
+    p.write_text(json.dumps({"chapter": chapter, "full_text": full}), encoding="utf-8")
+
+
+def _stamp_seed(ws, chapter, full, body="底稿正文。"):
+    stamp = neon.make_stamp({"chapter": chapter, "full_text": full})
+    (ws / CFG / "_seed" / "director_brief.md").write_text(f"{stamp}\n{body}\n", encoding="utf-8")
+
+
+def test_stamp_round_trips_and_is_stripped_from_the_draft():
+    full = {"10": "c" * 12, "6": "a" * 12, "7": "b" * 12}
+    stamp = neon.make_stamp({"chapter": 11, "full_text": full})
+    assert stamp.index("6:") < stamp.index("7:") < stamp.index("10:")
+    got, body = neon.split_stamp(f"\ufeff{stamp}\n底稿。\n")
+    assert got == {"chapter": 11, "full_text": full} and body == "底稿。"
+    assert neon.split_stamp(neon.make_stamp({"chapter": 1, "full_text": {}}) + "\nX") == (
+        {"chapter": 1, "full_text": {}}, "X")
+    assert neon.split_stamp("没有戳的底稿") == (None, "没有戳的底稿")
+
+
+def test_check_passes_a_draft_from_the_same_bundle_and_calls_nothing(ws, calls):
+    _manifest(ws, 3, {"1": "a" * 12, "2": "b" * 12})
+    _stamp_seed(ws, 3, {"1": "a" * 12, "2": "b" * 12})
+    res = neon.novel_neon(mode="check", workspace_root=str(ws), config_name=CFG,
+                          out_dir=str(ws / CFG / "seed_check"))
+    assert res["passed"] is True and res["chapter"] == 3 and res["full_text"] == ["1", "2"]
+    assert (ws / CFG / "seed_check" / "seed_check.json").is_file()
+    assert calls == []
+
+
+@pytest.mark.parametrize("stamp_chapter, stamp_full, match", [
+    (2, {"1": "a" * 12}, "底稿是第2章的，这次运行要写第3章"),          # a chapter was booked since
+    (3, {"1": "a" * 12, "2": "x" * 12}, "第2章在底稿生成后"),           # chapter 2 was edited since
+    (3, {"1": "a" * 12}, "第2章在底稿生成后"),                          # same number, missing chapter
+])
+def test_check_refuses_a_draft_from_another_bundle(ws, calls, stamp_chapter, stamp_full, match):
+    _manifest(ws, 3, {"1": "a" * 12, "2": "b" * 12})
+    _stamp_seed(ws, stamp_chapter, stamp_full)
+    with pytest.raises(ValueError, match=match):
+        neon.novel_neon(mode="check", workspace_root=str(ws), config_name=CFG,
+                        out_dir=str(ws / CFG / "seed_check"))
+    assert calls == []
+
+
+def test_check_refuses_an_unstamped_draft(ws, calls):
+    _manifest(ws, 1, {})
+    with pytest.raises(ValueError, match="章号戳"):
+        neon.novel_neon(mode="check", workspace_root=str(ws), config_name=CFG,
+                        out_dir=str(ws / CFG / "seed_check"))
+
+
+def test_neon_never_sees_the_stamp(ws, calls):
+    _stamp_seed(ws, 2, {"1": "a" * 12}, body="底稿：他读了那份名单。")
+    calls.reply = CHAPTER
+    _run(ws, "write")
+    prompt = calls[0]["user"]
+    assert "底稿：他读了那份名单。" in prompt and "novel_base" not in prompt
+
+
 def test_missing_inputs_fail_loudly(tmp_path, calls):
     with pytest.raises(ValueError, match="probe bundle"):
         neon.novel_neon(mode="write", workspace_root=str(tmp_path), config_name=CFG,
@@ -213,12 +287,66 @@ def test_base_draft_prompt_is_the_task_then_the_probe_bundle_then_the_intent(tmp
     from tests.unit.test_novel_tools import _seed
     repo = tmp_path / "novel"
     _seed(repo)
-    prompt, chapter = _script().build_prompt(repo, "本章意图：定位园区。")
+    prompt, manifest = _script().build_prompt(repo, "本章意图：定位园区。")
     task = (ROOT / "templates" / "novel_base_draft.md").read_text(encoding="utf-8").strip()
     assert prompt.startswith(task)
     assert prompt.index("# 材料") < prompt.index("林凡") < prompt.index("# 导演对本章的意图")
     assert prompt.rstrip().endswith("本章意图：定位园区。")
-    assert chapter == 1
+    assert manifest == {"chapter": 1, "full_text": {}}
+
+
+def _book(repo, n, text=None):
+    d = repo / "novel" / "chapters" / f"ch{n:04d}"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "prose.md").write_text(text or f"# 第{n}章\n\n第{n}章正文。\n", encoding="utf-8")
+
+
+def test_probe_fingerprints_exactly_the_chapters_it_injects_in_full(tmp_path):
+    """The stamp is only as good as the manifest: it must name the chapters
+    whose full text is in the bundle (the last five), not more, not fewer."""
+    import re
+    from tests.unit.test_novel_tools import _seed
+    from aitelier.tools.state_probe.impl import state_probe
+    repo = tmp_path / "novel"
+    _seed(repo)
+    for n in range(1, 8):
+        _book(repo, n)
+    out = tmp_path / "probe"
+    state_probe(project_root=str(repo), out_dir=str(out))
+    manifest = json.loads((out / "prior_chapters.json").read_text(encoding="utf-8"))
+    bundle = (out / "novel_context.md").read_text(encoding="utf-8")
+    injected = re.findall(r"(?m)^### 第(\d+)章全文$", bundle)
+    assert manifest["chapter"] == 8
+    assert sorted(manifest["full_text"], key=int) == injected == ["3", "4", "5", "6", "7"]
+
+
+def test_a_stamped_draft_goes_stale_when_a_chapter_is_booked_or_edited(tmp_path):
+    """End to end through the real probe: the draft the script stamps passes the
+    run's check on the same repo, and fails once the repo moves on."""
+    from tests.unit.test_novel_tools import _seed
+    from aitelier.tools.state_probe.impl import state_probe
+    repo = tmp_path / "novel"
+    _seed(repo)
+    for n in (1, 2):
+        _book(repo, n)
+    _, manifest = _script().build_prompt(repo, "")
+    seed = _script().stamped("底稿。", manifest)
+
+    def run_check():
+        ws = tmp_path / "ws"
+        state_probe(project_root=str(repo), out_dir=str(ws / CFG / "probe"))
+        (ws / CFG / "_seed").mkdir(parents=True, exist_ok=True)
+        (ws / CFG / "_seed" / "director_brief.md").write_text(seed, encoding="utf-8")
+        return neon.novel_neon(mode="check", workspace_root=str(ws), config_name=CFG,
+                               out_dir=str(ws / CFG / "seed_check"))
+
+    assert run_check()["chapter"] == 3
+    _book(repo, 2, "# 第2章\n\n改过的第2章。\n")
+    with pytest.raises(ValueError, match="第2章在底稿生成后"):
+        run_check()
+    _book(repo, 3)
+    with pytest.raises(ValueError, match="底稿是第3章的，这次运行要写第4章"):
+        run_check()
 
 
 def test_base_draft_seed_cap_matches_the_pipeline():

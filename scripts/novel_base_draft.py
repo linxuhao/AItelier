@@ -6,17 +6,23 @@ codex CLI and its login, which the AItelier container does not have and
 should not get. It assembles the same context the pipeline's probe step will
 give Neon (state_probe over the novel repo), adds the director's intent for
 the chapter, and asks Astra for the base draft: what happens in the chapter
-and how the protagonist knows it. No tools, read-only sandbox, empty working
-directory, so the model sees only what is in the prompt.
+and how the characters know and manage it. No tools, read-only sandbox, empty
+working directory, so the model sees only what is in the prompt.
+
+The draft's first line is a stamp of the bundle it was written from: the
+chapter number and a fingerprint of each earlier chapter the bundle carried in
+full. The run's seed_check step compares it with the run's own probe and stops
+when they differ, so a draft made before another chapter was booked or edited
+cannot be written up as the wrong chapter.
 
 usage:
   scripts/novel_base_draft.py --repo NOVEL_REPO --out base.md [--intent FILE]
                               [--model gpt-6.3-astra] [--effort high] [--dry-run]
 
 The output is the run's seed: launch novel_chapter_neon with it as seed_text
-(at most 2000 characters; the script refuses a longer draft rather than cut
-it). --dry-run writes the assembled prompt next to --out and calls nothing.
-Prints JSON: {out, chars, sha256, chapter, seconds}.
+(at most 2000 characters, stamp included; the script refuses a longer draft
+rather than cut it). Pass the file as it is, stamp and all. --dry-run writes the assembled prompt next to --out and calls nothing.
+Prints JSON: {out, chars, sha256, chapter, prior, seconds}.
 """
 import argparse
 import hashlib
@@ -32,17 +38,25 @@ ROOT = Path(__file__).resolve().parents[1]
 SEED_MAX_CHARS = 2000   # configs/novel_chapter_neon.yaml x-aitelier.seed_max_chars
 
 
-def build_prompt(repo: Path, intent: str) -> tuple[str, int]:
+def build_prompt(repo: Path, intent: str) -> tuple[str, dict]:
+    """(prompt, manifest): the manifest is state_probe's prior_chapters.json,
+    the chapter number and the full-text chapters the bundle carried."""
     sys.path.insert(0, str(ROOT))
     from aitelier.tools.state_probe.impl import state_probe
     with tempfile.TemporaryDirectory() as tmp:
-        probe = state_probe(project_root=str(repo), out_dir=tmp)
+        state_probe(project_root=str(repo), out_dir=tmp)
         bundle = (Path(tmp) / "novel_context.md").read_text(encoding="utf-8")
+        manifest = json.loads((Path(tmp) / "prior_chapters.json").read_text(encoding="utf-8"))
     task = (ROOT / "templates" / "novel_base_draft.md").read_text(encoding="utf-8").strip()
     parts = [task, "# 材料\n\n" + bundle.strip()]
     if intent.strip():
         parts.append("# 导演对本章的意图\n\n" + intent.strip())
-    return "\n\n".join(parts) + "\n", int(probe["next_chapter"])
+    return "\n\n".join(parts) + "\n", manifest
+
+
+def stamped(text: str, manifest: dict) -> str:
+    from aitelier.tools.novel_neon.impl import make_stamp
+    return make_stamp(manifest) + "\n" + text.strip() + "\n"
 
 
 def main() -> int:
@@ -57,7 +71,8 @@ def main() -> int:
 
     out = Path(a.out).resolve()
     intent = Path(a.intent).read_text(encoding="utf-8") if a.intent else ""
-    prompt, chapter = build_prompt(Path(a.repo).resolve(), intent)
+    prompt, manifest = build_prompt(Path(a.repo).resolve(), intent)
+    chapter = manifest["chapter"]
     if a.dry_run:
         p = out.with_suffix(".prompt.md")
         p.write_text(prompt, encoding="utf-8")
@@ -83,13 +98,15 @@ def main() -> int:
     if not text:
         print("codex returned an empty base draft", file=sys.stderr)
         return 1
-    out.write_text(text + "\n", encoding="utf-8")
-    report = {"out": str(out), "chars": len(text),
-              "sha256": hashlib.sha256((text + "\n").encode()).hexdigest(),
-              "chapter": chapter, "seconds": round(time.time() - t0, 1)}
+    seed = stamped(text, manifest)
+    out.write_text(seed, encoding="utf-8")
+    report = {"out": str(out), "chars": len(seed),
+              "sha256": hashlib.sha256(seed.encode()).hexdigest(),
+              "chapter": chapter, "prior": sorted(manifest["full_text"], key=int),
+              "seconds": round(time.time() - t0, 1)}
     print(json.dumps(report, ensure_ascii=False))
-    if len(text) > SEED_MAX_CHARS:
-        print(f"base draft is {len(text)} chars, over the {SEED_MAX_CHARS}-char seed cap: "
+    if len(seed) > SEED_MAX_CHARS:
+        print(f"base draft is {len(seed)} chars with its stamp, over the {SEED_MAX_CHARS}-char seed cap: "
               "trim it or rerun", file=sys.stderr)
         return 3
     return 0

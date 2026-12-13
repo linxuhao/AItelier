@@ -4,7 +4,8 @@
 # scripts/novel_base_draft.py 调 codex 上的 Astra），作为本 run 的 seed；
 # 流水线只让 Neon 写正文、便宜模型查因果、Neon 修补有问题的段落。
 #
-#   probe(tool) → base_gate(CP#1 人批底稿；reject+意见 = 按意见写，不重写底稿)
+#   probe(tool) → seed_check(tool：底稿首行章号戳对不上本次 probe 就停)
+#   → base_gate(CP#1 人批底稿；reject+意见 = 按意见写，不重写底稿)
 #   → write(tool：Neon 一次写整章)
 #   → causal(Red 只查因果，≤5 条，不改稿)
 #   → revise(tool：Neon 一次只换有问题的段落；没问题就原样过，不调用)
@@ -26,12 +27,14 @@ x-aitelier:
   output_step: "finalize"
   input_hint: >-
     对已运行过 novel_init 的项目写下一章，章号由 probe 自动计算。seed_text 必填：本章的
-    因果底稿（最多 2000 字），写这一章里实际发生了什么、主角凭什么知道、为什么必然如此；
-    不是分场、不是措辞。用 scripts/novel_base_draft.py 生成（宿主机 codex 上的 Astra）。
+    因果底稿（最多 2000 字），写这一章里实际发生了什么、人物凭什么知道、凭什么做到、为什么必然如此；
+    不是分场、不是措辞。用 scripts/novel_base_draft.py 生成（宿主机 codex 上的 Astra），
+    原样传入：首行的章号戳不对（别的章、或生成后又有章入册或被改）运行会在审底稿前停下。
     run_pipeline 用 against_project 指向小说仓库，checkpoints=ask：CP#1 批底稿，
     CP#2 批终稿与记账分录。正文模型是 model_routes.json 里的 neon。
   labels:
     probe: "上下文装配"
+    seed_check: "底稿章号核对"
     base_gate: "底稿确认"
     write: "正文 (Neon)"
     causal: "因果检查 (Red)"
@@ -57,6 +60,17 @@ steps:
     step_type: "tool"
     tool_name: "state_probe"
     tool_params:
+      out_dir: "$STEP_DIR"
+    transitions:
+      - to: "seed_check"
+
+  # 底稿在流水线外按当时的仓库生成，首行盖了章号和前文指纹。生成之后若有章入册、
+  # 被改，或底稿本来就是别的章的，这里直接停，不让作者白审、不让 Neon 白写。
+  - id: "seed_check"
+    step_type: "tool"
+    tool_name: "novel_neon"
+    tool_params:
+      mode: "check"
       out_dir: "$STEP_DIR"
     transitions:
       - to: "base_gate"

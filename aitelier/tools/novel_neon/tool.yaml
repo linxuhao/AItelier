@@ -2,7 +2,11 @@ name: novel_neon
 description: >
   The prose writer of novel_chapter_neon, as a TOOL step so each chapter pass
   costs exactly one model call (an agent step re-sends the whole context every
-  turn; the writer took 4-18 turns per draft in novel_chapter). mode=write: one
+  turn; the writer took 4-18 turns per draft in novel_chapter). mode=check: no
+  call; refuses a base draft whose first-line stamp (chapter number + a
+  fingerprint of each earlier chapter it saw in full) differs from this run's
+  probe, so a draft for another chapter or older text never reaches Neon.
+  mode=write: one
   call writes the whole chapter from the probe bundle + the base draft (the
   run's seed) + the author's CP#1 notes, into chapter_draft.md. mode=revise:
   one call returns only the paragraphs to change, for the causal checker's
@@ -12,7 +16,7 @@ description: >
 parameters:
   mode:
     type: string
-    description: "write | revise"
+    description: "check | write | revise"
     required: true
   model:
     type: string

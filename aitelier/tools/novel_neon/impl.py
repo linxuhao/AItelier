@@ -8,8 +8,16 @@ exactly one call; a revise with nothing to fix is zero.
 Both modes send the same system prompt and put the probe bundle first, so the
 second call can hit the provider's prefix cache.
 
+mode=check makes no call. The base draft is written outside the run, from a
+probe bundle of its own, and its first line is a stamp of that bundle: the
+chapter number and a fingerprint of each earlier chapter it saw in full. check
+compares the stamp with this run's probe and stops the run before CP#1 when
+they differ: a draft for another chapter, or one written before a chapter was
+booked or edited, would put the wrong chapters under Neon.
+
 Inputs, all from sibling step dirs under <ws>/<config>/:
   probe/novel_context.md   the bible + earlier chapters (required)
+  probe/prior_chapters.json  the chapter number + full-text fingerprints (check)
   _seed/director_brief.md  the base draft: what happens and why (required)
   _feedback/write.md       author notes on the base draft from CP#1
   write/chapter_draft.md   the draft (revise)
@@ -31,6 +39,42 @@ def _read(p: Path, what: str) -> str:
     if not p.is_file() or not p.read_text(encoding="utf-8").strip():
         raise ValueError(f"novel_neon: {what} missing or empty at {p}")
     return p.read_text(encoding="utf-8").strip()
+
+
+_STAMP_RE = re.compile(r"\A<!--\s*novel_base\s+chapter=(\d+)\s+prior=(\S+)\s*-->[ \t]*\n?")
+
+
+def make_stamp(manifest: dict) -> str:
+    """The first line of a base draft: which bundle it was written from."""
+    prior = ",".join(f"{k}:{v}" for k, v in sorted(
+        manifest["full_text"].items(), key=lambda kv: int(kv[0]))) or "-"
+    return f"<!-- novel_base chapter={int(manifest['chapter'])} prior={prior} -->"
+
+
+def split_stamp(seed: str) -> tuple[dict | None, str]:
+    """(the stamped manifest or None, the draft without its stamp)."""
+    seed = seed.lstrip("\ufeff \t\r\n")
+    m = _STAMP_RE.match(seed)
+    if not m:
+        return None, seed.strip()
+    prior = {} if m.group(2) == "-" else dict(
+        part.split(":", 1) for part in m.group(2).split(","))
+    return {"chapter": int(m.group(1)), "full_text": prior}, seed[m.end():].strip()
+
+
+def check_seed(stamped: dict | None, probed: dict) -> None:
+    fix = "用 scripts/novel_base_draft.py 对当前小说仓库重新生成底稿，再启动这次运行。"
+    if stamped is None:
+        raise ValueError("novel_neon: 底稿首行没有 novel_base 章号戳，无法确认它是按哪一章、"
+                         "哪几章前文写的。" + fix)
+    if stamped["chapter"] != probed["chapter"]:
+        raise ValueError(f"novel_neon: 底稿是第{stamped['chapter']}章的，这次运行要写第"
+                         f"{probed['chapter']}章。" + fix)
+    if stamped["full_text"] != probed["full_text"]:
+        a, b = stamped["full_text"], probed["full_text"]
+        diff = sorted({k for k in a.keys() | b.keys() if a.get(k) != b.get(k)}, key=int)
+        raise ValueError(f"novel_neon: 底稿依据的前文和这次运行的前文不一致（第{'、'.join(diff)}"
+                         f"章在底稿生成后有增、删或改）。" + fix)
 
 
 def _template(name: str) -> str:
@@ -96,7 +140,15 @@ def novel_neon(*, mode: str, model: str = "neon", workspace_root: str = "",
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     bundle = _read(base / "probe" / "novel_context.md", "probe bundle")
-    seed = _read(base / "_seed" / "director_brief.md", "base draft (seed)")
+    stamped, seed = split_stamp(_read(base / "_seed" / "director_brief.md", "base draft (seed)"))
+    if mode == "check":
+        probed = json.loads(_read(base / "probe" / "prior_chapters.json", "probe chapter manifest"))
+        check_seed(stamped, probed)
+        result = {"passed": True, "chapter": probed["chapter"],
+                  "full_text": sorted(probed["full_text"], key=int)}
+        (out / "seed_check.json").write_text(json.dumps(result, ensure_ascii=False, indent=1),
+                                             encoding="utf-8")
+        return result
     head = f"{bundle}\n\n# 本章底稿（这一章里实际发生的事）\n\n{seed}\n\n"
 
     if mode == "write":
@@ -114,7 +166,7 @@ def novel_neon(*, mode: str, model: str = "neon", workspace_root: str = "",
         return {"written": "chapter_draft.md", "chars": len(text), **meta}
 
     if mode != "revise":
-        raise ValueError(f"novel_neon: unknown mode {mode!r} (write | revise)")
+        raise ValueError(f"novel_neon: unknown mode {mode!r} (check | write | revise)")
 
     previous = base / "revise" / "chapter_final.md"
     if previous.is_file():

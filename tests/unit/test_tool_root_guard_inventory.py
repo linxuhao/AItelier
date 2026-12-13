@@ -46,6 +46,7 @@ TOOLS_DIR = Path(__file__).resolve().parents[2] / "aitelier" / "tools"
 GUARDED = {
     "apply_state",              # raises unless BOTH roots are absolute
     "ledger_query",             # raises unless the root is absolute
+    "novel_neon",               # raises unless workspace_root and out_dir are absolute
     "candidate_integrity",      # refuses relative project and artifact roots
     "closeout_gate",            # refuses a non-absolute project_root (depth: deep)
     "completed_cards",          # _project_id: relative_to() outside the workspaces

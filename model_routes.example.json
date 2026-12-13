@@ -173,6 +173,18 @@
   "novel_alt": [
     "ark/glm-5.3"
   ],
+  "_neon_note": [
+    "`neon` is the prose writer of novel_chapter_neon, called by the novel_neon",
+    "tool (one call per pass), not by an agent role, so its key is never",
+    "required at startup. `service_tier` is a per-endpoint request option:",
+    "Gemini's flex tier is half price for slower, best-effort serving."
+  ],
+  "neon": {
+    "rotate": ["gemini/gemini-4-neon"],
+    "fallback": [],
+    "effort": {"gemini/gemini-4-neon": "medium"},
+    "service_tier": {"gemini/gemini-4-neon": "flex"}
+  },
   "_vision_note": [
     "ONE judge. The hosted candidates were removed 2026-08-26, measured:",
     "neither ever finished a run — two attempts, both blind (4 of 47 scenarios,",
@@ -231,7 +243,8 @@
     "qwen/glm-5.2": ["text"],
     "deepseek/deepseek-v4-pro": ["text"],
     "qwen/qwen3.8-max": ["text"],
-    "ark/deepseek-v4-pro": ["text"]
+    "ark/deepseek-v4-pro": ["text"],
+    "gemini/gemini-4-neon": ["text"]
   },
   "driver": [
     "opencodego/deepseek-v4.1-flash",

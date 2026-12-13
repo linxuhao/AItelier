@@ -1,0 +1,13 @@
+# agent_configs/novel_chapter_neon.yaml — novel_chapter_neon 的专有角色。
+# 写正文与修补不是角色而是 novel_neon 工具（每轮一次调用）；记账两步沿用
+# novel_chapter 的 novel_finalizer / novel_finalize_reviewer。
+
+novel_causal_checker:
+  # 只查因果、不改稿：生成者是 neon，检查者走另一条路由。
+  model: "novel_alt"
+  template: "novel_causal_check.md"
+  tools: []
+  native_tool_calling: true
+  fallback_to_json_mode: true
+  thinking:
+    enable: true

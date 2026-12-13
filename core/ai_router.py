@@ -2017,6 +2017,15 @@ class AIGateway:
             per_endpoint = None
         return per_endpoint or effort
 
+    def _binding_service_tier(self) -> str | None:
+        """The route table's service tier for the bound endpoint, or None."""
+        from core.model_routes import get_routes
+        try:
+            return get_routes(self._routes_path).service_tier_for(
+                self.internal_model or "", self.active_model or "")
+        except (RuntimeError, OSError, ValueError):
+            return None
+
     def _binding_max_output(self) -> int:
         """The output cap for the bound endpoint: the caller's, or the route
         table's `max_output` for this endpoint when that is larger. Read at
@@ -2058,12 +2067,15 @@ class AIGateway:
         if (self.litellm_model or "").startswith("deepseek/") and _carries_image(kwargs.get("messages")):
             kwargs["model"] = "openai/" + self.litellm_model.split("/", 1)[1]
         for k in ("api_base", "api_key", "cache_control_injection_points",
-                  "reasoning_effort", "extra_body", "thinking"):
+                  "reasoning_effort", "extra_body", "thinking", "service_tier"):
             kwargs.pop(k, None)
         if self.api_base:
             kwargs["api_base"] = self.api_base
         if self.api_key:
             kwargs["api_key"] = self.api_key
+        tier = self._binding_service_tier()
+        if tier:
+            kwargs["service_tier"] = tier
 
         # Phase 5: explicit-cache providers (Anthropic family) need a
         # cache_control breakpoint to cache the prefix; auto-cachers
@@ -2108,6 +2120,21 @@ class AIGateway:
             # 400, the drop-and-retry survived that turn, and the very next turn
             # rebuilt the key from this branch and was refused again, for the
             # rest of the session.
+            return self._without_refused_params(kwargs)
+
+        # Native Gemini: litellm turns a top-level `reasoning_effort` into
+        # generationConfig.thinkingConfig.thinkingLevel and `service_tier` into
+        # the body's serviceTier (measured 2026-12-13 on gemini-4-neon with
+        # litellm 1.105.7: "medium" + "flex" arrive as thinkingLevel=medium and
+        # serviceTier=flex). The extra_body form used below would be forwarded
+        # as unknown body fields. Thinking cannot be switched off on this
+        # family, so a role without thinking sends no thinking key at all.
+        if (self.litellm_model or "").startswith("gemini/"):
+            if self.enable_thinking:
+                kwargs.pop("temperature", None)
+                effort = self._binding_effort()
+                if effort:
+                    kwargs["reasoning_effort"] = effort
             return self._without_refused_params(kwargs)
 
         # A disabled-thinking failover away from 5.5 restores the configured

@@ -12,7 +12,7 @@ import yaml
 from skillflow.graph import PipelineGraph, GraphResolver
 
 ROOT = Path(__file__).resolve().parents[2]
-CONFIGS = ["novel_init.yaml", "novel_chapter.yaml"]
+CONFIGS = ["novel_init.yaml", "novel_chapter.yaml", "novel_chapter_neon.yaml"]
 
 
 def _load_agent_roles() -> dict:

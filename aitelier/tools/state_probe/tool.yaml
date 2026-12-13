@@ -19,7 +19,7 @@ parameters:
     required: false
   out_dir:
     type: string
-    description: "This step's output dir (set to $STEP_DIR) — receives probe.json + novel_context.md"
+    description: "This step's output dir (set to $STEP_DIR) — receives probe.json + novel_context.md + prior_chapters.json (chapter number + full-text chapter fingerprints)"
     required: false
   recent_summaries:
     type: integer

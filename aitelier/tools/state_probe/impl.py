@@ -13,6 +13,7 @@ Two jobs, both deterministic:
    job, and scaling to a huge cast is a future RAG concern, not this tool's.
 """
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -306,4 +307,19 @@ def state_probe(*, project_root: str = "", workspace_root: str = "",
         (out / "novel_context.md").write_text("\n".join(parts), encoding="utf-8")
         (out / "probe.json").write_text(
             json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        (out / "prior_chapters.json").write_text(
+            json.dumps(prior_chapters(base, n, full), ensure_ascii=False, indent=2),
+            encoding="utf-8")
     return result
+
+
+def prior_chapters(base, chapter: int, full: list[int]) -> dict:
+    """Which chapter this bundle is for, and a fingerprint of each earlier
+    chapter it carries in full. Something written from one bundle (a base draft
+    made outside the run) can be checked against another: a different chapter
+    number, or a full-text chapter that was added or edited since, means the
+    two bundles do not describe the same book."""
+    return {"chapter": chapter,
+            "full_text": {str(m): hashlib.sha256(
+                (ns.chapter_dir(base, m) / "prose.md").read_bytes()).hexdigest()[:12]
+                for m in full}}

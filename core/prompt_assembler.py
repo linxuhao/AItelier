@@ -1029,6 +1029,11 @@ class PromptAssembler:
             from core.review_input_bundle import MAX_ITEM_BYTES
             if len(content.encode("utf-8")) <= MAX_ITEM_BYTES:
                 return content
+        # An entry whose producer enforces its own size contract (and fails
+        # loudly past it) is passed through whole: see core/context_bounds.py.
+        from core.context_bounds import is_bounded_upstream
+        if is_bounded_upstream(content):
+            return content
         lines = content.splitlines()
         if len(lines) <= MAX_CONTEXT_LINES:
             return content

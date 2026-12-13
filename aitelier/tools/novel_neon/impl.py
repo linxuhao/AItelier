@@ -90,6 +90,8 @@ def novel_neon(*, mode: str, model: str = "neon", workspace_root: str = "",
                config_name: str = "", out_dir: str = "", **kwargs) -> dict:
     if not (workspace_root and config_name and out_dir):
         raise ValueError("novel_neon: workspace_root/config_name/out_dir not injected")
+    if not (Path(workspace_root).is_absolute() and Path(out_dir).is_absolute()):
+        raise ValueError("novel_neon: workspace_root and out_dir must be absolute")
     base = Path(workspace_root) / config_name
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)

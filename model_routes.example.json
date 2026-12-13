@@ -243,7 +243,8 @@
     "qwen/glm-5.2": ["text"],
     "deepseek/deepseek-v4-pro": ["text"],
     "qwen/qwen3.8-max": ["text"],
-    "ark/deepseek-v4-pro": ["text"]
+    "ark/deepseek-v4-pro": ["text"],
+    "gemini/gemini-4-neon": ["text"]
   },
   "driver": [
     "opencodego/deepseek-v4.1-flash",

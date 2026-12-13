@@ -177,6 +177,13 @@ def test_missing_inputs_fail_loudly(tmp_path, calls):
                         out_dir=str(tmp_path / "o"))
 
 
+def test_a_relative_root_is_refused_before_anything_is_read(calls):
+    with pytest.raises(ValueError, match="absolute"):
+        neon.novel_neon(mode="write", workspace_root="ws", config_name=CFG,
+                        out_dir="/tmp/o")
+    assert calls == []
+
+
 # ── apply_state reads the neon graph's own step dirs ─────────────────────────
 
 def test_apply_state_looks_in_the_graph_it_was_called_from(tmp_path):

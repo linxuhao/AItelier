@@ -43,7 +43,7 @@
       "versions": [
         {
           "version": "0.1.8",
-          "publishTimestamp": 0,
+          "publishTimestamp": 1797263126,
           "source": { "type": "npm" },
           "engines": { "dsh": ">=0.3.0-rc.2 <0.4.0-0" }
         },

@@ -93,6 +93,7 @@ export const SHIPPED = [
   join('lib', 'media-tools.mjs'),
   join('lib', 'calc-tool.mjs'),
   join('lib', 'steward-prompt.mjs'),
+  join('lib', 'subagent-cwd.mjs'),
   join('media-gc.mjs'),
   join('media-types.json'),
   join('pdf_read.py'),

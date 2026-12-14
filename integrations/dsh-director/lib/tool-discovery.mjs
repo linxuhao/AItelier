@@ -1,5 +1,6 @@
 /** Keep MCP schemas in the registry, outside ordinary model requests. */
 import { roleOf } from './roles.mjs';
+import { installSubagentCwd } from './subagent-cwd.mjs';
 
 const metaTools = new Set(['search_tools', 'call_tool', 'run_code']);
 
@@ -94,9 +95,11 @@ export const defaultDiscoveryTexts = Object.freeze({
  *  query that is exactly `basics:<id>` of a set row answers those names that are in this turn's
  *  catalog, in route order, unscored and not cut by limit (at most BASICS_MAX); any other query
  *  is searched as before. The request's tool list, the guards and the catalog are unchanged. */
+/** Key of an agent's own listing of every tool it can reach, not only those it is shown: agent[ALL_TOOLS](). */
+export const ALL_TOOLS = Symbol.for('dsh-director.tools.all');
 export const BASICS_QUERY = /^basics:([a-z_]{1,32})$/;
 export const BASICS_MAX = 8;
-export function installToolDiscovery(ctx, { defineTool, HarnessError, rootSession, rootRole = 'director', roles, texts = {}, catalog, pinned, runTool }) {
+export function installToolDiscovery(ctx, { defineTool, HarnessError, NativeToolRegistry, projectToolSchema, rootSession, rootRole = 'director', roles, texts = {}, catalog, pinned, runTool }) {
   const wording = { ...defaultDiscoveryTexts, ...Object.fromEntries(Object.entries(texts).filter(([, v]) => v !== undefined)) };
   const roleFor = sessionId => roles[roleOf(sessionId, rootSession, rootRole)];
   const hostCatalog = roles[rootRole]?.catalog === 'host';
@@ -118,25 +121,38 @@ export function installToolDiscovery(ctx, { defineTool, HarnessError, rootSessio
     const role = roleFor(sessionId);
     return presentTools(tools, role).filter(t => !(role.catalog && !catalog && metaTools.has(t.name)));
   };
-  // DSH 0.2.2: the model's tool list is what the agent scope's executor describes (the
-  // system-prompt/assemble waterfall no longer carries tools). Each agent gets an executor
-  // that describes its role's tools and leaves running every call to the deployment's own.
+  // DSH 0.3.0: the model's tool list is what the agent's root registry lists (getAll, captured
+  // per model step; the assembly's tools are those entries, not a waterfall value). Each agent
+  // gets a native root that lists only its role's tools and still resolves every name (get): a
+  // hidden tool is not offered to the model and a direct call of it fails as an unknown tool,
+  // but call_tool's nested call (lib/nested-call.mjs, which resolves through get) reaches it,
+  // behind the guards. `all(scope)` is the unfiltered list (search_tools, toolsOf).
+  const withCwd = installSubagentCwd(ctx);
+  class PresentingRoot extends NativeToolRegistry {
+    constructor(sessionId) { super('the role root'); this.sessionId = sessionId; }
+    get(name, scope) { return withCwd(super.get(name, scope)); }
+    all(scope) { return super.getAll(scope).map(withCwd); }
+    getAll(scope) { return shown(this.all(scope), this.sessionId); }
+  }
+  const rootsByAgent = new WeakMap();
   ctx.on('agent/created', ({ agent }) => {
-    const base = () => ctx.tools.selectExecutor();
-    agent.ctx.tools.setExecutor({
-      describe: definitions => {
-        const description = base().describe(definitions);
-        return { ...description, schemas: shown(description.schemas, agent.session.id) };
-      },
-      execute: input => base().execute(input),
-    });
+    const root = new PresentingRoot(agent.session.id);
+    rootsByAgent.set(agent, root);
+    Object.defineProperty(agent, ALL_TOOLS, { value: () => root.all(agent), configurable: true });
+    agent.ctx.tools.setRoot(root);
   });
+  // Every tool a scope can reach (not only those it is shown); unscoped: the deployment's.
+  const toolsOf = scope => {
+    const root = scope ? rootsByAgent.get(scope) : undefined;
+    return root ? root.all(scope) : ctx.tools.getAll(scope);
+  };
+  const schemasOf = scope => toolsOf(scope).map(tool => projectToolSchema(tool));
   ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
     const assembly = await next();
-    // DSH assembles with { agent, scope: agent }; the scope alone also names the caller.
+    // DSH assembles with { agent, scope: agent, toolStep }; the scope alone also names the caller.
     const caller = context?.agent ?? context?.scope;
     const role = roleFor(caller?.session?.id);
-    const names = shown(ctx.tools.definitions(caller, context?.toolSet), caller?.session?.id).map(t => t.name);
+    const names = (context?.toolStep?.declarations ?? shown(toolsOf(caller), caller?.session?.id)).map(t => t.name);
     return { ...assembly, sections: presentSections(assembly.sections, role, wording.sectionName, names) };
   });
   ctx.systemPrompt.section({ name: wording.sectionName, order: 3090, interpolate: false, text: wording.section });
@@ -147,7 +163,7 @@ export function installToolDiscovery(ctx, { defineTool, HarnessError, rootSessio
     isConcurrencySafe: () => true,
     async execute({ query, limit }, exec) {
       const session = exec.agent?.session?.id;
-      const schemas = ctx.tools.schemas(exec.agent);
+      const schemas = schemasOf(exec.agent);
       if (!roleFor(session).catalog) return searchTools(schemas, query, limit);
       // A host-catalog role finds only this turn's catalog: never an unlisted native tool,
       // another connection, or a connection this conversation may not use.
@@ -164,7 +180,7 @@ export function installToolDiscovery(ctx, { defineTool, HarnessError, rootSessio
   }));
   const outcomes = new Map();
   ctx.tools.register(defineTool({ name: 'call_tool',
-    description: 'Invoke an available tool by its exact name and JSON arguments, including deferred MCP tools found with search_tools. Uses your own agent identity and the original validation, permissions, cancellation and result handling. A known name can be called directly. Cannot target search_tools, call_tool or run_code.',
+    description: 'Invoke an available tool by its exact name and JSON arguments, including deferred MCP tools found with search_tools. Uses your own agent identity and the original validation, permissions, cancellation and result handling. A tool in your tool list can also be called directly; a found tool that is not in your list only through call_tool. Cannot target search_tools, call_tool or run_code.',
     parameters: { name: { type: 'string', required: true }, arguments: { type: 'object', additionalProperties: true, required: true } },
     output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
     async execute({ name, arguments: args }, exec) {
@@ -186,4 +202,5 @@ export function installToolDiscovery(ctx, { defineTool, HarnessError, rootSessio
     projectContent(exec) { return outcomes.get(exec.token)?.content; },
     finalizeContent(exec) { outcomes.delete(exec.token); },
   }));
+  return { toolsOf, schemasOf };
 }

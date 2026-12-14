@@ -25,11 +25,10 @@ const effective = aitelierRoles(loadRoles());
  *  step admits while the session's Team mode is off (the default; only DSH's web UI turns it on). Host mode has no
  *  project_work; workspace mode adds it for both roles. A lost MCP handshake or plugin
  *  shrinks these sets and reds here even when the presented lists still match. */
-const shared = ['bash', 'call_tool', 'create_goal', 'edit', 'get_goal', 'glob', 'grep', 'job_kill', 'job_list',
+const shared = ['apply_patch', 'bash', 'call_tool', 'create_goal', 'edit', 'get_goal', 'glob', 'grep', 'job_kill', 'job_list',
   'job_output', 'list_agents', 'list_mcp_resource_templates', 'list_mcp_resources', 'mcp__aitelier__list_pipelines',
   'mcp__aitelier__state_graph_write', 'read', 'read_image', 'read_mcp_resource', 'search_tools', 'send_message', 'skill', 'subagent',
-  'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update',
-  'todo_begin', 'todo_done', 'todo_report', 'todo_status', 'update_goal', 'wait_agent', 'web_fetch', 'web_search', 'working_directory', 'write'];
+  'todo_begin', 'todo_done', 'todo_report', 'todo_status', 'update_goal', 'wait_agent', 'web_fetch', 'write'];
 const hostRegistered = {
   director: [...shared, 'ask_owner', 'close_question', 'grep_chat_history', 'idle_dormant', 'media_call', 'send_user_message', 'state_read', 'todo_batch_plan', 'todo_batch_status',
     'todo_finish', 'todo_plan', 'todo_rebind', 'todo_templates', 'watch_process'].sort(),

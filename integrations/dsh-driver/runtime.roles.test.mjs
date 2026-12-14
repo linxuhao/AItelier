@@ -51,10 +51,11 @@ test('real pinned DSH: the role split holds, and a roles.json change between boo
     if (/\.(mjs|md|json)$/.test(file) && !file.endsWith('.test.mjs') && file !== 'package-lock.json') await copyFile(join(here, file), join(plugin, file));
   // Since plugin step 4 each role prompt has a generic half (dsh-director) and AItelier's half (here).
   const director = join(directory, 'plugin', 'dsh-director');
-  const driverSkill = await readFile(join(director, 'director.md'), 'utf8');
-  const stateSkill = await readFile(join(plugin, 'state.md'), 'utf8');
-  const workerSkill = await readFile(join(director, 'worker.md'), 'utf8');
-  const workerStateSkill = await readFile(join(plugin, 'worker-state.md'), 'utf8');
+  // DSH 0.3.0 sends each prompt section without its trailing whitespace.
+  const driverSkill = (await readFile(join(director, 'director.md'), 'utf8')).trimEnd();
+  const stateSkill = (await readFile(join(plugin, 'state.md'), 'utf8')).trimEnd();
+  const workerSkill = (await readFile(join(director, 'worker.md'), 'utf8')).trimEnd();
+  const workerStateSkill = (await readFile(join(plugin, 'worker-state.md'), 'utf8')).trimEnd();
   const requests = [], activity = [], parked = new Set(), connectionReads = [];
   let output = '', proc;
   const server = createServer(async (req, res) => {

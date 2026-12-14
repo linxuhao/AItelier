@@ -30,6 +30,9 @@ export const name = 'fixture-memory-provider';
 export const inject = ['llm'];
 const post = (path, body) => fetch(process.env.MEM_TEST_URL + path, { method: 'POST', body: JSON.stringify(body) }).catch(() => {});
 const tool = (id, name, args) => ({ type: 'tool-call', id, name, arguments: JSON.stringify(args) });
+// The memory tools are not in a director's tool list (DSH 0.3.0 runs only listed tools directly):
+// it reaches them as the model does, through call_tool.
+const memory = (id, name, args) => tool(id, 'call_tool', { name, arguments: args });
 const lastVersion = text => [...text.matchAll(/Owner profile \(resident; version ([^;]+);/g)].at(-1)?.[1];
 export function apply(ctx) {
   const done = new Set(), boot = process.env.MEM_TEST_BOOT;
@@ -43,14 +46,14 @@ export function apply(ctx) {
       if (options.purpose === 'compaction') block = { type: 'text', text: 'Checkpoint: nothing in flight.' };
       else if (!options.tools?.length || options.sessionId !== 'mem-root') block = { type: 'text', text: 'Fixture session' };
       else if (boot === '1') block = (text.includes('wake.json') ? once('woken', () => ({ type: 'text', text: 'WOKEN1 ' + (text.includes('PROFILE_MARKER_V1') ? 'HAS_V1' : 'NO_V1') })) : undefined)
-        ?? once('p1', () => tool('p1', 'memory_profile_update', { text: 'PROFILE_MARKER_V1', expected_version: lastVersion(text), reason: 'boot 1' }))
-        ?? once('n1', () => tool('n1', 'memory_note', { text: 'NOTE_MARKER_42 the owner wants a ledger' }))
-        ?? once('s1', () => tool('s1', 'memory_search', { query: 'NOTE_MARKER_42' }))
+        ?? once('p1', () => memory('p1', 'memory_profile_update', { text: 'PROFILE_MARKER_V1', expected_version: lastVersion(text), reason: 'boot 1' }))
+        ?? once('n1', () => memory('n1', 'memory_note', { text: 'NOTE_MARKER_42 the owner wants a ledger' }))
+        ?? once('s1', () => memory('s1', 'memory_search', { query: 'NOTE_MARKER_42' }))
         ?? once('d1', () => tool('d1', 'idle_dormant', { reason: 'quiet', wake_after_minutes: 15 }))
         ?? { type: 'text', text: 'Director idle.' };
       else block = (text.includes('wake3.json') ? once('woken3', () => ({ type: 'text', text: 'WOKEN3 ' + (text.includes('PROFILE_MARKER_V2') ? 'HAS_V2' : 'NO_V2') })) : undefined)
-        ?? (text.includes('wake2.json') ? once('s2', () => tool('s2', 'memory_search', { query: 'NOTE_MARKER_42' })) : undefined)
-        ?? (done.has('s2') ? once('p2', () => tool('p2', 'memory_profile_update', { text: 'PROFILE_MARKER_V2', expected_version: lastVersion(text), reason: 'boot 2' })) : undefined)
+        ?? (text.includes('wake2.json') ? once('s2', () => memory('s2', 'memory_search', { query: 'NOTE_MARKER_42' })) : undefined)
+        ?? (done.has('s2') ? once('p2', () => memory('p2', 'memory_profile_update', { text: 'PROFILE_MARKER_V2', expected_version: lastVersion(text), reason: 'boot 2' })) : undefined)
         ?? (done.has('p2') ? once('d2', () => tool('d2', 'idle_dormant', { reason: 'quiet', wake_after_minutes: 15 })) : undefined)
         ?? { type: 'text', text: 'Director idle.' };
       yield { type: 'block-start', index: 0, blockType: block.type };

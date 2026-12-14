@@ -5,7 +5,9 @@
  *  { isError, value, content, error, additionalContexts, concludesTurn }).
  *  `ToolExecutionPipeline` is @deepseek-ai/dsh-tools/pipeline's, from the DSH that runs the plugin. */
 export function nestedToolCaller(ctx, ToolExecutionPipeline) {
-  const pipeline = new ToolExecutionPipeline(ctx);
+  // DSH 0.3.0: the pipeline's source resolves names. A nested call is not a model step's call, so
+  // it resolves through the caller's root (get, which also finds a tool the caller is not shown).
+  const pipeline = new ToolExecutionPipeline(ctx, { get: (name, scope) => ctx.tools.get(name, scope) });
   return async input => {
     const prepared = await pipeline.prepare(input);
     if (prepared.kind !== 'dispatch') return pipeline.complete(prepared.exec, prepared);

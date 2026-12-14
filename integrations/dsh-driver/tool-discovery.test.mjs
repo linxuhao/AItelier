@@ -46,7 +46,7 @@ import { DSH_PACKAGE, describeDeclinedToMeasure, resolveDshLibraries } from './d
 
 /** The install libraries these tests import; each one must come from the measured install. */
 const HARNESS_LIBRARIES = ['@deepseek-ai/cordis', '@deepseek-ai/dsh-system-prompt', '@deepseek-ai/dsh-tools',
-  '@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai/dsh-scope', '@deepseek-ai/dsh-llm'];
+  '@deepseek-ai/dsh-tool-registry-native', '@deepseek-ai/dsh-scope', '@deepseek-ai/dsh-llm'];
 
 const libraries = await resolveDshLibraries();
 
@@ -94,8 +94,9 @@ if (libraries.status === 'unmeasured') {
   const { Context } = await import(require.resolve('@deepseek-ai/cordis'));
   const { default: SystemPrompt } = await import(require.resolve('@deepseek-ai/dsh-system-prompt'));
   const { default: Tools, defineTool } = await import(require.resolve('@deepseek-ai/dsh-tools'));
-  const NativeExecutor = await import(require.resolve('@deepseek-ai/dsh-tool-executor-native'));
-  const { ToolExecutionPipeline } = await import(require.resolve('@deepseek-ai/dsh-tools/pipeline'));
+  const NativeRegistry = await import(require.resolve('@deepseek-ai/dsh-tool-registry-native'));
+  const { ToolExecutionPipeline, NativeToolRegistry } = await import(require.resolve('@deepseek-ai/dsh-tools/pipeline'));
+  const { projectToolSchema } = await import(require.resolve('@deepseek-ai/dsh-tools'));
   const { createScope } = await import(require.resolve('@deepseek-ai/dsh-scope'));
   const { HarnessError, createUserMessage } = await import(require.resolve('@deepseek-ai/dsh-llm'));
   const output = { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: 'rendered:' + JSON.stringify(value) }] };
@@ -114,12 +115,15 @@ if (libraries.status === 'unmeasured') {
 
   async function fixture(body, roles = effective, rootRole = undefined, options = {}) {
     const ctx = new Context();
+    // DSH 0.3.0: the system prompt keeps its section admissions in a session projection; these
+    // fake sessions have no log, so no committed state.
+    ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => undefined }) });
     const prompt = ctx.plugin(SystemPrompt); await prompt.await();
     const tools = ctx.plugin(Tools); await tools.await();
-    // The deployment's executor (dsh-base mounts this one); each agent's own wraps it.
-    const executor = ctx.plugin(NativeExecutor); await executor.await();
+    // The deployment's root registry (dsh-base mounts this one); each agent gets its own.
+    const executor = ctx.plugin(NativeRegistry); await executor.await();
     const runTool = nestedToolCaller(ctx, ToolExecutionPipeline);
-    installToolDiscovery(ctx, { defineTool, HarnessError, rootSession: 'root', roles, runTool, ...(rootRole ? { rootRole } : {}), ...options });
+    const discovery = installToolDiscovery(ctx, { defineTool, HarnessError, NativeToolRegistry, projectToolSchema, rootSession: 'root', roles, runTool, ...(rootRole ? { rootRole } : {}), ...options });
     let scopeOwner;
     const dependencies = ctx.inject(['tools', 'systemPrompt'], owner => { scopeOwner = owner; }); await dependencies.await();
     const scopes = [];
@@ -135,11 +139,11 @@ if (libraries.status === 'unmeasured') {
     const call = (name, args, subject, signal = new AbortController().signal) => runTool({
       name, arguments: args, agent: subject, signal, callId: 'discovery-test-' + ++sequence,
     });
-    try { await body({ ctx, agent, call }); }
+    try { await body({ ctx, agent, call, discovery }); }
     finally { for (const scope of scopes.reverse()) await scope.dispose(); await dependencies.dispose(); await executor.dispose(); await tools.dispose(); await prompt.dispose(); }
   }
 
-  test('real registry assembly hides MCP schemas, keeps native tools, and discovers live changes', () => fixture(async ({ctx, agent, call}) => {
+  test('real registry assembly hides MCP schemas, keeps native tools, and discovers live changes', () => fixture(async ({ctx, agent, call, discovery}) => {
     const root = agent('root');
     ctx.tools.register(defineTool({ name: 'bash', description: 'native shell', parameters: {}, output, async execute() { return 'native'; } }));
     for (let n = 0; n < 100; n++) ctx.tools.register(defineTool({ name: 'mcp__catalog__tool_' + n,
@@ -148,7 +152,7 @@ if (libraries.status === 'unmeasured') {
     }));
     const before = await ctx.systemPrompt.assemble({scope:root});
     assert.deepEqual(before.tools.map(t => t.name).sort(), ['bash', 'call_tool', 'search_tools']);
-    assert.ok(JSON.stringify(before.tools).length < JSON.stringify(ctx.tools.schemas(root)).length / 10);
+    assert.ok(JSON.stringify(before.tools).length < JSON.stringify(discovery.schemasOf(root)).length / 10);
     assert.ok(!JSON.stringify(before.sections).includes('unused metadata'));
     const found = await call('search_tools', {query:'mcp__catalog__tool_37', limit:1}, root);
     assert.equal(found.isError, false); assert.equal(found.value.tools[0].name, 'mcp__catalog__tool_37');
@@ -416,19 +420,19 @@ if (libraries.status === 'unmeasured') {
     const seen = {};
     for (const withBasics of [false, true]) {
       const world = await stewardWorld(withBasics);
-      await fixture(async ({ ctx, agent }) => {
+      await fixture(async ({ ctx, agent, discovery }) => {
         const root = agent('root');
         registerWorld(ctx, world);
         root.ctx.systemPrompt.section({ name: 'dsh-director:driver-runtime', order: 12, interpolate: false, text: 'STEWARD_PROMPT' });
         const sync = basicsSection(root.ctx, { name: 'dsh-director:basics', order: 13, basics: () => world.catalog.basics,
-          registered: context => ctx.tools.schemas(context?.agent ?? context?.scope).map(schema => schema.name) });
+          registered: context => discovery.toolsOf(context?.agent ?? context?.scope).map(tool => tool.name) });
         sync();
         for (const kind of ['owner', 'group']) {
           world.turn(kind);
           const assembly = await ctx.systemPrompt.assemble({ agent: root, scope: root });
           seen[`${withBasics}:${kind}`] = { tools: digest(assembly.tools), names: assembly.sections.map(section => section.name),
             basics: assembly.sections.find(section => section.name === 'dsh-director:basics')?.text,
-            registered: ctx.tools.schemas(root).map(schema => schema.name) };
+            registered: discovery.toolsOf(root).map(tool => tool.name) };
         }
       }, effective, 'steward', world.options);
     }

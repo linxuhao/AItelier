@@ -1693,14 +1693,17 @@ const { Context } = await import(require.resolve('@deepseek-ai/cordis'));
 const { default: SystemPrompt } = await import(require.resolve('@deepseek-ai/dsh-system-prompt'));
 const { default: Tools } = await import(require.resolve('@deepseek-ai/dsh-tools'));
 // One call as dsh-director makes one (integrations/dsh-director/lib/nested-call.mjs): since DSH 0.2.2
-// ctx.tools.execute runs a model step's batch, and a single call goes through the pipeline's stages.
-const { ToolExecutionPipeline } = await import(require.resolve('@deepseek-ai/dsh-tools/pipeline'));
+// ctx.tools.execute runs a model step's batch, and a single call goes through the pipeline's stages;
+// since 0.3.0 the pipeline resolves names through a source, and a root registry offers the tools.
+const { ToolExecutionPipeline, NativeToolRegistry } = await import(require.resolve('@deepseek-ai/dsh-tools/pipeline'));
 const mcp = await import(require.resolve('@deepseek-ai/dsh-mcp-client'));
 const [url, token] = process.argv.slice(2);
 const ctx = new Context();
+ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => undefined }) });
 const prompt = ctx.plugin(SystemPrompt); await prompt.await();
 const tools = ctx.plugin(Tools); await tools.await();
-const pipeline = new ToolExecutionPipeline(ctx);
+ctx.tools.setRoot(new NativeToolRegistry());
+const pipeline = new ToolExecutionPipeline(ctx, { get: (name, scope) => ctx.tools.get(name, scope) });
 const runTool = async input => {
   const prepared = await pipeline.prepare(input);
   if (prepared.kind !== 'dispatch') return pipeline.complete(prepared.exec, prepared);
@@ -1708,7 +1711,7 @@ const runTool = async input => {
 };
 ctx.plugin(mcp, { serverName: 'sw', transport: 'streamable-http', url, headers: { 'X-AItelier-Driver-Token': token },
   failOnStartupError: false, toolCallTimeoutMs: 30000, reconnect: { maxAttempts: 1000000 } });
-const names = () => ctx.tools.schemas().map(s => s.name).filter(n => n.startsWith('mcp__sw__')).sort();
+const names = () => ctx.tools.getAll().map(s => s.name).filter(n => n.startsWith('mcp__sw__')).sort();
 const say = value => process.stdout.write(JSON.stringify(value) + '\n');
 for await (const line of createInterface({ input: process.stdin })) {
   const [command, arg] = JSON.parse(line);
@@ -1790,15 +1793,18 @@ const { Context } = await import(require.resolve('@deepseek-ai/cordis'));
 const { default: SystemPrompt } = await import(require.resolve('@deepseek-ai/dsh-system-prompt'));
 const { default: Tools } = await import(require.resolve('@deepseek-ai/dsh-tools'));
 // One call as dsh-director makes one (integrations/dsh-director/lib/nested-call.mjs): since DSH 0.2.2
-// ctx.tools.execute runs a model step's batch, and a single call goes through the pipeline's stages.
-const { ToolExecutionPipeline } = await import(require.resolve('@deepseek-ai/dsh-tools/pipeline'));
+// ctx.tools.execute runs a model step's batch, and a single call goes through the pipeline's stages;
+// since 0.3.0 the pipeline resolves names through a source, and a root registry offers the tools.
+const { ToolExecutionPipeline, NativeToolRegistry } = await import(require.resolve('@deepseek-ai/dsh-tools/pipeline'));
 const mcp = await import(require.resolve('@deepseek-ai/dsh-mcp-client'));
 const [url, token, catalogFile] = process.argv.slice(2);
 const { gatewayError } = await import(pathToFileURL(catalogFile).href);
 const ctx = new Context();
+ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => undefined }) });
 const prompt = ctx.plugin(SystemPrompt); await prompt.await();
 const tools = ctx.plugin(Tools); await tools.await();
-const pipeline = new ToolExecutionPipeline(ctx);
+ctx.tools.setRoot(new NativeToolRegistry());
+const pipeline = new ToolExecutionPipeline(ctx, { get: (name, scope) => ctx.tools.get(name, scope) });
 const runTool = async input => {
   const prepared = await pipeline.prepare(input);
   if (prepared.kind !== 'dispatch') return pipeline.complete(prepared.exec, prepared);
@@ -1806,7 +1812,7 @@ const runTool = async input => {
 };
 ctx.plugin(mcp, { serverName: 'sw', transport: 'streamable-http', url, headers: { 'X-AItelier-Driver-Token': token },
   failOnStartupError: false, toolCallTimeoutMs: 30000, reconnect: { maxAttempts: 1000000 } });
-const names = () => ctx.tools.schemas().map(s => s.name).filter(n => n.startsWith('mcp__sw__')).sort();
+const names = () => ctx.tools.getAll().map(s => s.name).filter(n => n.startsWith('mcp__sw__')).sort();
 const say = value => process.stdout.write(JSON.stringify(value) + '\n');
 for await (const line of createInterface({ input: process.stdin })) {
   const [command, arg] = JSON.parse(line);

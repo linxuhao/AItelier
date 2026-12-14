@@ -156,7 +156,7 @@ async function callWithMedia({ ctx, HarnessError, media, outcomes, runTool }, tu
 
 /** A director's media_call (step 24.2b, design-steward 7.8.12a "导演与管家的不同"): a director has
  *  no catalog and no connection gateway, so the tools it may run on its files are a fixed few of
- *  its own registry (`names`, each also registered: ctx.tools.schemas()). Its refs are only its
+ *  its own registry (`names`, each also registered: ctx.tools.getAll()). Its refs are only its
  *  own library's (its `d-<driver_id>/` subdirectory: media.resolve reads nothing else) whose
  *  audience is its own project ({kind: 'project', project_id}); only its own root session may
  *  call it. No send_media: a director's files reach its owner as its message's attachments.
@@ -174,7 +174,7 @@ export function registerDirectorMediaCall(scope, { ctx, defineTool, jsonOutput, 
     async execute(args, exec) {
       if (exec.agent?.session?.id !== rootSession) return { refused: 'not_available', reason: 'only in your own conversation' };
       if (!allowed.includes(args.name)) return { refused: 'not_allowed', reason: `media_call runs only ${allowed.join(', ')}` };
-      const registered = new Set((ctx.tools.schemas?.() ?? []).map(schema => schema?.name));
+      const registered = new Set(ctx.tools.getAll().map(tool => tool.name));
       if (!registered.has(args.name)) return { refused: 'not_registered', reason: `${args.name} is not available in this session` };
       return callWithMedia({ ctx, HarnessError, media, outcomes, runTool }, turn, args, exec);
     },

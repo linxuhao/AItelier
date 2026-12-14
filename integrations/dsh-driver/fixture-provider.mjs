@@ -13,7 +13,8 @@ export function apply(ctx) {
     async *stream(options) {
       const text = JSON.stringify(options.messages);
       const last = JSON.stringify(options.messages.at(-1));
-      const summary = /compaction engine|structured checkpoint|Condense the conversation/i.test(last);
+      // A compaction request: DSH 0.3.0 marks it purpose 'compaction' (its prompt: CONTEXT CHECKPOINT COMPACTION).
+      const summary = options.purpose === 'compaction' || /compaction engine|structured checkpoint|Condense the conversation|CONTEXT CHECKPOINT COMPACTION/i.test(last);
       const child = options.messages.some(m => m.role === 'user' && JSON.stringify(m.content).includes('CHILD_TASK_MARKER'));
       await fetch(process.env.AITELIER_URL + '/test/request', { method: 'POST', body: JSON.stringify({ options, summary, child, host }) });
       if (!summary && !child && options.tools?.length && rootCalls >= (host ? 6 : 5) && !overflowed) {
@@ -42,8 +43,9 @@ export function apply(ctx) {
         const steps = [['open', {}], ['write', {path:'child.txt',content:'native child',create:true}],
           ['bash', {command:'python3 -m pytest -q test_child.py'}], ['deliver', {commit_message:'native child change'}]];
         const [action, args] = steps[childWork++];
-        block = { type:'tool-call', id:'fixture-child-work-' + action, name:'project_work',
-          arguments:JSON.stringify({attempt_id:'attempt-fixture',fence:1,action,arguments:args}) };
+        // project_work is registered but not in a worker's tool list: reached through call_tool.
+        block = { type:'tool-call', id:'fixture-child-work-' + action, name:'call_tool',
+          arguments:JSON.stringify({name:'project_work',arguments:{attempt_id:'attempt-fixture',fence:1,action,arguments:args}}) };
       }
       else if (child) {
         await fetch(process.env.AITELIER_URL + '/test/parent-waiting');
@@ -77,7 +79,7 @@ export function apply(ctx) {
     const caller = context?.agent ?? context?.scope;
     if (caller?.session?.id) void fetch(process.env.AITELIER_URL + '/test/registered', { method: 'POST', body: JSON.stringify({
       session: caller.session.id, root: caller.session.id === process.env.AITELIER_DSH_SESSION, host,
-      names: ctx.tools.schemas(caller).map(t => t.name).sort() }) }).catch(() => {});
+      names: (caller[Symbol.for('dsh-director.tools.all')]?.() ?? ctx.tools.getAll(caller)).map(t => t.name).sort() }) }).catch(() => {});
     return assembly;
   });
   ctx.on('tools/result', (exec, result) => {

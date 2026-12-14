@@ -42,7 +42,8 @@ const role = { presented: [], forbidden: [] };
 test('every tool registrar of the steward and the director is accepted by the pinned DSH defineTool', async t => {
   const entry = await measuredEntryForTest(t);
   if (!entry) return;
-  const { defineTool } = await import(createRequire(entry).resolve('@deepseek-ai/dsh-tools'));
+  const { defineTool, projectToolSchema } = await import(createRequire(entry).resolve('@deepseek-ai/dsh-tools'));
+  const { NativeToolRegistry } = await import(createRequire(entry).resolve('@deepseek-ai/dsh-tools/pipeline'));
   const registered = [];
   // Each registrar gets this defineTool: a refused schema throws here, naming the registrar and the tool.
   const scopeOf = registrar => ({ tools: { register: tool => { registered.push([tool.name, registrar]); } } });
@@ -69,7 +70,7 @@ test('every tool registrar of the steward and the director is accepted by the pi
     portfolio: { projects: nothing, project: nothing, conversation: nothing, inbox: nothing, privateInbox: nothing,
       acknowledge: nothing, acknowledgePrivate: nothing }, handoff: nothing });
   for (const rootRole of ['director', 'steward'])
-    installToolDiscovery(ctx, { defineTool: checked('tool-discovery'), HarnessError: Error, rootSession: 's', rootRole,
+    installToolDiscovery(ctx, { defineTool: checked('tool-discovery'), HarnessError: Error, NativeToolRegistry, projectToolSchema, rootSession: 's', rootRole,
       roles: { director: role, steward: { ...role, catalog: 'host' }, worker: role }, catalog: () => new Set() });
   registerMediaTools(scopeOf('media'), { ctx, defineTool: checked('media'), jsonOutput, HarnessError: Error,
     media: {}, catalog, turns, channels: undefined, ledger: {} });

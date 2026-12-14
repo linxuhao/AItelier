@@ -442,7 +442,7 @@ function directorMediaCall({ root, registry = DIRECTOR_MEDIA_TOOLS }) {
     AITELIER_DSH_MODEL: 'm', AITELIER_DSH_STATE_DIR: '/tmp/x', AITELIER_DSH_ENTRY: '/tmp/dsh.mjs', AITELIER_DRIVER_ID: 'drv1',
     AITELIER_DSH_EXECUTION: 'host', AITELIER_MEDIA_ROOT: root });
   const calls = [], tools = new Map();
-  const ctx = { tools: { schemas: () => registry.map(name => ({ name })),
+  const ctx = { tools: { getAll: () => registry.map(name => ({ name })),
     execute: async call => { calls.push(call); return { value: { text: 'read' }, content: [{ type: 'text', text: 'read' }] }; } } };
   registerDirectorMediaCall({ tools: { register: tool => tools.set(tool.name, tool) } }, { ctx, defineTool: t => t,
     jsonOutput: {}, HarnessError: Error, media: host.media, rootSession: 'root-1', projectId: 'alpha', names: DIRECTOR_MEDIA_TOOLS });

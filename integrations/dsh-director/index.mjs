@@ -180,8 +180,9 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
         + ' set dshEntry to the lib/bin.js of the DSH that runs this plugin');
     }
   };
-  const { defineTool } = await import(dshLibrary('@deepseek-ai/dsh-tools'));
-  const runTool = nestedToolCaller(ctx, (await import(dshLibrary('@deepseek-ai/dsh-tools/pipeline'))).ToolExecutionPipeline);
+  const { defineTool, projectToolSchema } = await import(dshLibrary('@deepseek-ai/dsh-tools'));
+  const { ToolExecutionPipeline, NativeToolRegistry } = await import(dshLibrary('@deepseek-ai/dsh-tools/pipeline'));
+  const runTool = nestedToolCaller(ctx, ToolExecutionPipeline);
   const llm = await import(dshLibrary('@deepseek-ai/dsh-llm'));
   const { createUserMessage } = llm;
   // roles() is synchronous and must return a valid table (the loaded one, extended):
@@ -215,8 +216,8 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
     audience: () => groupTurns?.audience(),
     // A family-group question opens a turn as a person's message does (7.8.8).
     personMessage: message => message?.source?.kind === GROUP_SOURCE,
-    registryNames: () => ctx.tools.schemas().map(schema => schema.name) }) : undefined;
-  installToolDiscovery(ctx, { defineTool, HarnessError: llm.HarnessError, rootSession: config.sessionId, rootRole, roles, runTool,
+    registryNames: () => ctx.tools.getAll().map(tool => tool.name) }) : undefined;
+  const discovery = installToolDiscovery(ctx, { defineTool, HarnessError: llm.HarnessError, NativeToolRegistry, projectToolSchema, rootSession: config.sessionId, rootRole, roles, runTool,
     texts: { sectionName: labels.sectionPrefix + ':tool-discovery', section: texts.toolDiscoverySection,
       searchDescription: texts.tools.search_tools },
     ...(stewardCatalog ? { catalog: sessionId => stewardCatalog.catalog(sessionId),
@@ -647,7 +648,7 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
       // the table has a row; the same bytes in an owner turn and a group turn.
       if (stewardCatalog) {
         syncBasics = basicsSection(scope, { name: labels.sectionPrefix + ':basics', order: 13, basics: () => stewardCatalog.basics,
-          registered: context => ctx.tools.schemas(context?.agent ?? context?.scope ?? agent).map(schema => schema.name) });
+          registered: context => discovery.toolsOf(context?.agent ?? context?.scope ?? agent).map(tool => tool.name) });
         syncBasics();
       } };
     const contextHooks = () => {

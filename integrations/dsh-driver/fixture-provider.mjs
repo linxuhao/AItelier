@@ -77,7 +77,7 @@ export function apply(ctx) {
     const caller = context?.agent ?? context?.scope;
     if (caller?.session?.id) void fetch(process.env.AITELIER_URL + '/test/registered', { method: 'POST', body: JSON.stringify({
       session: caller.session.id, root: caller.session.id === process.env.AITELIER_DSH_SESSION, host,
-      names: ctx.tools.schemas(caller).map(t => t.name).sort() }) }).catch(() => {});
+      names: (caller[Symbol.for('dsh-director.tools.all')]?.() ?? ctx.tools.getAll(caller)).map(t => t.name).sort() }) }).catch(() => {});
     return assembly;
   });
   ctx.on('tools/result', (exec, result) => {

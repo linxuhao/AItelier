@@ -51,7 +51,8 @@ export function openaiMessages(options, images = null, { textOnly = false, fileT
 }
 
 
-/** The largest image one request carries, in raw bytes (readImageRequest's `maxBytes`). */
+/** The largest image one request carries, in raw bytes (readImageRequest's `maxImageBytes`; also
+ *  its `imageTargetBytes`, so no image is reduced below that limit). */
 export const REQUEST_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 /** Base64 length of raw bytes, padding included (DSH dsh-llm `base64Length`). */
 const base64Length = bytes => Math.ceil(bytes / 3) * 4;
@@ -72,7 +73,7 @@ async function requestImageUrls(ctx, options, signal) {
   const urls = new Map();
   for (const ref of refs) {
     const info = await attachments.readImageRequest(ref,
-      { width: 2048, height: 2048, maxBytes: REQUEST_IMAGE_MAX_BYTES }, signal);
+      { width: 2048, height: 2048, maxImageBytes: REQUEST_IMAGE_MAX_BYTES, imageTargetBytes: REQUEST_IMAGE_MAX_BYTES }, signal);
     urls.set(ref.attachmentId ?? ref.id,
       `data:${info.mediaType};base64,${Buffer.from(info.data).toString('base64')}`);
   }

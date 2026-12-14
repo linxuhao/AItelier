@@ -63,7 +63,7 @@ test('unsupported dynamic tool blocks fail explicitly', () => {
 test('image blocks are forwarded as image_url parts, never silently downgraded', async () => {
   let adapter, payload;
   const attachments = { async readImageRequest(ref, target, signal) {
-    assert.equal(ref.attachmentId, 'img-1'); assert.ok(target.maxBytes > 0);
+    assert.equal(ref.attachmentId, 'img-1'); assert.ok(target.maxImageBytes > 0);
     return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
   } };
   installHostModel({ llm: { registerAdapter(_names, value) { adapter = value; } }, get(name) {
@@ -268,7 +268,7 @@ test('24.2c: the runtime hands installHostModel the root role\'s image_retain, i
   assert.match(source, /const rootEntry = roles\[steward \? 'steward' : 'director'\];/);
   assert.equal(REQUEST_IMAGE_MAX_BYTES, 4 * 1024 * 1024);
   const urls = functionBody(readFileSync(new URL('./model.mjs', import.meta.url), 'utf8'), 'requestImageUrls');
-  assert.match(urls, /maxBytes: REQUEST_IMAGE_MAX_BYTES/, 'requestImageUrls reads at the exported cap');
+  assert.match(urls, /maxImageBytes: REQUEST_IMAGE_MAX_BYTES/, 'requestImageUrls reads at the exported cap');
 });
 
 test('route-input is read at most once a minute, shared by concurrent callers; a failure answers the last value or text-only', async () => {

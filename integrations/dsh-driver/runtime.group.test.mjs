@@ -512,7 +512,8 @@ export function apply(ctx) {
   class FixtureAdapter extends LlmAdapter {
     async resolveModel(provider, model) { return { provider, id: model, name: model, context: { contextWindow: 64000 }, defaultMaxTokens: 1024 }; }
     async *stream(options) {
-      const all = JSON.stringify(options.messages), last = options.messages.at(-1);
+      // A clock notice may follow a tool result; the chain reads the last message that is not one.
+      const all = JSON.stringify(options.messages), last = options.messages.findLast(m => m.source?.kind !== 'aitelier-clock');
       if (options.sessionId === 'gcf-root' && options.purpose !== 'compaction')
         await fetch(process.env.AITELIER_URL + '/test/system', { method: 'POST', body: JSON.stringify({ system: options.messages
           .filter(m => m.role === 'system').map(m => typeof m.content === 'string' ? m.content : m.content.map(b => b.text ?? '').join('')).join('\n') }) }).catch(() => {});

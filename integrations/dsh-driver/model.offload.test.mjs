@@ -28,7 +28,7 @@ const FAKE_LLM = { LlmAdapter: class {}, LlmError: FakeLlmError, projectOffloade
 function harness({ sizes = {}, retain = STEWARD_RETAIN, routes = BOTH, llm = FAKE_LLM, rootReadsFiles } = {}) {
   const reads = [], sent = [], sentBlocks = new Set();
   const attachments = { async readImageRequest(ref, target) {
-    assert.equal(target.maxBytes, REQUEST_IMAGE_MAX_BYTES, 'the request image cap is the exported constant');
+    assert.equal(target.maxImageBytes, REQUEST_IMAGE_MAX_BYTES, 'the request image cap is the exported constant');
     reads.push(ref.attachmentId);
     return { mediaType: 'image/jpeg', data: new Uint8Array(sizes[ref.attachmentId] ?? 30) };
   } };

@@ -44,9 +44,10 @@ test('a backend without the endpoint says so; any other failure is an error', as
   await assert.rejects(readUsageStatus(recorder(new Error('network down')).request), /network down/);
 });
 
-test('presented to the director and the steward, never a group-turn tool, registered once for both roles', async () => {
+test('presented to the steward, registered but unlisted for the director, never a group-turn tool, registered once for both roles', async () => {
   const effective = aitelierRoles(table);
-  assert.ok(effective.director.presented.includes('usage_status'));
+  // 2026-12-14 (owner): the steward reports the quota; a director finds it with search_tools.
+  assert.ok(!effective.director.presented.includes('usage_status'));
   assert.ok(effective.steward.presented.includes('usage_status'));
   assert.ok(!effective.worker.forbidden.includes('usage_status') && !effective.worker.presented.includes('usage_status'));
   const { GROUP_TOOLS } = await import('../dsh-director/lib/group-turns.mjs');

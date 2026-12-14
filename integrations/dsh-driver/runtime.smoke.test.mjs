@@ -322,7 +322,9 @@ test('real pinned DSH: native child, auto compact, fresh injection, raw history 
       // registered is printed, so a misspelling or a missing plugin reds.
       const role = r.child ? effective.worker : effective.director;
       assert.deepEqual(names.filter(n => !role.presented.includes(n)), [], 'unlisted tool presented');
-      assert.deepEqual(role.presented.filter(n => !names.includes(n)), [], (r.child ? 'worker' : 'director') + ' presented names missing from the request');
+      // The fixture runs no dev-mcp server, so the director's presented dev-mcp tools are absent here.
+      assert.deepEqual(role.presented.filter(n => !names.includes(n) && !n.startsWith('mcp__devmcp__')), [],
+        (r.child ? 'worker' : 'director') + ' presented names missing from the request');
       if (r.child) for (const name of ['subagent', 'workflow', 'todo_plan']) assert.ok(!names.includes(name), 'child request lists ' + name);
     }
     assert.ok(listed.some(r => !r.child) && listed.some(r => r.child), 'tiers were not observed for both root and child');

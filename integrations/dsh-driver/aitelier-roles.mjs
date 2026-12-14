@@ -16,7 +16,12 @@ const directorOnlyStateTools = ['declare_driver_presence', 'answer_checkpoint', 
 /** The adapter's own director tools (runtime.mjs registers them; plugin step 4 moved
  *  them out of the generic roles.json): presented to the director, and the user
  *  message is the director's alone. */
-const adapterDirectorTools = ['state_read', 'send_user_message', 'usage_status'];
+const adapterDirectorTools = ['state_read', 'send_user_message'];
+/** The dev-mcp external subagents a director starts and polls (2026-11-30..12-14: ~1170
+ *  calls through call_tool, plus 45 direct calls that DSH 0.3.0 refuses for an unlisted
+ *  tool). usage_status stays registered for the director but unlisted: it is the
+ *  steward's to report, and search_tools finds it. */
+const devmcpDirectorTools = ['mcp__devmcp__subagent_start', 'mcp__devmcp__subagent_get'];
 const adapterDirectorOnly = ['send_user_message'];
 export const workerJudgeRule = 'workers do not judge their own work; the director records State evidence'
   + ` (a subagent may only state_graph_write ${workerStateActions.join(' or ')})`;
@@ -30,14 +35,14 @@ export const workerJudgeRule = 'workers do not judge their own work; the directo
 export function roles(table) {
   const notes = Object.fromEntries([stateWriteTool, ...directorOnlyStateTools].map(name => [name, workerJudgeRule]));
   return { ...table,
-    director: { ...table.director, presented: [...table.director.presented, ...adapterDirectorTools, stateWriteTool] },
+    director: { ...table.director, presented: [...table.director.presented, ...adapterDirectorTools, stateWriteTool, ...devmcpDirectorTools] },
     worker: { ...table.worker, forbidden: [...table.worker.forbidden, ...adapterDirectorOnly, ...directorOnlyStateTools],
       allowed_actions: { [stateWriteTool]: workerStateActions }, notes },
     // The steward (plugin step 12) talks to its owner through the same durable message;
     // it gets no State read or write tool (its reads are the portfolio tools).
     // relay_answer (step 22): your owner's chat answer to a pushed question, relayed by code.
     // groups_list (2026-11-29): the bound groups' names, read now.
-    // usage_status (2026-12-14): the provider quota, the directors' too.
+    // usage_status (2026-12-14): the provider quota; the steward tells the owner.
     ...(table.steward ? { steward: { ...table.steward, presented: [...table.steward.presented, 'send_user_message', 'reply_to_director',
       'schedule_list', 'schedule_set', 'schedule_delete', 'relay_answer', 'groups_list', 'usage_status'] } } : {}) };
 }

@@ -143,7 +143,9 @@ test('real pinned DSH: the role split holds, and a roles.json change between boo
         for (const r of list) {
           const names = toolNames(r);
           assert.deepEqual(names.filter(n => !presented.includes(n)), [], `boot ${boot}: ${role} request lists tools its role does not present`);
-          assert.deepEqual(presented.filter(n => !names.includes(n)), [], `boot ${boot}: ${role} presented names missing from its request`);
+          // The fixture runs no dev-mcp server, so the director's presented dev-mcp tools are absent here.
+          assert.deepEqual(presented.filter(n => !names.includes(n) && !n.startsWith('mcp__devmcp__')), [],
+            `boot ${boot}: ${role} presented names missing from its request`);
         }
       }
       for (const r of children()) for (const name of ['subagent', 'workflow', 'todo_plan'])

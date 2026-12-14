@@ -78,7 +78,7 @@ test('step 24.2b: the director presents media_call (its own media library), the 
 test('the adapter adds AItelier\'s State rules to the generic table and nothing else (D3)', () => {
   const effective = aitelierRoles(table);
   // Plugin step 4: the adapter's own director tools left the generic table and are added here.
-  assert.deepEqual(effective.director.presented, [...table.director.presented, 'state_read', 'send_user_message', 'mcp__aitelier__state_graph_write']);
+  assert.deepEqual(effective.director.presented, [...table.director.presented, 'state_read', 'send_user_message', 'usage_status', 'mcp__aitelier__state_graph_write']);
   assert.deepEqual(effective.director.forbidden, []);
   assert.deepEqual(effective.worker.presented, table.worker.presented);
   assert.deepEqual(effective.worker.forbidden.slice(table.worker.forbidden.length),

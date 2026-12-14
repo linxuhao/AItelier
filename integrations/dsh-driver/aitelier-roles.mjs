@@ -16,7 +16,7 @@ const directorOnlyStateTools = ['declare_driver_presence', 'answer_checkpoint', 
 /** The adapter's own director tools (runtime.mjs registers them; plugin step 4 moved
  *  them out of the generic roles.json): presented to the director, and the user
  *  message is the director's alone. */
-const adapterDirectorTools = ['state_read', 'send_user_message'];
+const adapterDirectorTools = ['state_read', 'send_user_message', 'usage_status'];
 const adapterDirectorOnly = ['send_user_message'];
 export const workerJudgeRule = 'workers do not judge their own work; the director records State evidence'
   + ` (a subagent may only state_graph_write ${workerStateActions.join(' or ')})`;
@@ -37,6 +37,7 @@ export function roles(table) {
     // it gets no State read or write tool (its reads are the portfolio tools).
     // relay_answer (step 22): your owner's chat answer to a pushed question, relayed by code.
     // groups_list (2026-11-29): the bound groups' names, read now.
+    // usage_status (2026-12-14): the provider quota, the directors' too.
     ...(table.steward ? { steward: { ...table.steward, presented: [...table.steward.presented, 'send_user_message', 'reply_to_director',
-      'schedule_list', 'schedule_set', 'schedule_delete', 'relay_answer', 'groups_list'] } } : {}) };
+      'schedule_list', 'schedule_set', 'schedule_delete', 'relay_answer', 'groups_list', 'usage_status'] } } : {}) };
 }

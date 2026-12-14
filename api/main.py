@@ -56,6 +56,7 @@ from api.steward_routers import router as steward_router
 from api.steward_gateway import router as steward_gateway_router
 from api.repo_routers import router as repo_router
 from api.model_routers import router as model_router
+from api.usage_routers import router as usage_router
 from api.state_graph_routers import router as state_graph_router
 # The reader the State guard reaches its declaration verdict with. Imported as a
 # MODULE, not as the functions, so the /health witness calls the very objects
@@ -546,6 +547,7 @@ app.include_router(steward_router)
 app.include_router(steward_gateway_router)
 app.include_router(repo_router)
 app.include_router(model_router)
+app.include_router(usage_router)
 app.include_router(state_graph_router)
 app.include_router(novel_router)
 

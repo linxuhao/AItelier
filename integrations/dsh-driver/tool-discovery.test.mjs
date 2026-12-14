@@ -64,14 +64,16 @@ test('the director presents every runtime tool but the workspace-only project_wo
   // so are the family list tools (step 25 C4) and group_reminder_set (step 23.1); relay_answer is the steward's (step 22).
   assert.deepEqual(registered.filter(name => !['project_work', 'reply_to_director', 'schedule_list', 'schedule_set', 'schedule_delete',
     'family_memory_note', 'family_memory_show', 'list_show', 'list_add', 'list_check', 'list_remove', 'group_reminder_set',
-    'relay_answer', 'groups_list'].includes(name) && !effective.director.presented.includes(name)), [], 'a runtime tool would be hidden from the director');
+    // usage_status is the steward's to report; a director reaches it through call_tool (2026-12-14).
+    'relay_answer', 'groups_list', 'usage_status'].includes(name) && !effective.director.presented.includes(name)), [], 'a runtime tool would be hidden from the director');
   const tools = ['bash', 'glob', 'web_fetch', 'workflow', 'subagent', 'todo_plan', 'mcp__aitelier__state_graph_write', 'mcp__aitelier__state_graph_read', 'mcp__devmcp__x']
     .map(name => ({ name }));
   assert.deepEqual(presentTools(tools, effective.director).map(t => t.name), ['bash', 'subagent', 'todo_plan', 'mcp__aitelier__state_graph_write']);
   assert.deepEqual(presentTools(tools, effective.worker).map(t => t.name), ['bash']);
   // The generic layer alone never names a State tool.
   assert.deepEqual(presentTools(tools, table.director).map(t => t.name), ['bash', 'subagent', 'todo_plan']);
-  assert.deepEqual(effective.director.presented.filter(n => !table.director.presented.includes(n)), ['state_read', 'send_user_message', 'usage_status', 'mcp__aitelier__state_graph_write']);
+  assert.deepEqual(effective.director.presented.filter(n => !table.director.presented.includes(n)), ['state_read', 'send_user_message', 'mcp__aitelier__state_graph_write',
+    'mcp__devmcp__subagent_start', 'mcp__devmcp__subagent_get']);
 });
 
 test('search ranks exact names and Unicode descriptions, bounds results, and refuses empty queries', () => {

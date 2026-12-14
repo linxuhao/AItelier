@@ -11,9 +11,10 @@
   import StewardCapabilities from './StewardCapabilities.svelte';
   import StewardLists from './StewardLists.svelte';
   import StewardConnections from './StewardConnections.svelte';
+  import StewardUsage from './StewardUsage.svelte';
   // The steward's pane is the ordinary conversation pane of its project, plus
   // tabs of its own: proposals, every project's open questions, reminders, the family
-  // lists, chat channels, its own MCP connections (step 24.1a), profile. Only this pane
+  // lists, chat channels, its own MCP connections (step 24.1a), the provider quota, profile. Only this pane
   // asks where its messages came from (`sources`).
   const { projectId, projects = [], status = null, questions = {}, onread = () => {}, onrefresh = () => {}, onanswer,
     connect = null }: {
@@ -39,6 +40,7 @@
     {id: 'lists', label: t('steward.tabLists')},
     {id: 'channels', label: t('steward.tabChannels')},
     {id: 'connections', label: t('steward.tabConnections')},
+    {id: 'usage', label: t('steward.tabUsage')},
     {id: 'profile', label: t('steward.tabProfile')},
   ]);
   // "Change it" is not an endpoint: the owner tells the steward in the
@@ -59,6 +61,7 @@
     {:else if tab === 'lists'}<StewardLists />
     {:else if tab === 'channels'}<div class="channels-with-capabilities"><StewardChannels /><StewardCapabilities {status} onconnect={openConnection} /></div>
     {:else if tab === 'connections'}<StewardConnections {focus} />
+    {:else if tab === 'usage'}<StewardUsage />
     {:else if tab === 'profile'}<StewardProfile />{/if}
   {/snippet}
 </DriverConversationPane>

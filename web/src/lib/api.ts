@@ -1260,6 +1260,23 @@ export interface StewardCapabilities { capabilities: StewardCapability[] }
 export function listStewardCapabilities(): Promise<StewardCapabilities> {
   return _get('/api/steward/capabilities');
 }
+
+/** Provider quota (GET /api/usage/status, core/usage_status.py): the backend's last 5-minute
+ *  snapshot of every registry entry. `used_percent` is the USED share (null = unknown, never 0);
+ *  amounts are decimal strings; `lines_zh` / `summary_zh` are the steward's Chinese text. */
+export interface UsageWindow { name: '5h' | 'weekly' | 'monthly'; used_percent: number | null; resets_at: string | null }
+export interface UsageBalance { currency: string; total: string | null; granted: string | null; topped_up: string | null }
+export interface UsageProvider {
+  id: string; kind: 'go' | 'ollama' | 'deepseek' | null; label: string;
+  status: 'ok' | 'unavailable' | 'config_mismatch' | 'not_queried' | 'no_key'; reason: string | null;
+  windows: UsageWindow[]; balances: UsageBalance[]; available: boolean | null;
+}
+export interface UsageSnapshot {
+  checked_at: string | null; tz: string | null; providers: UsageProvider[]; lines_zh: string[]; summary_zh: string;
+}
+export function getUsageStatus(): Promise<UsageSnapshot> {
+  return _get('/api/usage/status');
+}
 /** The route as the dashboard sends it: a connection entry carries conn_id + raw_name, and the
  *  conn_uid of a pin read back from the setting, so a pin whose connection was added again
  *  under the same conn_id is refused (unknown_connection), never moved to the new one. */

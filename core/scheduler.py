@@ -3948,6 +3948,17 @@ def _add_scheduler_job(scheduler: AsyncIOScheduler, settings: dict,
         max_instances=1,
     )
 
+    # Provider quota (core.usage_status): the main scheduler only, so per-owner and demo
+    # schedulers never poll a second time; a fixed id keeps one job across reschedules.
+    if owner_email is None and not demo:
+        from datetime import timezone as _tz
+        from core import usage_status
+        scheduler.add_job(
+            usage_status.poll_job, 'interval', seconds=usage_status.POLL_SECONDS,
+            id='usage_status_poll', replace_existing=True, max_instances=1,
+            next_run_time=datetime.now(_tz.utc),
+        )
+
     try:
         from apscheduler.events import (
             EVENT_JOB_ERROR, EVENT_JOB_MISSED, EVENT_JOB_MAX_INSTANCES,

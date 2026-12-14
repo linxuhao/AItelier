@@ -415,7 +415,7 @@ def poll(world, db, registry=REGISTRY):
     asyncio.run(us.poll(db, transport=world.transport, registry=registry))
 
 
-def test_t12_alert_once_per_reset_period(world, alert_db):
+def test_t12_alert_once_per_reset_period(world, alert_db, monkeypatch):
     world.answers["GO2_API_KEY"] = (200, go_body(weekly=81))
     poll(world, alert_db)
     sent = notes(alert_db)
@@ -433,10 +433,15 @@ def test_t12_alert_once_per_reset_period(world, alert_db):
     world.answers["GO2_API_KEY"] = (200, late)
     poll(world, alert_db)
     assert len(notes(alert_db)) == 1
-    # the next week: alerts again
+    # a later reset reported before the one told has passed (a sliding window): still none
     nxt = go_body(weekly=81)
     nxt["usage"]["weekly"]["resetsAt"] = "2026-12-28T00:00:00Z"
     world.answers["GO2_API_KEY"] = (200, nxt)
+    monkeypatch.setattr(us, "_now", lambda: datetime(2026, 12, 20, 23, 0, tzinfo=timezone.utc))
+    poll(world, alert_db)
+    assert len(notes(alert_db)) == 1, "the told reset has not passed yet"
+    # the next week, once the told reset has passed: alerts again
+    monkeypatch.setattr(us, "_now", lambda: datetime(2026, 12, 21, 0, 15, tzinfo=timezone.utc))
     poll(world, alert_db)
     assert len(notes(alert_db)) == 2
 
@@ -451,10 +456,10 @@ def test_t12_new_account_5h_and_merged(world, alert_db):
     sent = notes(alert_db)
     assert len(sent) == 1, "one notice per poll"
     body = sent[0][1]
-    assert "Go 账号4：5小时已用 95%" in body and "Go 账号4：本周已用 81%" in body and "Go 账号1：本周已用 90%" in body
-    assert "Go 账号1：5小时" not in body, "a window without a reset time never alerts"
+    assert "Go 账号4：本周已用 81%" in body and "Go 账号1：本周已用 90%" in body
+    assert "5小时" not in body, "5h windows are shown, never alerted"
     with alert_db.get_connection() as conn:
-        assert conn.execute("SELECT COUNT(*) FROM usage_alerts_sent").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM usage_alerts_sent").fetchone()[0] == 2
 
 
 def test_t12_no_steward_retries_next_poll(world, alert_db):

@@ -13,8 +13,10 @@ decisions 2026-11-20; drivers may read it too, owner 2026-12-14).
   API and the tools read `snapshot()`, the last complete result.
 - Nothing from a provider leaves an adapter except the whitelisted fields (percent, reset
   time, balances); no key, no raw body, no exception text is kept or logged.
-- A window at 80% or more (5h included) is told to the steward once per reset period
-  (`usage_alerts_sent` dedupe, delivered in the same transaction).
+- A weekly or monthly window at 80% or more is told to the steward once per reset period:
+  again only after the reset time told last has passed and a later one is reported
+  (`usage_alerts_sent` dedupe, delivered in the same transaction). 5h windows reset within
+  hours and the routes fail over on their own, so they are shown, never alerted.
 """
 from __future__ import annotations
 
@@ -43,6 +45,10 @@ _DISPLAY = {a[0]: a[1] for a in _ADAPTERS}
 
 POLL_SECONDS = 300
 ALERT_PERCENT = 80.0
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 MAX_ENTRIES = 64
 MAX_BODY = 64 * 1024
 _TIMEOUT = 8.0
@@ -483,13 +489,17 @@ INSERT INTO usage_alerts_sent(provider_id, window_name, resets_epoch, used_perce
 VALUES (?, ?, ?, ?, ?)
 ON CONFLICT(provider_id, window_name) DO UPDATE SET
   resets_epoch = excluded.resets_epoch, used_percent = excluded.used_percent, sent_at = excluded.sent_at
-WHERE excluded.resets_epoch > usage_alerts_sent.resets_epoch + 3600"""
+WHERE excluded.resets_epoch > usage_alerts_sent.resets_epoch + 3600 AND ? >= usage_alerts_sent.resets_epoch"""
 _FALLBACK_ALERT = "额度提醒：有额度窗口超过 80%，请用 usage_status 查看。"
+
+
+ALERT_WINDOWS = ("weekly", "monthly")
 
 
 def over_threshold(snap: dict) -> list[tuple[dict, dict]]:
     return [(p, w) for p in snap["providers"] if p["status"] == "ok" for w in p["windows"]
-            if w["used_percent"] is not None and w["resets_at"] and w["used_percent"] >= ALERT_PERCENT]
+            if w["name"] in ALERT_WINDOWS and w["used_percent"] is not None and w["resets_at"]
+            and w["used_percent"] >= ALERT_PERCENT]
 
 
 def _alert_text(hits, now, tz) -> tuple[str, str]:
@@ -525,7 +535,8 @@ def _alert_transaction(db, hits, now, tz) -> dict:
             for p, w in hits:
                 epoch = int(datetime.strptime(w["resets_at"], "%Y-%m-%dT%H:%M:%SZ")
                             .replace(tzinfo=timezone.utc).timestamp())
-                cur = conn.execute(_ALERT_UPSERT, (p["id"], w["name"], epoch, w["used_percent"], sent_at))
+                cur = conn.execute(_ALERT_UPSERT, (p["id"], w["name"], epoch, w["used_percent"], sent_at,
+                                                   int(now.timestamp())))
                 if cur.rowcount == 1:
                     fresh.append((p, w))
             if not fresh:
@@ -570,7 +581,7 @@ async def poll(db=None, *, transport=None, registry=None) -> None:
     if not hits:
         return
     try:
-        await asyncio.to_thread(_alert_transaction, db, hits, datetime.now(timezone.utc), snap["tz"] or owner_tz())
+        await asyncio.to_thread(_alert_transaction, db, hits, _now(), snap["tz"] or owner_tz())
     except Exception as e:  # noqa: BLE001 - retried at the next poll
         logger.warning("usage_status: alert failed %s", type(e).__name__)
 

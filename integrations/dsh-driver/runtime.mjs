@@ -28,6 +28,7 @@ import { createCalcRunner } from './calc.mjs';
 import { MEMORY_REQUEST_EVENTS, processMemoryRequests } from './memory-requests.mjs';
 import { CHANNEL_LOGIN_EVENTS, processChannelLoginRequests } from './channel-login-requests.mjs';
 import { SCHEDULE_EVENTS, ScheduleTimer, deleteSchedule, listSchedules, setSchedule } from './schedules.mjs';
+import { USAGE_STATUS_DESCRIPTION, readUsageStatus } from './usage-status.mjs';
 import { standingRulesOf } from './standing-rules.mjs';
 import { appendGoalSeedRecord, bindDriverGoal, driverGoalSection, goalMdCommit, loadGoalTemplate } from './goal.mjs';
 import { labels, texts, stateInjectionSource, runtimeEventSource, todoBriefSource, continueSource,
@@ -898,6 +899,12 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
           if (!arguments_.project_id && !arguments_.driver_id && schema.operations[args.action]?.arguments?.properties?.project_id) arguments_.project_id = project;
           return request('/api/state/query/' + encodeURIComponent(args.action), arguments_, exec.signal);
         },
+      }));
+      // Provider quota (usage-status.mjs): the steward's and the directors' (owner 2026-12-14).
+      // Not a group-turn tool (GROUP_TOOLS refuses it there).
+      scope.tools.register(defineTool({ name: 'usage_status', description: USAGE_STATUS_DESCRIPTION, parameters: {},
+        output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        execute: (_args, exec) => readUsageStatus(toolRequest, exec.signal),
       }));
       // The steward answers the letters directors send it, in its project inbox and its
       // private inbox (owner 2026-11-17); it never starts a private message itself.

@@ -1,5 +1,6 @@
 /** Keep MCP schemas in the registry, outside ordinary model requests. */
 import { roleOf } from './roles.mjs';
+import { installSubagentCwd } from './subagent-cwd.mjs';
 
 const metaTools = new Set(['search_tools', 'call_tool', 'run_code']);
 
@@ -126,10 +127,12 @@ export function installToolDiscovery(ctx, { defineTool, HarnessError, NativeTool
   // hidden tool is not offered to the model and a direct call of it fails as an unknown tool,
   // but call_tool's nested call (lib/nested-call.mjs, which resolves through get) reaches it,
   // behind the guards. `all(scope)` is the unfiltered list (search_tools, toolsOf).
+  const withCwd = installSubagentCwd(ctx);
   class PresentingRoot extends NativeToolRegistry {
     constructor(sessionId) { super('the role root'); this.sessionId = sessionId; }
-    all(scope) { return super.getAll(scope); }
-    getAll(scope) { return shown(super.getAll(scope), this.sessionId); }
+    get(name, scope) { return withCwd(super.get(name, scope)); }
+    all(scope) { return super.getAll(scope).map(withCwd); }
+    getAll(scope) { return shown(this.all(scope), this.sessionId); }
   }
   const rootsByAgent = new WeakMap();
   ctx.on('agent/created', ({ agent }) => {

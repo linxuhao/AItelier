@@ -27,7 +27,7 @@ The bundled **DPE** pipeline delivers software (research → architect → plan 
 verify); [Generate a workflow from a description](#generate-a-workflow-from-a-description) builds
 new ones.
 
-### See it in action
+## See it in action
 
 **Browse a live deployment right now: [aitelier.linxuhao.app](https://aitelier.linxuhao.app)** (public read access). Open any run and watch the pipeline graph with the **current step highlighted and its trace streaming live beside it** — for example, [a real game-feature run](https://aitelier.linxuhao.app/#/projects/jinyong-hud). Reads are open to anyone; writes require the Cloudflare Access allowlist ([how that split works](deploy-docker-cloudflare.md)).
 
@@ -38,7 +38,7 @@ A typical run with the DPE software-delivery pipeline:
 3. **Inspect the trace.** Every prompt, response, and tool call is in an append-only audit log — answer "why did it do that?" for any step, after the fact.
 4. **Run the result.** The generated project (code + tests + README) lands in your workspace, ready to run.
 
-#### Recorded demo: the e-commerce run
+### Recorded demo: the e-commerce run
 
 The DPE pipeline planning, building, and reviewing a real e-commerce app — a customer storefront **and** an admin panel — end to end: **66 pipeline steps, 0 failures, entirely on cheap non-frontier models** (DeepSeek — no GPT/Claude/Gemini in the loop). *Separately*, when a bug report was later fed back in, AItelier diagnosed and fixed its own code (see below).
 
@@ -63,9 +63,9 @@ The DPE pipeline planning, building, and reviewing a real e-commerce app — a c
 - Re-pointed at the existing codebase with a bug report, AItelier **diagnosed the root cause and authored the fix itself**.
 - The intelligence is in the **orchestration**, not the model bill — the whole pipeline runs on DeepSeek `v4-flash` / `v4-pro`.
 
-> Honest caveat: the cart bug above slipped past the pipeline's verifier because it reviews code *statically* and doesn't yet run the app — see [Project status](../README.md#project-status) and [Roadmap](../README.md#roadmap). Finding it required running the app by hand; AItelier then fixed it.
+> Honest caveat: the bug in that later report (in the cart) slipped past the pipeline's verifier because it reviews code *statically* and doesn't yet run the app — see [Project status](../README.md#project-status) and [Roadmap](../README.md#roadmap). Finding it required running the app by hand; AItelier then fixed it.
 
-### Generate a workflow from a description
+## Generate a workflow from a description
 
 **Don't want to hand-write a pipeline? Describe it.** ✅ *Works today.* From any external agent [over MCP](../README.md#use-aitelier-from-another-agent-mcp), the `generate_pipeline` tool turns a plain-language workflow into a real, runnable [SkillFlow](https://github.com/linxuhao/SkillFlow) pipeline — grounded in the live tool registry, self-provisioning any tools it needs, and gated before it ships. No YAML by hand, no server restart.
 

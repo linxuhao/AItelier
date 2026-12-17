@@ -129,83 +129,13 @@ creation is kept on subsequent starts.
 ## Install and update the host service
 
 The repository installer is `deploy/install_dsh_host.py`; the `.service` beside
-it is a template and must be rendered rather than copied directly. It needs
-Linux, Python 3.12+ with venv/pip (`python3.12-venv` on Ubuntu/Debian), Git,
-Docker, and a systemd user session. It can
+it is a template and must be rendered rather than copied directly (prerequisites
+are listed in the steps below). It can
 run before any AItelier container exists. No global Node, npm or DSH install is
 required: `docker build --target dsh-runtime` installs the committed npm lockfile,
 then a temporary, never-started container exports Node and its dependencies.
 The temporary container is removed. Versioned installation directories avoid
 overwriting modules used by active drivers.
-
-Follow [the clean-checkout steps](#resident-dsh-drivers-install-from-a-clean-checkout-linux) below.
-`--no-start` prepares `.venv` (including `pip install -e .`), the runtime, shared
-state, a new identity pepper if needed, `.env` and the generated user unit.
-Start the backend with that `.env`, then enable/start the user unit. For a
-backend that already uses driver identity, omit `--no-start` to enable/start
-the service immediately. This does not restart an already-running service or
-any Docker service; a modified unit takes effect on its next restart.
-
-```bash
-python3.12 deploy/install_dsh_host.py --help
-python3.12 deploy/install_dsh_host.py
-systemctl --user status aitelier-dsh-host.service
-# After active work has settled, apply a changed unit/runtime:
-systemctl --user restart aitelier-dsh-host.service
-```
-
-Paths are resolved from the checkout and installing user's `HOME`; neither the
-author's username nor `~/AItelier` is required. `--repo`, `--runtime-dir`,
-`--api-url` and `--service-name` support explicit installation locations and
-isolated rehearsals. `AITELIER_SECRETS_DIR` follows the invoking environment or
-`.env`, defaulting to `~/.aitelier-secrets`; it must be a host path. The data
-root follows the Compose contract, `$HOME/.AItelier`. Preserve the original
-`AITELIER_DRIVER_TOKEN_PEPPER` when restoring an existing identity database:
-the installer refuses to silently replace it. Model and GitHub keys are never
-printed or embedded in the unit; Git uses the repository's secret-file helper.
-
-For an existing container-mode installation, stop its managed drivers through
-the dashboard before running the installer. It refuses to switch an enabled
-container controller into host mode, preventing duplicate roots. Existing
-driver tokens, sessions, notes and cursors stay in place and the same drivers
-can then be started on the host. If driver identity was previously disabled,
-recreate the backend with the updated `.env` before starting project drivers.
-
-Boot startup needs an enabled user unit and lingering:
-`loginctl enable-linger "$USER"` (may require administrator authorization on
-your distribution). Docker manages backend startup separately. A manually
-stopped DSH service is not started by `aitelier server`; use `systemctl --user
-start aitelier-dsh-host.service`. Stopping the user service preserves enabled
-driver rows, so its next start resumes those sessions. To keep one driver off,
-stop that project through the dashboard instead.
-
-Existing authenticated writers can use:
-
-```text
-GET  /api/dsh-drivers
-POST /api/dsh-drivers/{project_id}/start   {"provider":"...", "model":"..."}
-POST /api/dsh-drivers/{project_id}/stop
-```
-
-The dashboard's Start button posts `{}` to the start endpoint. An ABSENT `model`
-is not the same as naming `driver`: with no model named, the start takes the
-project's role route — director -> `driver` for every ordinary project, and
-steward -> `steward` for the reserved project `aitelier-home`. Naming a `model`
-still overrides that project's row, so the previous workaround of sending a
-hand-written request naming `steward` is no longer needed:
-
-```bash
-curl -X POST .../api/dsh-drivers/aitelier-home/start -H 'X-AItelier-Admin-Token: ...' -d '{}'
-# provisions aitelier-home with model=steward (ordinary projects get driver)
-curl -X POST .../api/dsh-drivers/aitelier-home/start -H 'X-AItelier-Admin-Token: ...' -d '{"provider":"aitelier","model":"my-route"}'
-# an explicitly named model wins for that project's row
-```
-
-The runtime-only context/activity/heartbeat endpoints authenticate the exact
-managed driver token. For a local development installation, `AITELIER_DSH_BIN`
-can select an installed DSH executable and `AITELIER_DSH_API_URL` overrides the
-default loopback backend URL. Use a complete `dsh` installation from this pinned
-version, not an older globally installed command.
 
 ### Resident DSH drivers: install from a clean checkout (Linux)
 
@@ -273,7 +203,7 @@ by AItelier. The checkout may live outside `~/AItelier`.
 **The steward** (the owner's assistant, with Slack/WeChat channels) is the
 driver of one reserved project, `aitelier-home`, and a fresh backend has none:
 create that project and start its driver on the `steward` route once, as
-[the driver guide](#the-steward-project-aitelier-home) shows.
+[The steward](#the-steward-project-aitelier-home) shows.
 
 **Startup and shutdown:** the backend uses Docker's `unless-stopped` policy;
 the separate DSH service is enabled at boot by the commands above. Restarting
@@ -295,8 +225,71 @@ their existing Docker deployment procedure. View service status/logs with
 `systemctl --user status aitelier-dsh-host.service` and
 `journalctl --user -u aitelier-dsh-host.service -f`.
 
-See [the driver guide](#install-and-update-the-host-service)
-for options, existing container-driver migration and state paths.
+See [Installer options, migration and driver API](#installer-options-migration-and-driver-api)
+below for options, existing container-driver migration and state paths.
+
+### Installer options, migration and driver API
+
+`--no-start` prepares `.venv` (including `pip install -e .`), the runtime, shared
+state, a new identity pepper if needed, `.env` and the generated user unit.
+Start the backend with that `.env`, then enable/start the user unit. For a
+backend that already uses driver identity, omit `--no-start` to enable/start
+the service immediately. This does not restart an already-running service or
+any Docker service; a modified unit takes effect on its next restart.
+
+```bash
+python3.12 deploy/install_dsh_host.py --help
+```
+
+Paths are resolved from the checkout and installing user's `HOME`; neither the
+author's username nor `~/AItelier` is required. `--repo`, `--runtime-dir`,
+`--api-url` and `--service-name` support explicit installation locations and
+isolated rehearsals. `AITELIER_SECRETS_DIR` follows the invoking environment or
+`.env`, defaulting to `~/.aitelier-secrets`; it must be a host path. The data
+root follows the Compose contract, `$HOME/.AItelier`. Preserve the original
+`AITELIER_DRIVER_TOKEN_PEPPER` when restoring an existing identity database:
+the installer refuses to silently replace it. Model and GitHub keys are never
+printed or embedded in the unit; Git uses the repository's secret-file helper.
+
+For an existing container-mode installation, stop its managed drivers through
+the dashboard before running the installer. It refuses to switch an enabled
+container controller into host mode, preventing duplicate roots. Existing
+driver tokens, sessions, notes and cursors stay in place and the same drivers
+can then be started on the host. If driver identity was previously disabled,
+recreate the backend with the updated `.env` before starting project drivers.
+
+`loginctl enable-linger "$USER"` (in the steps above) may require administrator
+authorization on your distribution. Stopping the user service preserves enabled
+driver rows, so its next start resumes those sessions. To keep one driver off,
+stop that project through the dashboard instead.
+
+Existing authenticated writers can use:
+
+```text
+GET  /api/dsh-drivers
+POST /api/dsh-drivers/{project_id}/start   {"provider":"...", "model":"..."}
+POST /api/dsh-drivers/{project_id}/stop
+```
+
+The dashboard's Start button posts `{}` to the start endpoint. An ABSENT `model`
+is not the same as naming `driver`: with no model named, the start takes the
+project's role route — director -> `driver` for every ordinary project, and
+steward -> `steward` for the reserved project `aitelier-home`. Naming a `model`
+still overrides that project's row, so the previous workaround of sending a
+hand-written request naming `steward` is no longer needed:
+
+```bash
+curl -X POST .../api/dsh-drivers/aitelier-home/start -H 'X-AItelier-Admin-Token: ...' -d '{}'
+# provisions aitelier-home with model=steward (ordinary projects get driver)
+curl -X POST .../api/dsh-drivers/aitelier-home/start -H 'X-AItelier-Admin-Token: ...' -d '{"provider":"aitelier","model":"my-route"}'
+# an explicitly named model wins for that project's row
+```
+
+The runtime-only context/activity/heartbeat endpoints authenticate the exact
+managed driver token. For a local development installation, `AITELIER_DSH_BIN`
+can select an installed DSH executable and `AITELIER_DSH_API_URL` overrides the
+default loopback backend URL. Use a complete `dsh` installation from this pinned
+version, not an older globally installed command.
 
 ## The steward (project `aitelier-home`)
 

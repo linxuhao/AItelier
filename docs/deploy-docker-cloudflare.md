@@ -25,7 +25,7 @@ mentioning permissions:
 mkdir -p ~/.AItelier/godot-control
 mkdir -p ~/.aitelier-secrets && chmod 700 ~/.aitelier-secrets
 printf '%s' "<your-key>" > ~/.aitelier-secrets/<KEY_NAME> && chmod 600 ~/.aitelier-secrets/<KEY_NAME>
-# <KEY_NAME> comes from YOUR provider tables — the probe in Quick Start prints the list.
+# <KEY_NAME> comes from YOUR provider tables — the probe in the README's Quick Start prints the list.
 # The steward's media and connection secrets, also bind-mounted:
 mkdir -p -m 700 ~/.local/share/dsh-director/media ~/.local/share/aitelier/media-staging \
   ~/.local/share/aitelier/steward-mcp-secrets
@@ -34,6 +34,7 @@ mkdir -p -m 700 ~/.local/share/dsh-director/media ~/.local/share/aitelier/media-
 [ "$(id -u):$(id -g)" = 1000:1000 ] || printf 'AITELIER_UID=%s\nAITELIER_GID=%s\n' "$(id -u)" "$(id -g)" >> .env
 ```
 
+The probe that prints your key names is in the README's [Quick Start](../README.md#quick-start).
 `deploy/install_dsh_host.py` ([Resident DSH drivers](dsh-driver.md#resident-dsh-drivers-install-from-a-clean-checkout-linux)) does all of this for you.
 
 Keys in `.env` also work (`env_file:` passes them through, and the resolver

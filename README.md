@@ -39,7 +39,7 @@ flowchart LR
 
 | level | lives | it may | it may not |
 |---|---|---|---|
-| **Steward** | one per person, for good | talk with you, remember, read every project, propose actions for you to approve; with the backend, hand your words to a project's director and use the connections you add (an outward action waits for the person who asked to confirm it) | touch any project's files: no `bash`, `read`, `write`, `edit`, no workers, no plans |
+| **Steward** | one per person, for good | talk with you, remember, read every project, propose actions for you to approve; with the backend, hand your words to a project's director and use the connections you add (a connection tool marked outward - every new tool is, unless its server declares it read-only - runs only after the person who asked confirms it) | touch any project's files: no `bash`, `read`, `write`, `edit`, no workers, no plans |
 | **Director** | one per project or goal | take work items, pick a reviewed template and freeze a plan, dispatch a worker, re-run the plan's checks, ask you, sleep when idle | — (by protocol it plans and checks rather than doing the task) |
 | **Worker** | one per task, until its plan is finished | edit files in scope, run commands, commit, report each item | start workers, create or finish plans, ask you, go dormant |
 
@@ -58,8 +58,9 @@ diagram, with several projects and the plan's checks, is in
   for the same context window; each level compacts only what it needs.
 - **Small blast radius.** The steward, which reads your messages and, through the connections you
   add in the backend, mail and the web, has no file or shell tools on any project: it reaches a
-  project only through a proposal you approve or a handoff to its director, and any outward action
-  through a connection waits for the person who asked to confirm it. A worker sees one plan and
+  project only through a proposal you approve or a handoff to its director, and a connection tool
+  marked outward (every new tool is, unless its server declares it read-only; the owner can untick
+  it) runs only after the person who asked confirms it. A worker sees one plan and
   cannot start more workers.
 - **The right model at each level.** Cheap, fast models can run the workers while a stronger one
   directs.
@@ -75,7 +76,7 @@ run — is registered against it and leaves per-criterion evidence. **A complete
 candidate, not a verified capability**; verifying a node is a separate, explicit step over the
 evidence recorded for each criterion, and a failure stays on the record. Directors wait on State changes instead of polling,
 and keep a per-project notebook of rules. Details, API and MCP tools:
-[The State DAG in detail](docs/state-graph.md#the-state-dag-in-detail) and [docs/state-graph.md](docs/state-graph.md).
+[The State DAG in detail](docs/state-graph.md#the-state-dag-in-detail).
 
 ## Ways to use it
 
@@ -104,13 +105,13 @@ that capability has [its own guide](docs/pipelines.md).
 
 Honest, current state — so nothing here reads as more finished than it is.
 
-**Legend:** ✅ Available today (built & tested)  ·  🚧 In progress  ·  📝 Planned (not built)  ·  🔭 Long-term vision
+**Legend:** ✅ Available today (built & tested)  ·  📝 Planned (not built)  ·  🔭 Long-term vision
 
 | Capability | Status |
 | --- | --- |
 | **Steward / director / worker agent** for DeepSeek Harness, no backend needed — a resident director that plans, dispatches and checks native DSH workers, or a steward with memory; npm [`aitelier-dsh-director`](docs/steward-and-director-in-dsh.md) | ✅ Available today (0.1.8) |
 | **Resident directors and steward in the backend** — one DSH director per State DAG, the steward as project `aitelier-home`, Slack and WeChat chat channels, proposals approved by the owner | ✅ Available today |
-| **Family care** — family group chats answered only from what each group may know, family memory and lists, reminders, connections whose outward actions wait for confirmation | ✅ Available today (backend steward) |
+| **Family care** — family group chats (replies checked by code for codes, private project names and host paths), family memory and lists, reminders, connections whose tools marked outward wait for confirmation | ✅ Available today (backend steward) |
 | Persistent **State DAG** — revisioned goals, dependencies, attempts, evidence, acceptance and driver/API access | ✅ Implemented and tested; private project DAG viewer, no automatic legacy migration |
 | **MCP endpoint + DeepSeek Harness plugin** — State DAG and pipeline tools for any MCP-speaking agent | ✅ Available today |
 | **Deterministic pipelines on [SkillFlow](https://github.com/linxuhao/SkillFlow)** — durable workflow-graph execution, tools, checkpoints, append-only trace; a tool directors can call | ✅ Available today |
@@ -231,43 +232,49 @@ Deterministic pipelines are **SkillFlow graphs** of stateless agent steps. The S
 AItelier's direction is a **project-scoped personal agent with family care**: a steward (管家)
 that looks after a person and their family — conversation, memory, family group chats,
 connections, scheduled and confirmed actions — and a director that runs each of their projects.
-Each item says where it stands: ✅ on `main` today, 🚧 in progress (with its source),
-📝 planned (nothing built yet).
+Each item says where it stands: ✅ on `main` today (with its code or doc), 📝 planned or open
+(nothing built yet).
 
 **The steward and family care**
 - ✅ **Conversation and memory** on the dashboard, Slack and WeChat, one memory across channels
   ([the steward](docs/dsh-driver.md#the-steward-project-aitelier-home),
   `integrations/dsh-director/lib/memory/`).
 - ✅ **Family group chats** — bound WeChat groups and Slack private channels, where the steward
-  answers only from what that group may know (public projects, family memory, that group's lists)
-  and code checks every reply before it is posted (`core/state_groups.py`,
-  `integrations/dsh-director/steward.md`).
+  is told to answer only from what that group may know (public projects, family memory, that
+  group's lists; `integrations/dsh-director/steward.md`), and code checks every reply for codes,
+  private project names and host paths before it is posted (`exit_check` in `core/state_groups.py`).
 - ✅ **Family memory and lists** — per-group family memory (`note_family_memory` /
-  `list_family_memory` in `core/state_commands.py`) and each group's shopping and to-do lists.
+  `list_family_memory` in `core/state_groups.py`) and each group's shopping and to-do lists
+  (`core/state_lists.py`).
 - ✅ **Scheduled actions** — reminders for the owner (a daily brief is one), reminders posted to a
   family group, and a one-time reminder a member asks for in the group (`core/state_steward.py`).
 - ✅ **Connections and confirmed actions** — MCP connections the owner registers on the dashboard,
   private or public to the family, each tool off until allowed, OAuth authorized by the owner
-  (`core/state_steward_connections.py`, `core/steward_oauth.py`); an outward call runs only after
-  the person who asked confirms it (`request_confirmation` → `run_confirmed`,
+  (`core/state_steward_connections.py`, `core/steward_oauth.py`); a tool marked outward (every new
+  tool is, unless its server declares it read-only; the owner can untick it) runs only after the
+  person who asked confirms it (`request_confirmation` → `run_confirmed`,
   `core/state_steward_confirmations.py`). A capabilities panel sets which tool does each basic
   job (`core/state_steward_capabilities.py`).
 - ✅ **Group media kept without a mention** — behind a per-group switch, off by default, kept one
   day ([design/steward-group-media.md](design/steward-group-media.md), `set_group_media_keep` in
   `core/state_groups.py`).
-- 🚧 **Open questions from that design** — whether kept group media should be protected from the
+- **Open questions from that design** (not being built) — whether kept group media should be protected from the
   media library's eviction (an owner decision), and whether its per-group hourly bound suits a
   busy group (unmeasured) ([design/steward-group-media.md](design/steward-group-media.md#open-questions-this-delta-leaves-to-measurement)).
 - Known gaps today, with no design on `main`: a standalone steward (no backend) has chat channels
-  but no family groups, handoff or connections; a Slack group has no media switch.
+  but no family groups, handoff, connections or confirmations, no reminders or daily brief, no
+  dashboard, and receives a chat attachment only as a placeholder
+  ([integrations/dsh-director/README.md](integrations/dsh-director/README.md#a-steward-instead-of-a-director));
+  a Slack group has no media switch.
 
 **Directors and projects**
 - ✅ One resident director per State DAG, frozen plans from reviewed templates, checks re-run by
   the director ([docs/dsh-driver.md](docs/dsh-driver.md#todo-plans)); several drivers on one
   project with claims and leases ([docs/driver-claims.md](docs/driver-claims.md)); external
   drivers with their own identity ([docs/driver-identity.md](docs/driver-identity.md)).
-- 🚧 **The 2.0 release** — prepared, not published: full-suite run on one frozen commit, upgrade
-  rehearsal, clean image and package checks ([docs/release-2.0.md](docs/release-2.0.md)).
+- 📝 **The 2.0 release** — not released; its checklist (full-suite run on one frozen commit,
+  upgrade rehearsal, image and package checks) is still open
+  ([docs/release-2.0.md](docs/release-2.0.md), 2026-09-08).
 
 **Pipelines**
 - ✅ SkillFlow engine, the DPE software-delivery pipeline, and pipelines generated from a

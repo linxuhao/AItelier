@@ -12,8 +12,8 @@ The MCP/internal-driver tools `state_graph_help`, `state_graph_read` and
 `state_graph_write` expose the same typed contracts as `/api/state`. State data
 reads require writer authorization. Existing DPE pipelines and task/project UI
 remain compatible; legacy tasks are imported only explicitly and never inherit
-verified status. See [architecture, usage, trust boundaries and rollout](state-graph.md)
-and the [offline real-engine demonstration](../examples/state_graph_demo.py).
+verified status. Architecture, usage, trust boundaries and rollout follow below; see also
+the [offline real-engine demonstration](../examples/state_graph_demo.py).
 The authenticated `send_director_message`, `list_director_messages`,
 `acknowledge_director_message`, and `resolve_director_message` State actions provide
 project inboxes with durable delivery events; REST exposes the same closed v2

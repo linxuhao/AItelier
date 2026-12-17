@@ -25,10 +25,12 @@ code), you run most things from your phone:
   exact line `同意 proposal <id>` / `拒绝 proposal <id>` (a few kinds, such as loosening a
   connection's egress guard, are approvable only on the dashboard);
 - send photos, PDFs and office documents for it to read, set reminders and get a daily brief, and
-  use its connections (web search, image generation, documents, a browser) - anything that acts on
-  the outside asks you to confirm first;
-- let it answer in bound family group chats, from public projects, family memory and shared
-  shopping and to-do lists only, never from your private conversation.
+  use its connections (web search, image generation, documents, a browser) - a connection tool
+  marked outward (every new tool is, unless its server declares it read-only; you can untick it)
+  asks you to confirm first;
+- let it answer in bound family group chats, where it is told to answer from public projects,
+  family memory and shared shopping and to-do lists only, never from your private conversation,
+  and code checks each reply for codes, private project names and host paths before it is posted.
 
 What stays on the dashboard is setup and the sensitive switches: binding accounts, the WeChat QR,
 connections and their per-tool permissions, and the capabilities panel. Standalone, without a

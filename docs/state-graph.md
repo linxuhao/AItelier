@@ -1,5 +1,86 @@
 # Persistent State DAG and workflow execution
 
+## The State DAG in detail
+
+AItelier provides a **State DAG** for long-lived goals, revisioned acceptance
+contracts, dependencies and evidence. The driver (director) chooses a ready goal and
+dispatches a native worker or, when one fits, a SkillFlow workflow, which still owns its own
+steps, loops, retries and checkpoints.
+**A completed worker or workflow attempt produces a candidate, not a verified product capability.**
+
+The MCP/internal-driver tools `state_graph_help`, `state_graph_read` and
+`state_graph_write` expose the same typed contracts as `/api/state`. State data
+reads require writer authorization. Existing DPE pipelines and task/project UI
+remain compatible; legacy tasks are imported only explicitly and never inherit
+verified status. See [architecture, usage, trust boundaries and rollout](state-graph.md)
+and the [offline real-engine demonstration](../examples/state_graph_demo.py).
+The authenticated `send_director_message`, `list_director_messages`,
+`acknowledge_director_message`, and `resolve_director_message` State actions provide
+project inboxes with durable delivery events; REST exposes the same closed v2
+contract at `/api/state/director-messages/<action>`. The v2 lifecycle distinguishes
+explicit-inbox `transient` deliveries from `standing` guidance that remains in a
+bounded, redacted PostCompact recovery projection until resolved. Existing v1 rows
+migrate as transient without losing their message, delivery, event or idempotency audit.
+The [State Project frontend and migration preparation guide](state-project-ui-migration.md)
+covers project DAG browsing, exact-run graph versions, protected historical references
+and held shadow migration rehearsal.
+The [project-first dashboard guide](project-dashboard-ux.md) covers the default State DAG workspace,
+separate Runs/Pipelines navigation, readable node badges and actual run history.
+
+### Wait for state changes and onboard another agent
+
+Use `state_graph_read(action="wait_for_state_change", arguments={"project_id":
+"my-project", "after": 0, "timeout_seconds": 30})` and persist the returned
+`next_after` cursor. Matching durable events return immediately; unchanged state
+waits without repeated model-driven queries. Workflow stops and pauses are
+reconciled into State observations, with bounded recovery for missed notifications.
+A timeout does not stop a worker, and completion never verifies a goal.
+
+Agents can load the MCP prompt `state_graph_driver`, the resource
+`aitelier://state/driver-guide`, or `driver_guide` from `state_graph_help`.
+Each State project also has a driver notebook made only of entries:
+`write_driver_note_entry` / `supersede_driver_note_entry` /
+`delist_driver_note_entry` write it (every entry is a rule; in-flight state goes
+to the State DAG - attempts, node holds, issues, node priority - and
+`force="informational"` is refused), `get_driver_note` returns the index of
+current entries (`include_superseded=true` adds retired ones),
+`search_driver_note_entries` searches entry assertions and bodies, and
+bounded/redacted `search_driver_note_history` plus
+`driver_note_history` keep the retired free-text sections readable, so different
+directors manage projects in parallel without sharing notes or event cursors. `wait_for_state_change` keeps its
+single-project compatibility defaults and adds `filter_mode="any"` for OR-style
+waits; `note_after_revision` is retired and refused, because the notebook
+revision no longer advances.
+See the [agent driver guide](state-agent-driver.md) for external evidence,
+cursor scope, ownership and handoff rules.
+
+The [2.0 release checklist](release-2.0.md) separates implemented features
+from distribution checks still required before a public release.
+
+### Use State DAG without workflows
+
+Your own director, subagents, CI or proof-checking harness can register an
+external attempt, submit a scoped artifact/report and per-criterion evidence,
+and verify a node without creating a SkillFlow Run. Workflow and external
+attempts share the same acceptance and invalidation rules. External completion
+is still only a candidate.
+
+A dedicated authenticated, headless State HTTP/MCP server starts with
+`python -m api.state_only --db /absolute/private/state.sqlite` and a configured
+`AITELIER_STATE_TOKEN`; it does not import or start SkillFlow, a scheduler,
+workspace manager or model registry. The package's install dependencies are not
+yet split into a separate minimal wheel. See [the integration/standalone guide](state-external-harness.md)
+and [the real own-harness example](../examples/external_harness_demo.py).
+
+Design authors can use [lightweight design search and impact](design-search-impact.md)
+to find exact-version candidates, record direct conflicts and inspect affected
+bindings. These read-only helpers reuse State revisions/baselines; they do not
+introduce a solver, vector database or automatic acceptance.
+
+Callers of the native UI text observation option can follow the
+[native UI text facts guide](ui-text-facts.md) for a normal example and its
+evidence limits.
+
 ## Project UI and migration preparation
 
 The project DAG viewer (an opened project's graph and working notes read publicly, per the owner's ruling of 2026-09-22, note://aitelier/546f3b521eca), exact-run historical graphs, stable source binding,

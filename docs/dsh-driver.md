@@ -138,7 +138,7 @@ then a temporary, never-started container exports Node and its dependencies.
 The temporary container is removed. Versioned installation directories avoid
 overwriting modules used by active drivers.
 
-Follow [the clean-checkout README steps](../README.md#resident-dsh-drivers-install-from-a-clean-checkout-linux).
+Follow [the clean-checkout steps](#resident-dsh-drivers-install-from-a-clean-checkout-linux) below.
 `--no-start` prepares `.venv` (including `pip install -e .`), the runtime, shared
 state, a new identity pepper if needed, `.env` and the generated user unit.
 Start the backend with that `.env`, then enable/start the user unit. For a
@@ -207,6 +207,97 @@ can select an installed DSH executable and `AITELIER_DSH_API_URL` overrides the
 default loopback backend URL. Use a complete `dsh` installation from this pinned
 version, not an older globally installed command.
 
+### Resident DSH drivers: install from a clean checkout (Linux)
+
+(To run one director or steward with no backend at all - a single DSH process and plain files -
+see [Run a director or steward in DSH](steward-and-director-in-dsh.md).)
+
+The optional built-in director runs **one DSH driver per State DAG on the host**;
+the AItelier backend stays in Docker. Drivers and native subagents have full
+access as the installing Linux user, use independent worktrees, and can call
+Git, Docker and installed agent CLIs. State, inboxes, model routing, live history
+and driver controls remain in AItelier's dashboard. AItelier pytest still runs
+only in disposable containers, not on the host or in the production backend.
+
+Prerequisites: Python 3.12+ with `venv`/pip, Git, working Docker with Compose v2,
+and a systemd user session (`systemctl --user`). Use the same user and `HOME` for
+the backend and drivers. On Ubuntu/Debian, install `python3.12-venv` if
+`python3.12 -m venv` reports missing `ensurepip`. Complete the model-key setup in the README's [Quick Start](../README.md#quick-start).
+Set `GITHUB_TOKEN` as a secret file if private GitHub clone/push is
+needed. Provider keys are read by the backend model gateway. The shipped example
+routes (`model_routes.example.json`) read these key files, tried in this order;
+each of the three routes below ends with pay-as-you-go DeepSeek, so
+`DEEPSEEK_API_KEY` alone serves them, and each other key only adds a cheaper plan
+in front of it:
+
+| Route | Used by | Key files, in order |
+|---|---|---|
+| `driver` | each project's director | `GO_API_KEY`, `DEEPSEEK_API_KEY` |
+| `worker` | the directors' native subagents | `GO_API_KEY` / `OLLAMA_API_KEY` (rotated), then `DEEPSEEK_API_KEY` |
+| `steward` | the steward (project `aitelier-home`) | `OLLAMA_API_KEY`, `GO_API_KEY`, `DEEPSEEK_API_KEY` |
+
+From the repository root, **before the first backend start**:
+
+```bash
+# Creates .venv, installs Python deps (and the steward's PDF reader), builds the
+# Dockerfile's dsh-runtime stage from the committed npm lockfile, and renders a
+# service for this checkout. It also creates the directories docker-compose.yml
+# bind-mounts (as you, not root), writes your uid/gid to .env as
+# AITELIER_UID/AITELIER_GID, and reports a missing ffprobe. Safe to rerun.
+# No preinstalled Node/DSH, production image or migration /tmp files needed.
+python3.12 deploy/install_dsh_host.py --no-start
+
+docker compose up -d --build aitelier
+systemctl --user enable --now aitelier-dsh-host.service
+loginctl enable-linger "$USER"     # start the user service at boot without login
+```
+
+**Before starting any driver, decide its mandate.** Directors run with full
+access and no approval prompts, so their standing goal is an authorization you
+grant. The repository ships a neutral default
+(`integrations/dsh-driver/goal.md`) that asks the owner before any push,
+publish, deploy or other outward or irreversible action. To grant more, write
+your own mandate to `~/.AItelier/director-goal.md` (`chmod 600`); it replaces the
+default for every backend-managed director on this host at its next start. A
+standalone director (`integrations/dsh-director` with the local host) never reads
+it: its standing goal is the host's `objective`. See
+[Standing director goal](#standing-director-goal-and-connection-recovery).
+
+The installer creates the identity pepper secret if absent, enables driver
+identity in `.env`, and selects host mode in `~/.AItelier/dsh-drivers/runtime.json`.
+It preserves existing credentials, sessions and cursors. It does not create
+projects or start their agents: open **Driver status** on the dashboard and
+start the desired State DAG's driver. That driver's own token is provisioned
+by AItelier. The checkout may live outside `~/AItelier`.
+
+**The steward** (the owner's assistant, with Slack/WeChat channels) is the
+driver of one reserved project, `aitelier-home`, and a fresh backend has none:
+create that project and start its driver on the `steward` route once, as
+[the driver guide](#the-steward-project-aitelier-home) shows.
+
+**Startup and shutdown:** the backend uses Docker's `unless-stopped` policy;
+the separate DSH service is enabled at boot by the commands above. Restarting
+the backend leaves DSH running and reconnecting. If you manually stop the DSH
+service, `aitelier` / `aitelier server` starts only the backend; start DSH with
+`systemctl --user start aitelier-dsh-host.service`. To stop both:
+
+```bash
+systemctl --user stop aitelier-dsh-host.service
+docker compose stop aitelier
+```
+
+**Updates:** after updating the checkout, rerun
+`python3.12 deploy/install_dsh_host.py`. It reuses a matching runtime, installs
+changed runtime dependencies in a separate release directory, and leaves active
+drivers running. Apply a changed service/runtime when their work is settled:
+`systemctl --user restart aitelier-dsh-host.service`. Backend upgrades retain
+their existing Docker deployment procedure. View service status/logs with
+`systemctl --user status aitelier-dsh-host.service` and
+`journalctl --user -u aitelier-dsh-host.service -f`.
+
+See [the driver guide](#install-and-update-the-host-service)
+for options, existing container-driver migration and state paths.
+
 ## The steward (project `aitelier-home`)
 
 The steward is not a separate service: it is the driver of the one State project
@@ -231,7 +322,7 @@ there is no steward until you create it and start its driver, once:
 3. The project list now shows the **Steward** card pinned first.
 
 The `steward` route needs a vision-capable candidate (it reads photos and PDF
-pages); the keys it uses are listed in the README. On the host, the steward
+pages); the keys it uses are listed under [Resident DSH drivers](#resident-dsh-drivers-install-from-a-clean-checkout-linux). On the host, the steward
 needs `pypdfium2` in the checkout's `.venv` to read PDFs and `ffprobe` on the
 service's PATH for voice and video messages; `deploy/install_dsh_host.py`
 installs the first and reports the second. Its memory dates things in the
@@ -350,7 +441,7 @@ OpenCodeGo and Ollama Cloud DeepSeek V4.1 Flash, using the existing `GO_API_KEY`
 and `OLLAMA_API_KEY` secret files, and falls back to pay-as-you-go DeepSeek
 (`DEEPSEEK_API_KEY`) when neither can serve, so an install holding only the
 DeepSeek key can still dispatch workers. The keys each route needs are listed in
-[the README](../README.md#resident-dsh-drivers-install-from-a-clean-checkout-linux).
+[the clean-checkout steps](#resident-dsh-drivers-install-from-a-clean-checkout-linux).
 
 The State subscription requests a 240-second wait, below Node fetch's default
 300-second response-header timeout. Ordinary timeouts stay inside the runtime

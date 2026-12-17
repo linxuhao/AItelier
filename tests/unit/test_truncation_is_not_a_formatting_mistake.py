@@ -558,6 +558,9 @@ PROSE_CONSTANT_EXEMPTIONS = {
         "JSON schema for structured state output validation",
     ("core/state_attempt_schema.py", "OWNERS_TABLE"):
         "table-name templated SQL DDL for the external attempt owners table",
+    ("core/state_attempt_schema.py", "GIT_CUSTODY_SCHEMA"):
+        "SQL DDL and tamper-refusal triggers for the per-project platform Git "
+        "custody tables",
     ("core/state_design.py", "SCHEMA"):
         "SQL DDL schema for the design tables",
     ("core/state_driver_index.py", "ENTRY_SCHEMA"):

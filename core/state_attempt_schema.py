@@ -102,6 +102,15 @@ CREATE TABLE IF NOT EXISTS state_git_projects (
               AND repo_key NOT GLOB '*[^A-Za-z0-9_-]*'),
     created_at TEXT NOT NULL
 );
+CREATE TRIGGER IF NOT EXISTS state_git_projects_immutable
+BEFORE UPDATE ON state_git_projects
+WHEN NEW.project_id IS NOT OLD.project_id
+  OR NEW.repo_key IS NOT OLD.repo_key
+  OR NEW.created_at IS NOT OLD.created_at
+BEGIN SELECT RAISE(ABORT,'project custody mappings are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS state_git_projects_no_delete
+BEFORE DELETE ON state_git_projects
+BEGIN SELECT RAISE(ABORT,'project custody mappings are never deleted'); END;
 CREATE TABLE IF NOT EXISTS state_git_custody (
     project_id TEXT NOT NULL,
     commit_sha TEXT NOT NULL
@@ -144,6 +153,23 @@ WHEN NEW.intake_kind='delta' AND NOT EXISTS (
     WHERE b.project_id=NEW.project_id AND b.commit_sha=NEW.base_commit_sha
       AND b.state='present')
 BEGIN SELECT RAISE(ABORT,'a delta base must be a present same-project custody commit'); END;
+CREATE TRIGGER IF NOT EXISTS state_git_custody_immutable_update
+BEFORE UPDATE ON state_git_custody
+WHEN NEW.project_id IS NOT OLD.project_id
+  OR NEW.commit_sha IS NOT OLD.commit_sha
+  OR NEW.tree_sha IS NOT OLD.tree_sha
+  OR NEW.bundle_sha256 IS NOT OLD.bundle_sha256
+  OR NEW.closure_sha256 IS NOT OLD.closure_sha256
+  OR NEW.intake_kind IS NOT OLD.intake_kind
+  OR NEW.base_commit_sha IS NOT OLD.base_commit_sha
+  OR NEW.ref_name IS NOT OLD.ref_name
+  OR NEW.created_at IS NOT OLD.created_at
+  OR NOT (OLD.state='present' AND NEW.state='released'
+          AND OLD.released_at IS NULL AND NEW.released_at IS NOT NULL)
+BEGIN SELECT RAISE(ABORT,'custody rows are immutable except present-to-released'); END;
+CREATE TRIGGER IF NOT EXISTS state_git_custody_no_delete
+BEFORE DELETE ON state_git_custody
+BEGIN SELECT RAISE(ABORT,'custody rows are never deleted'); END;
 CREATE TABLE IF NOT EXISTS state_git_custody_intake (
     intake_id TEXT PRIMARY KEY
         CHECK(typeof(intake_id)='text' AND length(intake_id)>0),

@@ -13,6 +13,14 @@ that create the custody root or a project repository refuse without touching
 the filesystem. The additive SQLite tables live in core.state_attempt_schema
 and are visible to the privacy classification; no production reader or writer
 is switched on by this module.
+
+Git commands run under the closed backend environment from ``core.closed_git``
+(``closed_env()``: no inherited backend env/secrets or Git routing, no replace
+objects, no lazy fetch, no protocols) and through ``closed_git.run`` wherever
+that closed command set admits the operation. Repository provisioning writes
+local configuration and ``git init`` runs with the same closed environment,
+because the closed profile deliberately refuses configuration writes and only
+admits ``git init`` with an explicit ``--template=`` argument.
 """
 from __future__ import annotations
 
@@ -25,16 +33,19 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 
-from core import datadir
+from core import closed_git, datadir
 from core.state_graph import StateConflict
 
 __all__ = [
     "FEATURE_ENV", "enabled",
     "ROOT_DIRNAME", "LOCK_FILENAME", "HOOKS_DIRNAME",
+    "ROOT_LOCK_FILENAME", "TEMP_REPO_PREFIX",
     "custody_root", "ensure_custody_root", "repo_key", "project_repo_path",
-    "init_project_repo", "repo_lock_path", "repo_lock",
+    "init_project_repo", "verified_project_repo",
+    "repo_lock_path", "repo_lock",
     "shared_repo_lock", "exclusive_repo_lock",
     "CUSTODY_REF_PREFIX", "PIN_REF_PREFIX", "custody_ref", "pin_ref",
     "CLOSURE_MANIFEST_PREFIX", "CLOSURE_REF_PREFIX",
@@ -47,10 +58,15 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 ROOT_DIRNAME = "state-git-custody"
 LOCK_FILENAME = "aitelier.lock"
 HOOKS_DIRNAME = "aitelier-hooks"
+# Initialization is serialized on a root-level exclusive flock and each
+# repository is assembled in a temporary sibling directory under this prefix
+# before being renamed into place, so interrupted or concurrent first
+# initialization cannot leave a half-configured formal repository.
+ROOT_LOCK_FILENAME = ".init.lock"
+TEMP_REPO_PREFIX = ".aitelier-init-"
 
 _SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _GIT = shutil.which("git", path=_SAFE_PATH) or "git"
-_GIT_HOME = "/nonexistent-aitelier-custody-home"
 _GIT_TIMEOUT_SEC = 1800
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -87,40 +103,39 @@ def _require_enabled(operation: str) -> None:
             f"{operation} refused")
 
 
-def _git_env() -> dict:
-    """A Git environment built without inherited routing or user/system config."""
-    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    env.update(
-        PATH=_SAFE_PATH,
-        HOME=_GIT_HOME,
-        LC_ALL="C",
-        LANG="C",
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_SYSTEM=os.devnull,
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_ATTR_NOSYSTEM="1",
-        GIT_OPTIONAL_LOCKS="0",
-        GIT_TERMINAL_PROMPT="0",
-        GIT_ASKPASS="",
-        SSH_ASKPASS="",
-        GIT_PAGER="cat",
-        PAGER="cat",
-        GIT_EDITOR=":",
-    )
-    return env
+# ------------------------------------------------------------------- git I/O
+def _closed(cwd, *args: str, timeout: float = _GIT_TIMEOUT_SEC) -> subprocess.CompletedProcess:
+    """Run one closed-profile Git command through core.closed_git.run."""
+    try:
+        return closed_git.run(cwd, *args, timeout=timeout)
+    except (closed_git.GitRefused, OSError, subprocess.TimeoutExpired) as exc:
+        raise StateConflict(
+            f"platform Git custody Git operation unavailable: {type(exc).__name__}") from exc
 
 
-def _git(args: list[str], *, timeout: float = _GIT_TIMEOUT_SEC) -> subprocess.CompletedProcess:
+def _raw_git(args: list[str], *, timeout: float = _GIT_TIMEOUT_SEC) -> subprocess.CompletedProcess:
+    """Run a Git command the closed profile refuses, still under closed_env().
+
+    ``closed_git.run`` admits configuration only as read-only data (``--list``,
+    ``--get``...) and admits ``git init`` only with an explicit ``--template=``.
+    Provisioning a private project repository has to write its exact local
+    configuration and remove sample hooks, so those two steps call Git directly
+    with the same hardened environment from ``closed_git.closed_env()`` (built
+    from nothing inherited: no backend env/secrets, no inherited GIT_* routing,
+    GIT_NO_REPLACE_OBJECTS=1, GIT_NO_LAZY_FETCH=1, no protocols) and
+    ``--no-replace-objects``.
+    """
     try:
         return subprocess.run(
-            [_GIT, *args], capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=timeout, env=_git_env(), check=False)
+            [_GIT, "--no-pager", "--no-replace-objects", *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, env=closed_git.closed_env(), check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise StateConflict(f"platform Git custody Git operation unavailable: {type(exc).__name__}") from exc
+        raise StateConflict(
+            f"platform Git custody Git operation unavailable: {type(exc).__name__}") from exc
 
 
-def _git_checked(args: list[str], *, what: str, timeout: float = _GIT_TIMEOUT_SEC) -> str:
-    result = _git(args, timeout=timeout)
+def _checked(result: subprocess.CompletedProcess, what: str) -> str:
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip().splitlines()
         tail = detail[-1][:300] if detail else f"exit {result.returncode}"
@@ -128,8 +143,8 @@ def _git_checked(args: list[str], *, what: str, timeout: float = _GIT_TIMEOUT_SE
     return result.stdout
 
 
-def _git_repo(repo, *args: str, timeout: float = _GIT_TIMEOUT_SEC) -> list[str]:
-    return ["-C", str(repo), "-c", "core.fsmonitor=false", *args]
+def _git_repo(repo, *args: str) -> list[str]:
+    return ["-C", str(repo), *args]
 
 
 def _private_directory(path: Path, *, label: str) -> Path:
@@ -196,15 +211,16 @@ def project_repo_path(project_id: str, root=None) -> Path:
 
 
 def _config_names(repo: Path) -> list[str]:
-    output = _git_checked(_git_repo(repo, "config", "--local", "--no-includes",
-                                    "--list", "--name-only"), what="config inspection")
-    return [line.strip() for line in output.splitlines() if line.strip()]
+    result = _closed(repo, "config", "--local", "--no-includes", "--list", "--name-only")
+    return [line.strip() for line in _checked(result, "config inspection").splitlines()
+            if line.strip()]
 
 
 def _config_values(repo: Path, key: str) -> list[str]:
-    result = _git(_git_repo(repo, "config", "--local", "--no-includes", "--get-all", key))
+    result = _closed(repo, "config", "--local", "--no-includes", "--get-all", key)
     if result.returncode not in (0, 1):
-        raise StateConflict("platform Git custody config read failed: " + (result.stderr or "").strip()[:300])
+        raise StateConflict(
+            "platform Git custody config read failed: " + (result.stderr or "").strip()[:300])
     if result.returncode == 1:
         return []
     return result.stdout.splitlines()
@@ -213,16 +229,27 @@ def _config_values(repo: Path, key: str) -> list[str]:
 def _configure_repo(repo: Path, hooks: Path) -> None:
     wanted = [*_REPO_CONFIG, ("core.hooksPath", str(hooks))]
     for key, value in wanted:
-        _git_checked(_git_repo(repo, "config", "--local", key, value),
-                     what=f"config write of {key}")
+        _checked(_raw_git([*_git_repo(repo, "-c", "core.fsmonitor=false", "config",
+                                      "--local", key, value)]),
+                 f"config write of {key}")
 
 
-def _verify_project_repo(repo: Path, hooks: Path | None = None) -> None:
+def _verify_project_repo(repo: Path, hooks: Path | None = None,
+                         expected_hooks: Path | None = None) -> None:
     """Fail closed unless the repository is private, bare, hook-free and exact."""
-    root = _private_directory(repo, label="project repository")
+    try:
+        root = _private_directory(repo, label="project repository")
+    except FileNotFoundError:
+        raise StateConflict("platform Git custody project repository is missing") from None
     if hooks is None:
         hooks = root / HOOKS_DIRNAME
-    _private_directory(hooks, label="empty hooks directory")
+    if expected_hooks is None:
+        expected_hooks = hooks
+    try:
+        _private_directory(hooks, label="empty hooks directory")
+    except FileNotFoundError:
+        raise StateConflict(
+            "platform Git custody empty hooks directory is missing") from None
     if any(hooks.iterdir()):
         raise StateConflict("platform Git custody hooks directory is not empty")
     for relative in ("objects/info/alternates", "objects/info/http-alternates",
@@ -231,11 +258,22 @@ def _verify_project_repo(repo: Path, hooks: Path | None = None) -> None:
             raise StateConflict(f"platform Git custody repository must not contain {relative}")
     if os.path.lexists(root / "refs" / "replace"):
         raise StateConflict("platform Git custody repository must not contain replace refs")
-    if _git_checked(_git_repo(root, "rev-parse", "--is-bare-repository"),
-                    what="bare repository check").strip() != "true":
+    # A replace ref can also live packed in packed-refs; show-ref lists loose
+    # and packed refs alike and the closed profile ignores replace refs anyway.
+    refs = _closed(root, "show-ref")
+    if refs.returncode != 0 and not (refs.returncode == 1 and not refs.stdout.strip()
+                                     and not refs.stderr.strip()):
+        raise StateConflict("platform Git custody repository ref listing failed: "
+                            + (refs.stderr or refs.stdout or "").strip()[:300])
+    for line in refs.stdout.splitlines():
+        name = line.partition(" ")[2].strip()
+        if name.startswith("refs/replace/"):
+            raise StateConflict("platform Git custody repository must not contain replace refs")
+    if _checked(_closed(root, "rev-parse", "--is-bare-repository"),
+                "bare repository check").strip() != "true":
         raise StateConflict("platform Git custody project repository is not bare")
-    git_dir = _git_checked(_git_repo(root, "rev-parse", "--absolute-git-dir"),
-                           what="repository path check").strip()
+    git_dir = _checked(_closed(root, "rev-parse", "--absolute-git-dir"),
+                       "repository path check").strip()
     if os.path.realpath(git_dir) != os.path.realpath(root):
         raise StateConflict("platform Git custody repository path does not match its directory")
     names = _config_names(root)
@@ -244,7 +282,7 @@ def _verify_project_repo(repo: Path, hooks: Path | None = None) -> None:
         if (lowered.startswith(("remote.", "include.", "includeif.", "url."))
                 or lowered in {"core.worktree", "core.alternaterefscommand"}):
             raise StateConflict(f"platform Git custody repository has forbidden config: {name}")
-    expected = [*_REPO_CONFIG, ("core.hooksPath", str(hooks))]
+    expected = [*_REPO_CONFIG, ("core.hooksPath", str(expected_hooks))]
     for key, value in expected:
         values = _config_values(root, key)
         if len(values) != 1 or values[0] != value:
@@ -255,28 +293,30 @@ def _verify_project_repo(repo: Path, hooks: Path | None = None) -> None:
         raise StateConflict("platform Git custody repository format version is not supported")
 
 
-def init_project_repo(project_id: str, root=None) -> Path:
-    """Idempotently initialize one project's private bare custody repository.
+def _init_bare_repo(repo: Path) -> None:
+    # closed_git.run admits init only with an explicit --template= argument; an
+    # empty template keeps Git from installing sample hooks or other templates.
+    _checked(_closed(repo.parent, "init", "--bare", "--quiet", "--template=", str(repo)),
+             "project repository init")
 
-    The repository is 0700, uses its own object store (no alternates, no
-    remotes, no shared packs), has an empty hooks directory selected as
-    ``core.hooksPath``, and carries the exact design Git configuration.
+
+def _build_project_repo(temp_repo: Path, final_repo: Path) -> None:
+    """Fully initialize and verify one repository at its temporary path.
+
+    ``core.hooksPath`` is configured with the FINAL repository's hooks path,
+    while the temporary repository's own empty hooks directory is verified, so
+    the repository remains exact after the atomic rename.
     """
-    _require_enabled("project repository initialization")
-    base = ensure_custody_root(root)
-    repo = project_repo_path(project_id, base)
-    if not os.path.lexists(repo):
-        _git_checked(["-c", "core.fsmonitor=false", "init", "--bare", "--quiet", str(repo)],
-                     what="project repository init")
-    _private_directory(repo, label="project repository")
-    # Remove the inert sample hooks `git init --bare` writes; the active hook
-    # directory is the dedicated empty one below.
-    default_hooks = repo / "hooks"
+    hooks = temp_repo / HOOKS_DIRNAME
+    expected_hooks = final_repo / HOOKS_DIRNAME
+    _init_bare_repo(temp_repo)
+    # Remove the inert sample hooks a templated `git init --bare` would write;
+    # the active hook directory is the dedicated empty one below.
+    default_hooks = temp_repo / "hooks"
     if default_hooks.is_dir() and not default_hooks.is_symlink():
         for entry in default_hooks.iterdir():
             if entry.is_file() and not entry.is_symlink() and entry.name.endswith(".sample"):
                 entry.unlink()
-    hooks = repo / HOOKS_DIRNAME
     if os.path.lexists(hooks):
         _private_directory(hooks, label="empty hooks directory")
         if any(hooks.iterdir()):
@@ -284,8 +324,105 @@ def init_project_repo(project_id: str, root=None) -> Path:
     else:
         os.mkdir(hooks, 0o700)
         _private_directory(hooks, label="empty hooks directory")
-    _configure_repo(repo, hooks)
-    _verify_project_repo(repo, hooks)
+    _configure_repo(temp_repo, expected_hooks)
+    _verify_project_repo(temp_repo, hooks=hooks, expected_hooks=expected_hooks)
+
+
+@contextmanager
+def _init_root_lock(base: Path):
+    """Exclusive root-level flock serializing first-time repository creation."""
+    path = base / ROOT_LOCK_FILENAME
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        raise StateConflict(
+            "platform Git custody initialization lock is unavailable") from exc
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield path
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _cleanup_stale_init_dirs(base: Path) -> None:
+    """Remove leftover temporary build directories; caller holds the root lock."""
+    for entry in sorted(base.iterdir()):
+        if not entry.name.startswith(TEMP_REPO_PREFIX):
+            continue
+        st = os.lstat(entry)
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(entry)
+        else:
+            os.unlink(entry)
+
+
+def init_project_repo(project_id: str, root=None) -> Path:
+    """Idempotently initialize one project's private bare custody repository.
+
+    The repository is 0700, uses its own object store (no alternates, no
+    remotes, no shared packs), has an empty hooks directory selected as
+    ``core.hooksPath``, and carries the exact design Git configuration.
+
+    First-time creation is crash- and concurrency-safe: under the root-level
+    exclusive flock, stale temporary directories are removed, a complete
+    repository is built and verified in a temporary directory under the custody
+    root, and only then atomically renamed to the formal path. If the formal
+    path already exists it is only verified (its configuration is never
+    rewritten), and a corrupt existing repository is refused rather than
+    silently rebuilt.
+    """
+    _require_enabled("project repository initialization")
+    base = ensure_custody_root(root)
+    base = Path(os.path.abspath(str(base)))
+    repo = project_repo_path(project_id, base)
+    with _init_root_lock(base):
+        _cleanup_stale_init_dirs(base)
+        if os.path.lexists(repo):
+            _verify_project_repo(repo)
+            return Path(os.path.abspath(str(repo)))
+        temp_repo = Path(tempfile.mkdtemp(prefix=TEMP_REPO_PREFIX, dir=str(base)))
+        try:
+            _private_directory(temp_repo, label="temporary project repository")
+            _build_project_repo(temp_repo, repo)
+            try:
+                os.rename(temp_repo, repo)
+            except OSError as exc:
+                if not os.path.lexists(repo):
+                    raise StateConflict(
+                        "platform Git custody repository could not be installed") from exc
+                # The formal path appeared concurrently despite the init lock;
+                # never overwrite or rebuild it, only verify it.
+                shutil.rmtree(temp_repo, ignore_errors=True)
+                _verify_project_repo(repo)
+                return Path(os.path.abspath(str(repo)))
+        except BaseException:
+            if os.path.lexists(temp_repo):
+                shutil.rmtree(temp_repo, ignore_errors=True)
+            raise
+    _verify_project_repo(repo)
+    return Path(os.path.abspath(str(repo)))
+
+
+def verified_project_repo(project_id: str, root=None) -> Path:
+    """Return the project's repository after verifying its exact private shape.
+
+    Write-path hook for candidate-2 operations (promotion, ref updates, repair):
+    call this (or ``_verify_project_repo``) while holding the repository's
+    exclusive lock BEFORE opening the repository for any mutation, so a
+    tampered configuration, hook directory, alternate, graft or replace ref is
+    refused before a write. Candidate 1 only creates/verifies repositories in
+    ``init_project_repo``; no other write path exists yet.
+    """
+    _require_enabled("project repository verification")
+    base = ensure_custody_root(root)
+    repo = project_repo_path(project_id, base)
+    if not os.path.lexists(repo):
+        raise StateConflict("platform Git custody project repository is missing")
+    _verify_project_repo(repo)
     return Path(os.path.abspath(str(repo)))
 
 
@@ -398,87 +535,95 @@ def _closure_objects(repo, commit: str) -> dict[str, tuple[str, int]]:
     repo_path = Path(os.path.abspath(str(repo)))
     if not repo_path.is_dir():
         raise StateConflict("platform Git custody closure repository is missing")
-    resolved = _git(_git_repo(repo_path, "rev-parse", "--verify", commit + "^{commit}"))
+    resolved = _closed(repo_path, "rev-parse", "--verify", commit + "^{commit}")
     if resolved.returncode != 0 or resolved.stdout.strip() != commit:
         raise StateConflict("platform Git custody closure commit is not present")
-    env = _git_env()
-    rev = subprocess.Popen(
-        [_GIT, *_git_repo(repo_path, "rev-list", "--objects", "--no-object-names", commit)],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-    try:
-        cat = subprocess.Popen(
-            [_GIT, *_git_repo(repo_path, "cat-file",
-                              "--batch-check=%(objectname) %(objecttype) %(objectsize)")],
-            stdin=rev.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-    except BaseException:
-        rev.kill()
-        rev.wait()
-        raise StateConflict("platform Git custody closure metadata command failed to start")
-    # The child owns the read end now; closing ours lets rev-list see EPIPE if
-    # cat-file exits early instead of the children deadlocking each other.
-    rev.stdout.close()
-    timed_out = []
-    lock = threading.Lock()
+    # closed_git.run captures one command's output; the manifest needs
+    # rev-list's object ids streamed into one persistent cat-file --batch-check
+    # process, so the two children run directly with the SAME closed
+    # environment (closed_git.closed_env: no inherited env/secrets, no replace
+    # objects, no lazy fetch, no protocols) and --no-replace-objects.
+    env = closed_git.closed_env()
+    base_argv = [_GIT, "--no-pager", "--no-replace-objects", "-C", str(repo_path)]
+    # stderr goes to temporary files, never pipes: a child that writes more
+    # than a pipe buffer to stderr would block while we read cat-file's stdout,
+    # deadlocking the two processes (and the timeout only fires late).
+    with tempfile.TemporaryFile() as rev_err, tempfile.TemporaryFile() as cat_err:
+        rev = subprocess.Popen(
+            [*base_argv, "rev-list", "--objects", "--no-object-names", commit],
+            stdout=subprocess.PIPE, stderr=rev_err, env=env)
+        try:
+            cat = subprocess.Popen(
+                [*base_argv, "cat-file",
+                 "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+                stdin=rev.stdout, stdout=subprocess.PIPE, stderr=cat_err, env=env)
+        except BaseException:
+            rev.kill()
+            rev.wait()
+            raise StateConflict("platform Git custody closure metadata command failed to start")
+        # The child owns the read end now; closing ours lets rev-list see EPIPE
+        # if cat-file exits early instead of the children deadlocking each other.
+        rev.stdout.close()
+        timed_out = []
+        lock = threading.Lock()
 
-    def _expire():
-        with lock:
-            timed_out.append(True)
-        for process in (rev, cat):
-            try:
-                process.kill()
-            except OSError:
-                pass
-
-    timer = threading.Timer(_GIT_TIMEOUT_SEC, _expire)
-    timer.daemon = True
-    timer.start()
-    entries: dict[str, tuple[str, int]] = {}
-    parse_error = None
-    try:
-        for raw_line in cat.stdout:
-            line = raw_line.decode("ascii", "replace").rstrip("\n")
-            fields = line.split(" ")
-            if len(fields) != 3:
-                parse_error = "Git closure object metadata is malformed"
-                break
-            oid, kind, size_text = fields
-            if (not _COMMIT_RE.fullmatch(oid) or kind not in ("commit", "tree", "blob")
-                    or not size_text.isdigit()):
-                parse_error = "Git closure object metadata is malformed"
-                break
-            if oid in entries:
-                parse_error = "Git closure object metadata repeats an object id"
-                break
-            entries[oid] = (kind, int(size_text))
-    finally:
-        timer.cancel()
-        if parse_error is not None:
+        def _expire():
+            with lock:
+                timed_out.append(True)
             for process in (rev, cat):
                 try:
                     process.kill()
                 except OSError:
                     pass
-        rev_stderr = rev.stderr.read() if rev.stderr is not None else b""
-        cat_stderr = cat.stderr.read() if cat.stderr is not None else b""
-        rev_code = rev.wait()
-        cat_code = cat.wait()
-        for process in (rev, cat):
-            for stream in (process.stdout, process.stdin, process.stderr):
-                if stream is not None:
+
+        timer = threading.Timer(_GIT_TIMEOUT_SEC, _expire)
+        timer.daemon = True
+        timer.start()
+        entries: dict[str, tuple[str, int]] = {}
+        parse_error = None
+        try:
+            for raw_line in cat.stdout:
+                line = raw_line.decode("ascii", "replace").rstrip("\n")
+                fields = line.split(" ")
+                if len(fields) != 3:
+                    parse_error = "Git closure object metadata is malformed"
+                    break
+                oid, kind, size_text = fields
+                if (not _COMMIT_RE.fullmatch(oid) or kind not in ("commit", "tree", "blob")
+                        or not size_text.isdigit()):
+                    parse_error = "Git closure object metadata is malformed"
+                    break
+                if oid in entries:
+                    parse_error = "Git closure object metadata repeats an object id"
+                    break
+                entries[oid] = (kind, int(size_text))
+        finally:
+            timer.cancel()
+            if parse_error is not None:
+                for process in (rev, cat):
                     try:
-                        stream.close()
+                        process.kill()
                     except OSError:
                         pass
-    if timed_out:
-        raise StateConflict(f"platform Git custody closure computation exceeded {_GIT_TIMEOUT_SEC}s")
-    if parse_error is not None:
-        raise StateConflict(parse_error)
-    if rev_code != 0 or cat_code != 0:
-        detail = (cat_stderr or rev_stderr or b"").decode("utf-8", "replace").strip()[:300]
-        raise StateConflict("platform Git custody closure object listing failed: " + detail)
-    if not entries:
-        raise StateConflict("platform Git custody closure has no objects")
-    return entries
+            rev_code = rev.wait()
+            cat_code = cat.wait()
+            if cat.stdout is not None:
+                cat.stdout.close()
+            rev_err.seek(0)
+            rev_stderr = rev_err.read(65536)
+            cat_err.seek(0)
+            cat_stderr = cat_err.read(65536)
+        if timed_out:
+            raise StateConflict(
+                f"platform Git custody closure computation exceeded {_GIT_TIMEOUT_SEC}s")
+        if parse_error is not None:
+            raise StateConflict(parse_error)
+        if rev_code != 0 or cat_code != 0:
+            detail = (cat_stderr or rev_stderr or b"").decode("utf-8", "replace").strip()[:300]
+            raise StateConflict("platform Git custody closure object listing failed: " + detail)
+        if not entries:
+            raise StateConflict("platform Git custody closure has no objects")
+        return entries
 
 
 def closure_digest(repo, commit: str) -> str:

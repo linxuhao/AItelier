@@ -30,7 +30,7 @@ import time
 
 import pytest
 
-from core import state_git_custody as custody
+from core import closed_git, state_git_custody as custody
 from core.state_graph import StateConflict
 from core.state_privacy import PRIVATE_STATE_TABLES, PROJECTIONS, PUBLIC_STATE_TABLES
 
@@ -177,6 +177,10 @@ class TestSchemaInitialization:
             assert {
                 "state_git_custody_delta_base_present",
                 "state_git_custody_delta_base_update",
+                "state_git_custody_immutable_update",
+                "state_git_custody_no_delete",
+                "state_git_projects_immutable",
+                "state_git_projects_no_delete",
                 "state_git_custody_releases_no_update",
                 "state_git_custody_releases_no_delete",
             } <= triggers
@@ -420,6 +424,110 @@ class TestSchemaConstraintsAndTriggers:
                     (NOW,))
         finally:
             conn.close()
+
+    def test_custody_and_project_rows_refuse_delete_and_immutable_updates(self, tmp_path):
+        conn = self._db(tmp_path)
+        try:
+            self._project(conn)
+            self._custody(conn)
+            conn.commit()
+            # DELETE is never accepted on custody rows or project mappings.
+            with pytest.raises(sqlite3.IntegrityError, match="never deleted"):
+                conn.execute("DELETE FROM state_git_custody WHERE project_id='project-a'")
+            with pytest.raises(sqlite3.IntegrityError, match="never deleted"):
+                conn.execute("DELETE FROM state_git_projects WHERE project_id='project-a'")
+            # Every column except state/released_at is immutable, so a direct
+            # tamper of the recorded tree/closure/digest/ref is refused.
+            immutable_updates = [
+                ("tree_sha", "9" * 40),
+                ("bundle_sha256", "c" * 64),
+                ("closure_sha256", "d" * 64),
+                ("intake_kind", "migrated"),
+                ("base_commit_sha", COMMIT_2),
+                ("ref_name", custody.custody_ref(COMMIT_2)),
+                ("created_at", "2026-12-18T00:00:00+00:00"),
+                ("project_id", "project-b"),
+                ("commit_sha", COMMIT_2),
+            ]
+            for column, value in immutable_updates:
+                with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                    conn.execute(
+                        f"UPDATE state_git_custody SET {column}=? "
+                        "WHERE project_id='project-a' AND commit_sha=?",
+                        (value, COMMIT_1))
+            # No-op and present-to-released are the only admitted shapes.
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                conn.execute("UPDATE state_git_custody SET state='present' "
+                             "WHERE project_id='project-a' AND commit_sha=?", (COMMIT_1,))
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                conn.execute("UPDATE state_git_custody SET state='released' "
+                             "WHERE project_id='project-a' AND commit_sha=?", (COMMIT_1,))
+            conn.execute("UPDATE state_git_custody SET state='released', released_at=? "
+                         "WHERE project_id='project-a' AND commit_sha=?", (NOW, COMMIT_1))
+            row = conn.execute(
+                "SELECT state, released_at FROM state_git_custody "
+                "WHERE project_id='project-a' AND commit_sha=?", (COMMIT_1,)).fetchone()
+            assert row == ("released", NOW)
+            # A released row can no longer be updated back or forward.
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                conn.execute("UPDATE state_git_custody SET state='present', released_at=NULL "
+                             "WHERE project_id='project-a' AND commit_sha=?", (COMMIT_1,))
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                conn.execute("UPDATE state_git_custody SET released_at=? "
+                             "WHERE project_id='project-a' AND commit_sha=?",
+                             ("2026-12-19T00:00:00+00:00", COMMIT_1))
+            assert conn.execute(
+                "SELECT state, released_at FROM state_git_custody "
+                "WHERE project_id='project-a' AND commit_sha=?", (COMMIT_1,)).fetchone() \
+                == ("released", NOW)
+            # state_git_projects: key, id and creation time are immutable; an
+            # identical-value update is a harmless no-op.
+            for column, value in (("repo_key", "p-" + "b" * 64),
+                                  ("project_id", "project-b"),
+                                  ("created_at", "2026-12-18T00:00:00+00:00")):
+                with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                    conn.execute(
+                        f"UPDATE state_git_projects SET {column}=? WHERE project_id='project-a'",
+                        (value,))
+            conn.execute("UPDATE state_git_projects SET repo_key=repo_key "
+                         "WHERE project_id='project-a'")
+            assert conn.execute("SELECT project_id, repo_key FROM state_git_projects").fetchall() \
+                == [("project-a", "p-" + hashlib.sha256(b"project-a").hexdigest())]
+        finally:
+            conn.close()
+
+    def test_custody_tamper_triggers_survive_reopen(self, tmp_path):
+        path = tmp_path / "state.sqlite"
+        conn = self._db(tmp_path)
+        try:
+            self._project(conn)
+            self._custody(conn)
+            conn.commit()
+        finally:
+            conn.close()
+        # Reopening the database file without re-running initialization keeps
+        # the persisted triggers and their refusals.
+        with sqlite3.connect(path) as reopened:
+            triggers = {row[0] for row in reopened.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger'")}
+            assert {
+                "state_git_projects_immutable", "state_git_projects_no_delete",
+                "state_git_custody_immutable_update", "state_git_custody_no_delete",
+            } <= triggers
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                reopened.execute("UPDATE state_git_custody SET tree_sha=? "
+                                 "WHERE project_id='project-a' AND commit_sha=?",
+                                 ("9" * 40, COMMIT_1))
+            with pytest.raises(sqlite3.IntegrityError, match="never deleted"):
+                reopened.execute("DELETE FROM state_git_custody")
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                reopened.execute("UPDATE state_git_projects SET repo_key=? "
+                                 "WHERE project_id='project-a'", ("p-" + "c" * 64,))
+            with pytest.raises(sqlite3.IntegrityError, match="never deleted"):
+                reopened.execute("DELETE FROM state_git_projects")
+            assert reopened.execute(
+                "SELECT tree_sha FROM state_git_custody WHERE project_id='project-a'"
+            ).fetchone() == (TREE_1,)
 
     def test_custody_release_ledger_is_append_only(self, tmp_path):
         conn = self._db(tmp_path)
@@ -692,6 +800,121 @@ class TestCustodyRootAndRepositories:
         assert ref in show and pin in show
 
 
+class TestAtomicConcurrentInitialization:
+    def test_concurrent_first_initialization_all_succeed(self, enabled_env):
+        root = enabled_env / "custody-root"
+        project = "project-concurrent"
+        rounds, threads_n = 5, 6
+        barrier = threading.Barrier(threads_n)
+        results, errors = [], []
+        lock = threading.Lock()
+
+        def worker():
+            try:
+                barrier.wait(timeout=30)
+                for _ in range(rounds):
+                    repo = custody.init_project_repo(project, root)
+                    with lock:
+                        results.append(repo)
+            except BaseException as exc:  # noqa: BLE001 - reported to the assertion
+                with lock:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(threads_n)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+            assert not thread.is_alive(), "an initializer thread did not finish"
+        assert errors == []
+        expected = custody.project_repo_path(project, root)
+        assert len(results) == threads_n * rounds
+        assert all(repo == expected for repo in results)
+        assert _git(expected, "rev-parse", "--is-bare-repository").stdout.strip() == "true"
+        assert not [p for p in root.iterdir()
+                    if p.name.startswith(custody.TEMP_REPO_PREFIX)]
+
+    def test_stale_temp_dirs_are_cleaned_under_the_root_lock(self, enabled_env):
+        root = custody.ensure_custody_root(enabled_env / "custody-root")
+        stale = root / (custody.TEMP_REPO_PREFIX + "stale-partial")
+        stale.mkdir()
+        (stale / "partial.txt").write_text("partial\n", encoding="utf-8")
+        # A temp directory left by a crash mid-`git init --bare`.
+        _git(enabled_env, "init", "--bare", "--quiet", str(stale))
+        repo = custody.init_project_repo("project-a", root)
+        assert not stale.exists()
+        assert _git(repo, "rev-parse", "--is-bare-repository").stdout.strip() == "true"
+        # Cleanup also happens when the formal repository already exists, and
+        # the existing repository is verified rather than rewritten.
+        stale_existing = root / (custody.TEMP_REPO_PREFIX + "stale-second")
+        stale_existing.mkdir()
+        before = (repo / "config").read_bytes()
+        assert custody.init_project_repo("project-a", root) == repo
+        assert not stale_existing.exists()
+        assert (repo / "config").read_bytes() == before
+
+    def test_interrupted_initialization_leaves_no_formal_or_temp_repo(
+            self, enabled_env, monkeypatch):
+        root = enabled_env / "custody-root"
+        real_build = custody._build_project_repo
+        seen = []
+
+        def crashing_build(temp_repo, final_repo):
+            real_build(temp_repo, final_repo)
+            seen.append(temp_repo)
+            raise RuntimeError("simulated crash after full build")
+
+        monkeypatch.setattr(custody, "_build_project_repo", crashing_build)
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            custody.init_project_repo("project-a", root)
+        assert len(seen) == 1 and not seen[0].exists()
+        formal = custody.project_repo_path("project-a", root)
+        assert not formal.exists()
+        assert not [p for p in root.iterdir()
+                    if p.name.startswith(custody.TEMP_REPO_PREFIX)]
+        # A crash in the middle of a previous build is not fatal: the next call
+        # cleans any stale temp directory and initializes the formal repo.
+        stale = root / (custody.TEMP_REPO_PREFIX + "left-by-crash")
+        stale.mkdir()
+        (stale / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+        monkeypatch.setattr(custody, "_build_project_repo", real_build)
+        repo = custody.init_project_repo("project-a", root)
+        assert repo == formal and not stale.exists()
+        assert _git(repo, "rev-parse", "--is-bare-repository").stdout.strip() == "true"
+
+    def test_corrupt_existing_formal_repo_is_refused_never_rebuilt(self, enabled_env):
+        root = enabled_env / "custody-root"
+        repo = custody.init_project_repo("project-a", root)
+        _git(repo, "config", "--local", "gc.auto", "5")
+        with pytest.raises(StateConflict, match="gc.auto is not exact"):
+            custody.init_project_repo("project-a", root)
+        # Refused, not silently rewritten, and no temp directory left behind.
+        assert _git(repo, "config", "--local", "--get", "gc.auto").stdout.strip() == "5"
+        assert not [p for p in root.iterdir()
+                    if p.name.startswith(custody.TEMP_REPO_PREFIX)]
+        # A repository left half-initialized by an older mid-init crash (formal
+        # directory exists, configuration absent) is refused too, never rebuilt.
+        other = custody.project_repo_path("project-b", root)
+        _git(enabled_env, "init", "--bare", "--quiet", str(other))
+        with pytest.raises(StateConflict):
+            custody.init_project_repo("project-b", root)
+        missing = _git(other, "config", "--local", "--no-includes", "--get", "gc.auto",
+                       check=False)
+        assert missing.returncode == 1
+        assert not [p for p in root.iterdir()
+                    if p.name.startswith(custody.TEMP_REPO_PREFIX)]
+
+    def test_verified_project_repo_is_the_documented_write_hook(self, enabled_env):
+        root = enabled_env / "custody-root"
+        repo = custody.init_project_repo("project-a", root)
+        assert custody.verified_project_repo("project-a", root) == repo
+        with pytest.raises(StateConflict):
+            custody.verified_project_repo("missing-project", root)
+        _git(repo, "config", "--local", "gc.auto", "9")
+        with pytest.raises(StateConflict, match="gc.auto is not exact"):
+            custody.verified_project_repo("project-a", root)
+
+
 # ------------------------------------------------- closure digest (c4/c5)
 class TestClosureManifestAndTypedRef:
     def test_manifest_prefix_exact_sorted_lines_and_digest(self):
@@ -810,3 +1033,86 @@ class TestClosureDigestRealRepository:
             custody.closure_digest(repo, tree)
         with pytest.raises(StateConflict):
             custody.closure_digest(repo / "missing-repo", second)
+
+    def test_replace_refs_do_not_change_the_digest_and_are_refused(
+            self, fixture_repo, enabled_env):
+        repo, first, second = fixture_repo
+        before = custody.closure_digest(repo, first)
+        assert before == _expected_closure(repo, first)[1]
+        tree_one = _git(repo, "rev-parse", first + "^{tree}").stdout.strip()
+        tree_two = _git(repo, "rev-parse", second + "^{tree}").stdout.strip()
+        _git(repo, "update-ref", "refs/replace/" + tree_one, tree_two)
+        _git(repo, "pack-refs", "--all")
+        replace_dir = repo / ".git" / "refs" / "replace"
+        if replace_dir.is_dir() and not any(replace_dir.iterdir()):
+            replace_dir.rmdir()
+        # Ordinary Git follows the packed replace ref, so its listing differs...
+        assert _expected_closure(repo, first)[1] != before
+        # ...while the custody closure (closed_env: GIT_NO_REPLACE_OBJECTS=1)
+        # ignores it and computes the same canonical digest.
+        assert custody.closure_digest(repo, first) == before
+
+        # A custody repository carrying a replace ref (loose or packed) is
+        # refused by verification rather than silently accepted.
+        custody_repo = custody.init_project_repo("project-replace", enabled_env / "custody-root")
+        blob = _git(custody_repo, "hash-object", "-w", "--stdin",
+                    input="replace target\n").stdout.strip()
+        replace_ref = "refs/replace/" + "1" * 40
+        _git(custody_repo, "update-ref", replace_ref, blob)
+        with pytest.raises(StateConflict, match="replace refs"):
+            custody._verify_project_repo(custody_repo)
+        _git(custody_repo, "pack-refs", "--all")
+        loose = custody_repo / "refs" / "replace"
+        if loose.is_dir() and not any(loose.iterdir()):
+            loose.rmdir()
+        assert not loose.exists()
+        assert replace_ref in _git(custody_repo, "show-ref").stdout
+        with pytest.raises(StateConflict, match="replace refs"):
+            custody._verify_project_repo(custody_repo)
+
+    def test_git_operations_use_the_closed_environment_without_backend_env(
+            self, fixture_repo, enabled_env, monkeypatch):
+        repo, _, second = fixture_repo
+        monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+        monkeypatch.setenv("AITELIER_GITHUB_TOKEN_FILE",
+                           "/run/aitelier-secrets/GITHUB_TOKEN")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "must-not-leak-to-git")
+        seen = []
+        real = closed_git.closed_env
+
+        def spy(*args, **kwargs):
+            env = real(*args, **kwargs)
+            seen.append(dict(env))
+            return env
+
+        monkeypatch.setattr(closed_git, "closed_env", spy)
+        assert custody.closure_digest(repo, second) == _expected_closure(repo, second)[1]
+        custody.init_project_repo("project-closed-env", enabled_env / "custody-root")
+        assert seen, "custody Git commands must build the closed environment"
+        for env in seen:
+            assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
+            assert env["GIT_NO_LAZY_FETCH"] == "1"
+            assert env["GIT_ALLOW_PROTOCOL"] == ""
+            assert "GIT_DIR" not in env
+            assert "AWS_SECRET_ACCESS_KEY" not in env
+            assert not any(name.startswith("AITELIER_") for name in env)
+        assert not hasattr(custody, "_git_env")
+
+    def test_noisy_stderr_does_not_deadlock_the_closure_pipeline(
+            self, fixture_repo, tmp_path, monkeypatch):
+        repo, _, second = fixture_repo
+        expected = _expected_closure(repo, second)[1]
+        real_git = custody._GIT
+        wrapper = tmp_path / "noisy-git.sh"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "i=0\n"
+            "while [ $i -lt 1200 ]; do\n"
+            "  echo 'custody-stderr-noise-" + "x" * 80 + "' >&2\n"
+            "  i=$((i+1))\n"
+            "done\n"
+            f"exec {real_git} \"$@\"\n", encoding="utf-8")
+        os.chmod(wrapper, 0o755)
+        monkeypatch.setattr(custody, "_GIT", str(wrapper))
+        monkeypatch.setattr(custody, "_GIT_TIMEOUT_SEC", 20)
+        assert custody.closure_digest(repo, second) == expected

@@ -1,13 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { getUsageStatus, type UsageProvider, type UsageSnapshot } from '../lib/api';
+  import { getUsageStatus, type UsageSnapshot } from '../lib/api';
   import { formatMessageTime } from '../lib/format';
-  import { combinedQuota } from '../lib/quota';
+  import { balanceText, combinedQuota, isLow, leftText } from '../lib/quota';
   import { langStore } from '../stores/i18n';
   import { t } from '../lib/i18n.svelte';
   // One cell per account, its fill = what is left; the number is their average. Cells get
   // thinner as accounts are added and past MAX_CELLS become one bar, so the badge never grows.
-  const LOW = 20;         // left; the backend's alert line is 80% used
   const MAX_CELLS = 20;
   let snap = $state<UsageSnapshot | null>(null);
   let open = $state(false);
@@ -21,12 +20,6 @@
     return () => { alive = false; clearInterval(timer); };
   });
   const quota = $derived(combinedQuota(snap?.providers ?? []));
-  const low = (left: number | null) => left !== null && left <= LOW;
-  const leftText = (left: number | null) =>
-    left === null ? t('steward.usageUnknown') : t('appbar.quotaLeft').replace('{pct}', String(Math.round(left)));
-  const SYMBOL: Record<string, string> = {USD: '$', CNY: '¥', EUR: '€'};
-  const money = (p: UsageProvider) => p.balances
-    .map(b => b.total === null ? t('steward.usageUnknown') : (SYMBOL[b.currency] ?? b.currency + ' ') + b.total).join(' · ');
 </script>
 
 <svelte:window
@@ -40,10 +33,10 @@
       <span class="cells" aria-hidden="true">
         {#if quota.accounts.length <= MAX_CELLS}
           {#each quota.accounts as a (a.id)}
-            <i class="cell" class:low={low(a.left)} class:unknown={a.left === null}><b style:height={`${a.left ?? 0}%`}></b></i>
+            <i class="cell" class:low={isLow(a.left)} class:unknown={a.left === null}><b style:height={`${a.left ?? 0}%`}></b></i>
           {/each}
         {:else}
-          <i class="cell one" class:low={low(quota.left)}><b style:width={`${quota.left ?? 0}%`}></b></i>
+          <i class="cell one" class:low={isLow(quota.left)}><b style:width={`${quota.left ?? 0}%`}></b></i>
         {/if}
       </span>
       <span class="pct">{quota.left === null ? '?' : Math.round(quota.left) + '%'}</span>
@@ -53,7 +46,7 @@
         <strong>{t('appbar.quota')} · {quota.left === null ? '?' : Math.round(quota.left) + '%'}</strong>
         <div class="rows">
           {#each quota.accounts as a (a.id)}
-            <div class="row" class:low={low(a.left)}>
+            <div class="row" class:low={isLow(a.left)}>
               <span class="name">{a.label}</span>
               <span class="bar"><b style:width={`${a.left ?? 0}%`}></b></span>
               <span class="left">{leftText(a.left)}</span>
@@ -64,7 +57,7 @@
             </div>
           {/each}
           {#each quota.payg as p (p.id)}
-            <div class="row"><span class="name">{p.label}</span><span class="money">{t('steward.usageBalance')} {money(p)}{p.available === false ? ' · ' + t('steward.usageNotAvailable') : ''}</span></div>
+            <div class="row"><span class="name">{p.label}</span><span class="money">{t('steward.usageBalance')} {p.balances.map(balanceText).join(' · ')}{p.available === false ? ' · ' + t('steward.usageNotAvailable') : ''}</span></div>
           {/each}
         </div>
         <small>{t('appbar.quotaNote').replace('{n}', String(quota.known))}

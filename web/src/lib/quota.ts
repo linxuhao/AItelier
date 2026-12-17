@@ -1,5 +1,17 @@
-// The app bar's combined quota: what is LEFT (the API reports what is USED).
-import type { UsageProvider, UsageWindow } from './api';
+// Model quota as the app bar's badge and the steward's quota tab show it: what is LEFT
+// (the API reports what is USED).
+import type { UsageBalance, UsageProvider, UsageWindow } from './api';
+import { t } from './i18n.svelte';
+
+/** A share left at or under this is drawn as low; the backend's alert line is 80% used. */
+const LOW = 20;
+export const isLow = (left: number | null): boolean => left !== null && left <= LOW;
+export const windowLeft = (w: UsageWindow): number | null => w.used_percent === null ? null : Math.max(0, 100 - w.used_percent);
+export const leftText = (left: number | null): string =>
+  left === null ? t('steward.usageUnknown') : t('appbar.quotaLeft').replace('{pct}', String(Math.round(left)));
+const SYMBOL: Record<string, string> = {USD: '$', CNY: '¥', EUR: '€'};
+export const balanceText = (b: UsageBalance): string =>
+  b.total === null ? t('steward.usageUnknown') : SYMBOL[b.currency] ? SYMBOL[b.currency] + b.total : b.total + ' ' + b.currency;
 
 export interface AccountQuota { id: string; label: string; left: number | null; window: UsageWindow | null; provider: UsageProvider }
 
@@ -11,7 +23,7 @@ export function accountQuota(p: UsageProvider): AccountQuota {
     .reduce<UsageWindow | null>((a, w) => (a === null || w.used_percent! > a.used_percent! ? w : a), null);
   const spent = known.find(w => w.name === '5h' && w.used_percent! >= 100);
   const window = spent && !(tight && tight.used_percent! >= 100) ? spent : tight;
-  const left = window === null ? null : Math.max(0, 100 - window.used_percent!);
+  const left = window && windowLeft(window);
   return { id: p.id, label: p.label, left, window, provider: p };
 }
 

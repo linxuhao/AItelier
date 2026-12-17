@@ -1,6 +1,6 @@
-/** Provider quota on the steward's tab (design usage-status r3 section 11): one card per
- *  recognised account from the snapshot's fields (bars, percent, reset time, balances, the
- *  failure reason), the unqueried entries on one line, the backend's summary and its check
+/** Provider quota on the steward's tab (design usage-status r3 section 11): the combined
+ *  number, one row per recognised account from the snapshot's fields (bars, percent left,
+ *  reset time, balances, the failure reason), the unqueried entries on one line and the check
  *  time; "not checked yet" before the first poll. The API is mocked. */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, waitFor } from '@testing-library/svelte';
@@ -32,22 +32,25 @@ const snapshot: UsageSnapshot = {
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('StewardUsage', () => {
-  it('renders one card per recognised account, the unqueried line, the summary and the check time', async () => {
+  it('renders the combined number and one row per recognised account, in what is left', async () => {
     langStore.set('en');
     api.getUsageStatus.mockResolvedValue(snapshot);
     const { container } = render(StewardUsage);
-    await waitFor(() => expect(container.querySelectorAll('.card').length).toBe(4));
+    await waitFor(() => expect(container.querySelectorAll('.account').length).toBe(4));
     const text = container.textContent ?? '';
+    // Only account 3 has a readable week or month; a 5h window alone gives no number.
+    expect(container.querySelector('.total')?.textContent).toContain('0%');
+    expect(container.querySelector('.total')?.textContent).toContain('1 accounts');
     expect(text).toContain('Ollama');
-    expect(text).toContain('9.5%');
+    expect(text).toContain('91% left');
     expect(text).toContain('Balance $0');
     expect(text).toContain('unknown');                       // a missing percent is unknown, never 0
-    expect(container.querySelectorAll('.window.high').length).toBe(1);
+    expect(container.querySelectorAll('.window.low').length).toBe(1);
+    expect(container.querySelectorAll('.account.spent').length).toBe(1);
     expect(text).toContain('Could not read: key invalid or plan expired');
     expect(text).toContain('Balance $13.47');
     expect(text).toContain('usable');
     expect(text).toContain('Not queried (no quota API): anthropic, gemini');
-    expect(text).toContain(snapshot.summary_zh);
     expect(text).toContain('Checked ');
     expect(api.getUsageStatus).toHaveBeenCalledTimes(1);
   });
@@ -57,6 +60,6 @@ describe('StewardUsage', () => {
     api.getUsageStatus.mockResolvedValue({checked_at: null, tz: null, providers: [], lines_zh: [], summary_zh: '额度尚未检查，几分钟后再问。'});
     const { container } = render(StewardUsage);
     await waitFor(() => expect(container.textContent).toContain('Not checked yet'));
-    expect(container.querySelectorAll('.card').length).toBe(0);
+    expect(container.querySelectorAll('.account').length).toBe(0);
   });
 });

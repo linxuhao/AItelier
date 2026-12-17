@@ -572,6 +572,32 @@ async def test_the_streamed_body_is_the_same_six_key_object(
         "the answering model was not recorded before the body ended")
 
 
+async def test_a_failed_model_call_names_its_reason_in_the_body(stream_world, monkeypatch, caplog):
+    """The headers are already out: the reason must be the body's last chunk.
+
+    Raising instead truncated the body, and the driver reported every provider
+    refusal as `Unexpected end of JSON input`.
+    """
+    def refused(self, messages, *, tools=None, tool_choice="auto"):
+        raise RuntimeError("Request Entity Too Large api_key=fixture-secret " + "x" * 4000)
+
+    monkeypatch.setattr(stream_world.gateway_class, "generate_native", refused)
+    async with _client(stream_world.app) as client:
+        for _ in range(2):  # the second turn proves the session lock was released
+            response = await asyncio.wait_for(client.post(
+                "/api/dsh-drivers/alpha/completion", json=stream_world.completion,
+                headers=stream_world.headers), _TIMEOUT)
+            assert response.status_code == 200
+            answer = response.json()
+            assert set(answer) == {"error"}
+            assert answer["error"].startswith(
+                f"{ROOT_ENDPOINT}: RuntimeError: Request Entity Too Large")
+            assert "fixture-secret" not in answer["error"]
+            assert len(answer["error"]) == 2000
+    assert "the model call failed for project alpha" in caplog.text
+    assert "Traceback" in caplog.text, "the full cause stays in the backend log"
+
+
 # ── the trap: one session's lock must cover the STREAMED body ────────────────
 
 async def test_two_turns_of_one_session_never_share_the_gateway(

@@ -36,6 +36,17 @@ test('host bridge preserves tools, tool results, reasoning, session identity and
   assert.equal(chunks.at(-1).reason.kind, 'tool-calls');
 });
 
+test('a model call the backend reports as failed throws its reason, once, without a retry', async () => {
+  let adapter, attempts = 0;
+  installHostModel({ llm: { registerAdapter(_names, value) { adapter = value; } } }, { LlmAdapter: class {} },
+    { project: 'alpha', session: 'root', async request() { attempts += 1;
+      return { error: 'opencodego/m: APIError: Model m has been deprecated. Use n instead.' }; } });
+  await assert.rejects((async () => { for await (const _ of adapter.stream({ provider: 'aitelier', model: 'driver',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'x' }] }] })); })(),
+  { message: 'AItelier model call failed: opencodego/m: APIError: Model m has been deprecated. Use n instead.' });
+  assert.equal(attempts, 1);
+});
+
 test('the root director defaults to max effort, children to high, and an explicit effort always wins', async () => {
   const sent = [];
   const install = rootEffort => {

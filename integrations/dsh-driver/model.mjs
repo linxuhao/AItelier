@@ -476,6 +476,9 @@ export function installHostModel(ctx, { LlmAdapter, LlmError, projectOffloadedIm
         max_tokens: options.maxTokens ?? 32768,
         reasoning_effort: options.reasoningEffort ?? (root ? rootEffort : workerEffort),
       }, signal, retryOptions);
+      // The answer is streamed behind keepalives, so a failed model call arrives as a 200 body
+      // with `error`. A verdict, like an answered 400: the backend already did its failovers.
+      if (result.error) throw new Error(`AItelier model call failed: ${result.error}`);
       const blocks = [];
       if (result.reasoning_content) blocks.push({ type: 'reasoning', text: result.reasoning_content });
       if (result.text) blocks.push({ type: 'text', text: result.text });

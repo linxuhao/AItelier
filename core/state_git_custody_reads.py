@@ -8,12 +8,13 @@ incremental materializer:
   a present ``state_git_custody`` row is authoritative (coexistence precedence
   C1) and the exact custody ref is fetched incrementally from that project's
   platform repository into the destination under the repository's shared lock,
-  then commit/tree/closure connectivity are verified.  Released, missing,
-  corrupt, foreign and unassigned commits are refused without ever falling back
-  from a present platform row to another project or to the old store.
+  then commit/tree/closure connectivity are verified in BOTH the platform
+  repository and the destination.  Released, missing, corrupt, foreign and
+  unassigned commits are refused without ever falling back from a present
+  platform row to another project or to the old store.
 * ``git_artifact_metadata`` answers ``get_attempt.git_artifact`` from metadata
-  only (old artifact row and old/new release ledgers), with no Git command and
-  no bundle/object read.
+  only (old artifact row, old/new release ledgers and the project-scoped
+  effective custody projection), with no Git command and no bundle/object read.
 * ``producer_artifact_identity`` resolves reference/closure identity (never
   bundle bytes) for review-input producer references and State attempts.
 * ``project_bases`` returns the requesting project's newest present custody
@@ -37,8 +38,8 @@ from core.state_graph import StateConflict
 
 __all__ = [
     "PLATFORM_CUSTODY_LABEL", "UNIFORM_MISSING_PREFIX",
-    "materialize_project_base", "git_artifact_metadata",
-    "producer_artifact_identity", "project_bases",
+    "resolve_base_plan", "materialize_platform_plan", "materialize_project_base",
+    "git_artifact_metadata", "producer_artifact_identity", "project_bases",
 ]
 
 PLATFORM_CUSTODY_LABEL = "platform_git_repo"
@@ -76,6 +77,31 @@ def _custody_row(conn, project_id: str, commit_sha: str):
     return None if row is None else dict(row)
 
 
+def _public_custody_row(conn, project_id: str, commit_sha: str):
+    """The project-scoped public effective custody projection of one commit.
+
+    Untrusted connections cannot read ``state_git_custody`` by name; they get
+    only this derived temporary projection (see core.state_privacy), filtered
+    to opened projects' own attempts.  The returned dict has the two fields
+    ``git_artifact_metadata``/``producer_artifact_identity`` need plus a
+    synthesized ``state`` derived from the public release time.
+    """
+    from core import state_privacy
+    try:
+        row = conn.execute(
+            "SELECT project_id, commit_sha, tree_sha, closure_sha256, released_at "
+            f"FROM {state_privacy.ARTIFACT_EFFECTIVE_PROJECTION} "
+            "WHERE project_id=? AND commit_sha=?",
+            (project_id, commit_sha)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    found = dict(row)
+    found["state"] = "present" if found.get("released_at") is None else "released"
+    return found
+
+
 def _commit_has_any_custody_row(conn, commit_sha: str) -> bool:
     try:
         return conn.execute(
@@ -85,15 +111,47 @@ def _commit_has_any_custody_row(conn, commit_sha: str) -> bool:
         return False
 
 
-def _custody_release_row(conn, row: dict, *, disclose_actor: bool = True):
-    """The new release-ledger row naming this custody row, metadata only."""
-    columns = ("bundle_sha256,commit_sha,released_at,actor,rule" if disclose_actor
-               else "bundle_sha256,commit_sha,released_at,rule")
+def _project_has_custody(conn, project_id: str) -> bool:
+    """Whether ``project_id`` is using the platform custody store.
+
+    A project with a project mapping, any custody row or any custody intake row
+    is in platform-custody mode: unknown/foreign commits then receive the one
+    uniform refusal before any Git or request side effect.  A project with none
+    of these keeps today's legacy no-custody behavior.
+    """
     try:
         hit = conn.execute(
-            f"SELECT {columns} FROM state_git_custody_releases "
-            "WHERE bundle_sha256=? OR commit_sha=? ORDER BY released_at DESC LIMIT 1",
-            (row.get("bundle_sha256"), row.get("commit_sha"))).fetchone()
+            "SELECT 1 FROM state_git_projects WHERE project_id=? "
+            "UNION ALL SELECT 1 FROM state_git_custody WHERE project_id=? "
+            "UNION ALL SELECT 1 FROM state_git_custody_intake WHERE project_id=? "
+            "LIMIT 1", (project_id, project_id, project_id)).fetchone()
+    except sqlite3.Error:
+        return False
+    return hit is not None
+
+
+def _custody_release_row(conn, row: dict, *, disclose_actor: bool = True):
+    """The new release-ledger row naming this custody row, metadata only."""
+    bundle = row.get("bundle_sha256")
+    commit = row.get("commit_sha")
+    if disclose_actor:
+        table = "state_git_custody_releases"
+        columns = "bundle_sha256,commit_sha,released_at,actor,rule"
+    else:
+        from core import state_privacy
+        table = state_privacy.CUSTODY_RELEASE_PUBLIC_PROJECTION
+        columns = "bundle_sha256,commit_sha,released_at,rule"
+    try:
+        if bundle:
+            hit = conn.execute(
+                f"SELECT {columns} FROM {table} "
+                "WHERE bundle_sha256=? OR commit_sha=? ORDER BY released_at DESC LIMIT 1",
+                (bundle, commit)).fetchone()
+        else:
+            hit = conn.execute(
+                f"SELECT {columns} FROM {table} "
+                "WHERE commit_sha=? ORDER BY released_at DESC LIMIT 1",
+                (commit,)).fetchone()
     except sqlite3.Error:
         hit = None
     if hit is None:
@@ -154,6 +212,70 @@ def _verify_platform_repo(repo: Path, commit_sha: str) -> None:
             f"repository is invalid: {exc}") from exc
 
 
+def _verify_platform_objects(repo: Path, commit_sha: str, tree_sha: str) -> None:
+    """Verify the platform repository itself still holds the full closure.
+
+    Materialization must not rely on the destination being warm: Git fetch of a
+    commit the destination already has transfers nothing, so a missing or
+    corrupt object in the platform repository would otherwise go unnoticed.
+    Runs under the platform repository's shared lock before any destination
+    ref change.
+    """
+    try:
+        resolved = closed_git.run(
+            repo, "rev-parse", "--verify", "--quiet", commit_sha + "^{commit}", timeout=120)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise StateConflict(
+            f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual platform Git custody "
+            f"commit check failed: {type(exc).__name__}") from exc
+    actual = (resolved.stdout or "").strip() if resolved.returncode == 0 else ""
+    if actual != commit_sha:
+        raise StateConflict(
+            f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual platform Git custody "
+            "commit object is missing or corrupt")
+    try:
+        tree_result = closed_git.run(
+            repo, "rev-parse", "--verify", "--quiet", commit_sha + "^{tree}", timeout=120)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise StateConflict(
+            f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual platform Git custody "
+            f"tree check failed: {type(exc).__name__}") from exc
+    actual_tree = (tree_result.stdout or "").strip() if tree_result.returncode == 0 else ""
+    if actual_tree != tree_sha:
+        raise StateConflict(
+            f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual platform Git custody "
+            f"tree {actual_tree or 'missing'} differs from recorded {tree_sha}")
+    try:
+        listing = closed_git.run(
+            repo, "rev-list", "--objects", "--missing=print", "--no-object-names",
+            commit_sha, timeout=120)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise StateConflict(
+            f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual platform Git custody "
+            f"closure check failed: {type(exc).__name__}") from exc
+    if listing.returncode != 0:
+        lines = (listing.stderr or listing.stdout or "").strip().splitlines()
+        detail = lines[-1][:300] if lines else f"exit {listing.returncode}"
+        raise StateConflict(
+            f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual platform Git custody "
+            f"closure check failed: {detail}")
+    missing = []
+    for line in (listing.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("?"):
+            missing.append(line[1:].strip())
+        elif not _COMMIT_RE.fullmatch(line):
+            raise StateConflict(
+                f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual platform Git custody "
+                "closure listing is malformed")
+    if missing:
+        raise StateConflict(
+            f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual platform Git custody "
+            f"closure is missing {len(missing)} object(s): {missing[0]}")
+
+
 def _destination_repository(destination, commit_sha: str):
     if not destination:
         raise StateConflict(f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual source repository missing")
@@ -170,10 +292,32 @@ def _destination_repository(destination, commit_sha: str):
     return path
 
 
-def _delete_destination_ref(destination: str, ref: str) -> None:
+def _destination_ref_target(destination: str, ref: str):
+    """Exact object id of a destination ref, or None when the ref is absent."""
+    result = closed_git.run(destination, "show-ref", "--verify", "--hash", ref, timeout=120)
+    if result.returncode != 0:
+        return None
+    target = (result.stdout or "").strip()
+    return target or None
+
+
+def _restore_destination_ref(destination: str, ref: str, prior, *, created_target: str) -> None:
+    """Restore/keep the destination artifact ref exactly as before a failed fetch.
+
+    An absent prior means only a ref this operation created (pointing at
+    ``created_target``) is deleted; a pre-existing ref is restored to its prior
+    target and never deleted.
+    """
     try:
-        closed_git.run(destination, "update-ref", "-d", ref, timeout=120)
-    except Exception:  # noqa: BLE001 - best-effort cleanup of a failed import
+        current = _destination_ref_target(destination, ref)
+        if current == prior:
+            return
+        if prior is None:
+            if current is not None and current == created_target:
+                closed_git.run(destination, "update-ref", "-d", ref, current, timeout=120)
+        else:
+            closed_git.run(destination, "update-ref", ref, prior, timeout=120)
+    except Exception:  # noqa: BLE001 - best-effort restore, never mask the refusal
         pass
 
 
@@ -183,6 +327,7 @@ def _fetch_and_verify(platform_repo: Path, destination: str, commit_sha: str,
     destination_ref = "refs/aitelier/artifacts/" + commit_sha
     try:
         with closed_git.repo_lock(destination):
+            prior = _destination_ref_target(destination, destination_ref)
             try:
                 closed_git.transport(
                     destination, "fetch", "--no-tags", "--no-recurse-submodules",
@@ -213,10 +358,12 @@ def _fetch_and_verify(platform_repo: Path, destination: str, commit_sha: str,
                         f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual platform custody "
                         f"closure is missing {len(missing)} object(s)")
             except StateConflict:
-                _delete_destination_ref(destination, destination_ref)
+                _restore_destination_ref(
+                    destination, destination_ref, prior, created_target=commit_sha)
                 raise
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                _delete_destination_ref(destination, destination_ref)
+                _restore_destination_ref(
+                    destination, destination_ref, prior, created_target=commit_sha)
                 raise StateConflict(
                     f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual platform custody "
                     f"materialization failed: {type(exc).__name__}") from exc
@@ -228,38 +375,77 @@ def _fetch_and_verify(platform_repo: Path, destination: str, commit_sha: str,
             f"unavailable: {type(exc).__name__}") from exc
 
 
-def materialize_project_base(store, project_id: str, commit_sha: str, destination):
-    """Resolve and materialize one base for ``project_id``.
+def resolve_base_plan(store, project_id: str, commit_sha: str) -> dict:
+    """State-metadata-only base authority classification (no Git/ref/request writes).
 
-    Returns ``None`` only when no ``state_git_custody`` row exists anywhere for
-    ``commit_sha`` (legacy rows keep today's old-store/source behavior).  A
-    present same-project custody row is materialized from that project's
-    platform repository; a released row is refused as released; a commit with a
-    custody row in another project (foreign/unassigned) is refused uniformly
-    with the same text as an absent 40-hex commit and without Git or ref side
-    effects.
+    Returns one of:
+      * ``{"kind": "platform", "row": ..., "platform_repo": Path}`` - a present
+        same-project custody row; the project's platform repository is
+        authoritative and may be materialized.
+      * ``{"kind": "legacy", ...}`` - no custody row anywhere and a genuine
+        legacy artifact row owned by an attempt (or an owning attempt whose
+        artifact row is missing, preserving today's "needs re-attestation"
+        refusal); the caller keeps the legacy materialize path.
+      * ``{"kind": "legacy_unknown", ...}`` - a legacy project with no platform
+        custody rows at all and no eligible artifact; the caller keeps today's
+        legacy source/unknown behavior (identical for foreign custody commits
+        and random absent 40-hex commits).
+
+    Raises the uniform missing refusal for a foreign/unassigned custody commit
+    in a platform-custody project, for an orphan artifact with no owning attempt
+    and no custody row, and for an unknown commit in a platform-custody
+    project; raises the released refusal for a released same-project row.
     """
     commit_sha = _commit_sha(commit_sha, "base commit")
     if not isinstance(project_id, str) or not project_id:
         raise StateConflict("State project id must be a non-empty string")
     with store.transaction() as conn:
         row = _custody_row(conn, project_id, commit_sha)
-        if row is None:
-            if _commit_has_any_custody_row(conn, commit_sha):
+        if row is not None:
+            if row["state"] == "released":
+                release = _custody_release_row(conn, row, disclose_actor=True)
+                raise _released_refusal(commit_sha, row, release)
+            if row["state"] != "present":
+                raise StateConflict(
+                    f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual custody row state is malformed")
+            return {"kind": "platform", "row": row,
+                    "platform_repo": _platform_repo_path(conn, project_id, commit_sha)}
+        custody_elsewhere = _commit_has_any_custody_row(conn, commit_sha)
+        project_custody = _project_has_custody(conn, project_id)
+        if custody_elsewhere:
+            # A foreign/released-elsewhere custody row must be indistinguishable
+            # from a random absent 40-hex commit: same refusal in a custody
+            # project, same legacy path in a legacy no-custody project.
+            if project_custody:
                 raise _missing_refusal(commit_sha)
-            return None
-        if row["state"] == "released":
-            release = _custody_release_row(conn, row, disclose_actor=True)
-            raise _released_refusal(commit_sha, row, release)
-        if row["state"] != "present":
-            raise StateConflict(
-                f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual custody row state is malformed")
-        platform_repo = _platform_repo_path(conn, project_id, commit_sha)
+            return {"kind": "legacy_unknown"}
+        artifact = conn.execute(
+            "SELECT commit_sha, tree_sha, bundle_sha256, retained_ref "
+            "FROM state_git_artifacts WHERE commit_sha=?", (commit_sha,)).fetchone()
+        owned = conn.execute(
+            "SELECT 1 FROM state_attempts WHERE artifact_ref=? LIMIT 1",
+            (commit_sha,)).fetchone() is not None
+        if artifact is not None and not owned:
+            # An unassigned legacy artifact has no owner and no custody row.
+            raise _missing_refusal(commit_sha)
+        if artifact is not None or owned:
+            return {"kind": "legacy"}
+        if project_custody:
+            raise _missing_refusal(commit_sha)
+        return {"kind": "legacy_unknown"}
+
+
+def materialize_platform_plan(store, project_id: str, plan: dict, destination):
+    """Materialize the authorized platform-custody base described by ``plan``."""
+    row = plan["row"]
+    commit_sha = row["commit_sha"]
+    platform_repo = plan["platform_repo"]
     _verify_platform_repo(platform_repo, commit_sha)
     destination_path = _destination_repository(destination, commit_sha)
     # Materialization holds the project repository's shared lock for the whole
-    # fetch and verification (design section 4); GC/repack cannot replace packs
-    # under it while other shared readers and intakes still run concurrently.
+    # verification, fetch and destination verification (design section 4);
+    # GC/repack cannot replace packs under it while other shared readers and
+    # intakes still run concurrently.
     try:
         with custody.shared_repo_lock(platform_repo):
             current = custody.ref_value(platform_repo, custody.custody_ref(commit_sha))
@@ -271,6 +457,7 @@ def materialize_project_base(store, project_id: str, commit_sha: str, destinatio
                 raise StateConflict(
                     f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual platform custody ref "
                     f"points to {current}")
+            _verify_platform_objects(platform_repo, commit_sha, row["tree_sha"])
             _fetch_and_verify(platform_repo, destination_path, commit_sha, row["tree_sha"])
     except StateConflict:
         raise
@@ -289,20 +476,42 @@ def materialize_project_base(store, project_id: str, commit_sha: str, destinatio
     }
 
 
+def materialize_project_base(store, project_id: str, commit_sha: str, destination):
+    """Resolve and materialize one base for ``project_id``.
+
+    Returns ``None`` only when no ``state_git_custody`` row exists anywhere for
+    ``commit_sha`` (legacy rows keep today's old-store/source behavior).  A
+    present same-project custody row is materialized from that project's
+    platform repository; a released row is refused as released; a commit with a
+    custody row in another project (foreign/unassigned) is refused uniformly
+    with the same text as an absent 40-hex commit and without Git or ref side
+    effects in a platform-custody project, and keeps the legacy path in a legacy
+    no-custody project so it stays indistinguishable from a random absent SHA.
+    """
+    plan = resolve_base_plan(store, project_id, commit_sha)
+    if plan["kind"] != "platform":
+        return None
+    return materialize_platform_plan(store, project_id, plan, destination)
+
+
 def git_artifact_metadata(conn, project_id: str, commit_sha: str, *, trusted: bool):
     """Metadata-only ``get_attempt.git_artifact`` answer (no Git/bytes read).
 
     A present custody row wins over every release-ledger row (C1).  With no
     present custody row, a release row in either ledger answers released.  Actor
     disclosure stays exactly the trusted-vs-public subset built by
-    ``custody_metadata``.
+    ``custody_metadata``; the untrusted path reads the project-scoped effective
+    public projection instead of the private custody table.
     """
     from core.state_git_artifacts import bundle_release, custody_metadata
-    custody_row = _custody_row(conn, project_id, commit_sha) if trusted else None
+    if trusted:
+        custody_row = _custody_row(conn, project_id, commit_sha)
+    else:
+        custody_row = _public_custody_row(conn, project_id, commit_sha)
     artifact = conn.execute(
         "SELECT commit_sha,tree_sha,bundle_sha256,retained_ref "
         "FROM state_git_artifacts WHERE commit_sha=?", (commit_sha,)).fetchone()
-    if custody_row is not None and custody_row["state"] == "present":
+    if custody_row is not None and custody_row.get("state") == "present":
         closure_digest = custody_row["closure_sha256"]
         row = {
             "commit_sha": commit_sha,
@@ -314,7 +523,7 @@ def git_artifact_metadata(conn, project_id: str, commit_sha: str, *, trusted: bo
     release = None
     if artifact is not None:
         release = bundle_release(conn, artifact["bundle_sha256"], disclose_actor=trusted)
-    if custody_row is not None and custody_row["state"] == "released":
+    if custody_row is not None and custody_row.get("state") == "released":
         if release is None:
             release = _custody_release_row(conn, custody_row, disclose_actor=trusted)
         if release is None:
@@ -341,31 +550,35 @@ def producer_artifact_identity(conn, project_id: str, artifact: str, *, trusted:
     Artifact identity remains the commit SHA (``artifact_ref``).  The returned
     dict carries the metadata identity (tree, closure digest, retained ref,
     custody label) resolved from the project's present custody row first, then
-    the legacy artifact row.  A missing reference is refused when
-    ``require_reference`` is set (external git-sha1 candidates must have a
-    retained identity); legacy workflow candidates without an artifact row keep
-    today's reference-integrity behavior (returns None).  No bundle/object bytes
-    or Git commands are read here.
+    a genuine legacy artifact row.  A typed ``state-git:``/platform reference
+    requires a present same-project custody row; a missing custody reference is
+    refused.  A missing reference is refused when ``require_reference`` is set
+    (external git-sha1 candidates must have a retained identity); legacy
+    workflow candidates without an artifact row keep today's reference-integrity
+    behavior (returns None).  No bundle/object bytes or Git commands are read.
     """
     commit_sha = _commit_sha(artifact, "producer artifact")
     if trusted:
         custody_row = _custody_row(conn, project_id, commit_sha)
-        if custody_row is not None:
-            if custody_row["state"] == "released":
-                release = _custody_release_row(conn, custody_row, disclose_actor=True)
-                raise _released_refusal(commit_sha, custody_row, release)
-            if custody_row["state"] != "present":
-                raise StateConflict(
-                    f"review input producer artifact {commit_sha} has an unavailable custody row")
-            return {
-                "tree_sha": custody_row["tree_sha"],
-                "closure_sha256": custody_row["closure_sha256"],
-                "retained_ref": custody.closure_ref(custody_row["closure_sha256"]),
-                "custody": PLATFORM_CUSTODY_LABEL,
-            }
-        if _commit_has_any_custody_row(conn, commit_sha):
+    else:
+        custody_row = _public_custody_row(conn, project_id, commit_sha)
+    if custody_row is not None:
+        if custody_row.get("state") == "released":
+            release = _custody_release_row(conn, custody_row, disclose_actor=trusted)
+            raise _released_refusal(commit_sha, custody_row, release)
+        if custody_row.get("state") != "present":
             raise StateConflict(
-                f"review input producer artifact {commit_sha} has no present custody row in this project")
+                f"review input producer artifact {commit_sha} has an unavailable custody row")
+        return {
+            "tree_sha": custody_row["tree_sha"],
+            "closure_sha256": custody_row["closure_sha256"],
+            "retained_ref": custody.closure_ref(custody_row["closure_sha256"]),
+            "custody": PLATFORM_CUSTODY_LABEL,
+        }
+    if trusted and _commit_has_any_custody_row(conn, commit_sha):
+        raise StateConflict(
+            f"review input producer artifact {commit_sha} has no present custody row in this "
+            "project; its custody reference is missing")
     from core.state_git_artifacts import bundle_release, git_custody
     artifact_row = conn.execute(
         "SELECT tree_sha, bundle_sha256, retained_ref FROM state_git_artifacts "
@@ -378,9 +591,19 @@ def producer_artifact_identity(conn, project_id: str, artifact: str, *, trusted:
         custody_label, _, embedded = git_custody(artifact_row["retained_ref"])
         if embedded is not None and embedded != artifact_row["bundle_sha256"]:
             raise StateConflict("custody reference does not match bundle digest")
-        release = bundle_release(conn, artifact_row["bundle_sha256"], disclose_actor=trusted)
     except StateConflict:
         raise
+    except sqlite3.Error as exc:
+        raise StateConflict(
+            f"review input producer artifact {commit_sha} reference is unavailable") from exc
+    if custody_label == PLATFORM_CUSTODY_LABEL:
+        raise StateConflict(
+            f"review input producer artifact {commit_sha} custody reference is missing in this project")
+    if custody_label not in ("state_db_fullpack", "legacy_db_plus_cas_path"):
+        raise StateConflict(
+            f"review input producer artifact {commit_sha} reference is missing or unrecognized")
+    try:
+        release = bundle_release(conn, artifact_row["bundle_sha256"], disclose_actor=trusted)
     except sqlite3.Error as exc:
         raise StateConflict(
             f"review input producer artifact {commit_sha} reference is unavailable") from exc
@@ -391,18 +614,19 @@ def producer_artifact_identity(conn, project_id: str, artifact: str, *, trusted:
             "released references are not accepted")
     return {
         "tree_sha": artifact_row["tree_sha"],
-        "closure_sha256": embedded if custody_label == PLATFORM_CUSTODY_LABEL else None,
+        "closure_sha256": None,
         "retained_ref": artifact_row["retained_ref"],
         "custody": custody_label,
     }
 
 
 def _read_platform_parents(project_id: str, commits: list[str]) -> dict[str, list[str]]:
-    """Read commit parent edges from the project's platform repository, best effort.
+    """Read verified commit parent edges from the project's platform repository.
 
     Base discovery remains a State metadata read: if the repository or one
-    commit is unavailable, the caller falls back to the recorded custody base
-    edge/empty list rather than failing the whole listing.
+    commit is unavailable, that commit is absent from the returned mapping so
+    the caller can report unavailable metadata (parents null) instead of
+    inventing a delta base as a Git parent edge.
     """
     parents: dict[str, list[str]] = {}
     if not commits:
@@ -443,14 +667,13 @@ def project_bases(store, project_id: str, limit: int = _MAX_RETURNED_BASES) -> d
         project_id, [row["commit_sha"] for row in rows]) if rows else {}
     entries = []
     for row in rows:
-        parents = parents_by_commit.get(row["commit_sha"])
-        if parents is None:
-            parents = [row["base_commit_sha"]] if row["base_commit_sha"] else []
+        verified = parents_by_commit.get(row["commit_sha"])
         entries.append({
             "commit_sha": row["commit_sha"],
             "tree_sha": row["tree_sha"],
             "created_at": row["created_at"],
-            "parents": parents,
+            "parents": list(verified) if verified is not None else None,
+            "parents_available": verified is not None,
             "base_commit_sha": row["base_commit_sha"],
         })
     return {"project_id": project_id, "bases": entries}

@@ -262,6 +262,30 @@ def _public_service(service):
         actor="public-reader", project_read_trusted=False)
 
 
+def _ensure_run_isolation_tables(service):
+    with sqlite3.connect(service.db.db_path) as raw:
+        raw.execute(
+            "CREATE TABLE IF NOT EXISTS run_isolation (run_id TEXT PRIMARY KEY, "
+            "project_id TEXT, base_sha TEXT, released_at TEXT)")
+        raw.execute(
+            "CREATE TABLE IF NOT EXISTS run_isolation_requests (project_id TEXT PRIMARY KEY, "
+            "base_sha TEXT, note TEXT)")
+
+
+def _record_git_commands(monkeypatch):
+    recorded = []
+    original = subprocess.run
+
+    def spy(*args, **kwargs):
+        argv = args[0] if args else kwargs.get("args")
+        if isinstance(argv, (list, tuple)):
+            recorded.append((tuple(str(item) for item in argv), kwargs.get("cwd")))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    return recorded
+
+
 # --------------------------------------------------------- b1 materialization
 def test_materialize_present_platform_commit_project_aware_and_incremental(
         service, tmp_path, monkeypatch):
@@ -372,7 +396,71 @@ def test_materialize_refuses_missing_object_by_name(service, tmp_path):
         assert conn.execute("SELECT count(*) FROM state_attempts").fetchone()[0] == 0
 
 
-def test_materialize_refuses_foreign_commit_like_random_40_hex(service, tmp_path):
+def test_materialize_warm_destination_refuses_platform_objects_removed(service, tmp_path):
+    producer = _init_repo(tmp_path / "warm-producer")
+    commit = _git(producer, "rev-parse", "HEAD").stdout.strip()
+    _deliver(service, "project-a", commit, _bundle(producer, tmp_path / "warm.bundle", commit))
+    destination = _init_repo(tmp_path / "warm-destination")
+    service.bind_source("project-a", str(destination))
+    first = service.start_external_attempt(
+        "project-a", "review", 1, "harness", "warm-1", "warm-1", base_sha=commit)
+    assert first["status"] == "running"
+    ref = "refs/aitelier/artifacts/" + commit
+    assert _git(destination, "rev-parse", ref).stdout.strip() == commit
+    platform_repo = custody.project_repo_path("project-a")
+    objects = platform_repo / "objects"
+    assert any(objects.iterdir()), "promotion must have stored objects in the project repository"
+    # Destination is warm; removing every platform object used to be invisible
+    # because Git fetch transferred nothing and destination connectivity passed.
+    shutil.rmtree(objects, ignore_errors=True)
+    (objects / "info").mkdir(parents=True, exist_ok=True)
+    (objects / "pack").mkdir(parents=True, exist_ok=True)
+    refs_before = _git(destination, "for-each-ref").stdout
+    with pytest.raises(StateConflict) as raised:
+        service.start_external_attempt(
+            "project-a", "review2", 1, "harness", "warm-2", "warm-2", base_sha=commit)
+    message = str(raised.value)
+    assert commit in message
+    assert "missing" in message.lower() or "closure" in message.lower()
+    assert _git(destination, "rev-parse", ref).stdout.strip() == commit
+    assert _git(destination, "for-each-ref").stdout == refs_before
+    with service.store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM state_attempts").fetchone()[0] == 1
+
+
+def test_failed_repeat_fetch_preserves_preexisting_destination_ref(
+        service, tmp_path, monkeypatch):
+    producer = _init_repo(tmp_path / "failed-fetch-producer")
+    commit = _git(producer, "rev-parse", "HEAD").stdout.strip()
+    _deliver(service, "project-a", commit,
+             _bundle(producer, tmp_path / "failed-fetch.bundle", commit))
+    destination = _init_repo(tmp_path / "failed-fetch-destination")
+    service.bind_source("project-a", str(destination))
+    first = service.start_external_attempt(
+        "project-a", "review", 1, "harness", "fetch-1", "fetch-1", base_sha=commit)
+    assert first["status"] == "running"
+    ref = "refs/aitelier/artifacts/" + commit
+    assert _git(destination, "rev-parse", ref).stdout.strip() == commit
+    refs_before = _git(destination, "for-each-ref").stdout
+
+    def fail_transport(*args, **kwargs):
+        raise RuntimeError("injected transport failure")
+
+    monkeypatch.setattr(closed_git, "transport", fail_transport)
+    with pytest.raises(StateConflict) as raised:
+        service.start_external_attempt(
+            "project-a", "review2", 1, "harness", "fetch-2", "fetch-2", base_sha=commit)
+    message = str(raised.value)
+    assert commit in message and "materialization failed" in message.lower()
+    # The pre-existing destination artifact ref was valid before this failed
+    # fetch and must not be deleted by failure cleanup.
+    assert _git(destination, "rev-parse", ref).stdout.strip() == commit
+    assert _git(destination, "for-each-ref").stdout == refs_before
+    with service.store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM state_attempts").fetchone()[0] == 1
+
+
+def test_materialize_refuses_foreign_commit_like_random_40_hex(service, tmp_path, monkeypatch):
     producer = _init_repo(tmp_path / "producer")
     commit = _git(producer, "rev-parse", "HEAD").stdout.strip()
     _deliver(service, "project-a", commit, _bundle(producer, tmp_path / "b.bundle", commit))
@@ -382,8 +470,10 @@ def test_materialize_refuses_foreign_commit_like_random_40_hex(service, tmp_path
     foreign = _external_attempt(service, "project-b", "review")  # no base: just node exists
     # That attempt is active; use another node so both refusals are preflight-only.
     random_sha = "f" * 40
-    messages, durations = [], []
+    commands = _record_git_commands(monkeypatch)
+    messages, durations, observed = [], [], {}
     for node_key, sha in (("review2", commit), ("review3", random_sha)):
+        commands.clear()
         started = time.monotonic()
         with pytest.raises(StateConflict) as raised:
             service.start_external_attempt(
@@ -391,6 +481,12 @@ def test_materialize_refuses_foreign_commit_like_random_40_hex(service, tmp_path
                 "req-" + node_key, base_sha=sha)
         durations.append(time.monotonic() - started)
         messages.append(str(raised.value))
+        observed[sha] = [
+            (tuple(token.replace(sha, "<sha>") for token in argv), cwd)
+            for argv, cwd in commands]
+    # Identical Git command/argv set and side-effect class, not merely a timing bound.
+    assert observed[commit] == observed[random_sha]
+    assert observed[commit], "legacy no-custody path should run identical source verification Git"
     assert messages[0].replace(commit, "<sha>") == messages[1].replace(random_sha, "<sha>")
     assert messages[0] == f"expected Git artifact {commit}; actual None"
     assert messages[1] == f"expected Git artifact {random_sha}; actual None"
@@ -404,8 +500,83 @@ def test_materialize_refuses_foreign_commit_like_random_40_hex(service, tmp_path
         # Both refusals recorded their event through the same refusal path.
         events = conn.execute(
             "SELECT payload_json FROM state_events WHERE project_id='project-b' "
-            "AND event_type='artifact_preflight_failed'").fetchall()
+            "AND event_type='artifact_preflight_failed' ORDER BY seq").fetchall()
         assert len(events) == 2
+        payloads = [json.loads(row[0]) for row in events]
+        assert payloads[0]["expected"] == commit and payloads[1]["expected"] == random_sha
+        assert payloads[0]["actual"].replace(commit, "<sha>") == payloads[1]["actual"].replace(
+            random_sha, "<sha>")
+
+    # request_attempt_base in the same legacy no-custody project: foreign and
+    # random commits are both accepted and write the same base-request shape
+    # with identical Git side effects (never reject foreign while accepting
+    # random).
+    _ensure_run_isolation_tables(service)
+    reserved = [
+        service.attempts.reserve("project-b", node_key, 1, "fixture", key)
+        for node_key, key in (("review4", "foreign-base"), ("review5", "random-base"))]
+    request_observed, results = {}, {}
+    for reserved_attempt, sha in zip(reserved, (commit, random_sha)):
+        commands.clear()
+        result = service.request_attempt_base(reserved_attempt["attempt_id"], sha)
+        results[sha] = result
+        request_observed[sha] = [
+            (tuple(token.replace(sha, "<sha>") for token in argv), cwd)
+            for argv, cwd in commands]
+        with sqlite3.connect(service.db.db_path) as raw:
+            row = raw.execute(
+                "SELECT base_sha, note FROM run_isolation_requests WHERE project_id=?",
+                (reserved_attempt["execution_project_id"],)).fetchone()
+        assert row is not None and row[0] == sha
+        assert reserved_attempt["attempt_id"] in row[1]
+    assert request_observed[commit] == request_observed[random_sha]
+    assert results[commit]["base_sha"] == commit
+    assert results[random_sha]["base_sha"] == random_sha
+    assert results[commit]["status"] == results[random_sha]["status"] == "reserved"
+
+
+def test_custody_project_refuses_foreign_and_random_before_git_or_request(
+        service, tmp_path, monkeypatch):
+    producer = _init_repo(tmp_path / "custody-foreign-producer")
+    foreign = _git(producer, "rev-parse", "HEAD").stdout.strip()
+    _deliver(service, "project-a", foreign,
+             _bundle(producer, tmp_path / "foreign.bundle", foreign))
+    # Make project-c a platform-custody project with an unrelated present row.
+    _insert_custody(service, "project-c", "1" * 40, "2" * 40, "3" * 64)
+    destination = _init_repo(tmp_path / "destination-c")
+    service.bind_source("project-c", str(destination))
+    refs_before = _git(destination, "for-each-ref").stdout
+    _ensure_run_isolation_tables(service)
+    reserved = [
+        service.attempts.reserve("project-c", node_key, 1, "fixture", key)
+        for node_key, key in (("review4", "custody-foreign-base"),
+                              ("review5", "custody-random-base"))]
+    commands = _record_git_commands(monkeypatch)
+    random_sha = "f" * 40
+    messages = []
+    for node_key, sha in (("review2", foreign), ("review3", random_sha)):
+        commands.clear()
+        with pytest.raises(StateConflict) as raised:
+            service.start_external_attempt(
+                "project-c", node_key, 1, "harness", "ext-c-" + node_key,
+                "req-c-" + node_key, base_sha=sha)
+        assert commands == [], "authority refusal must precede every Git command"
+        messages.append(str(raised.value).replace(sha, "<sha>"))
+    assert messages == ["expected Git artifact <sha>; actual None"] * 2
+    assert _git(destination, "for-each-ref").stdout == refs_before
+    for reserved_attempt, sha in zip(reserved, (foreign, random_sha)):
+        commands.clear()
+        with pytest.raises(StateConflict) as raised:
+            service.request_attempt_base(reserved_attempt["attempt_id"], sha)
+        assert commands == [], "authority refusal must precede every Git command"
+        assert str(raised.value).replace(sha, "<sha>") == (
+            "expected Git artifact <sha>; actual None")
+    with service.store.transaction() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM state_attempts WHERE project_id='project-c'"
+        ).fetchone()[0] == 2  # only the two reserved attempts; no external created
+    with sqlite3.connect(service.db.db_path) as raw:
+        assert raw.execute("SELECT * FROM run_isolation_requests").fetchall() == []
 
 
 def test_legacy_old_artifact_row_still_materializes(service, tmp_path):
@@ -438,6 +609,38 @@ def test_legacy_old_artifact_row_still_materializes(service, tmp_path):
     assert _tree(destination, commit) == tree
 
 
+def test_orphan_legacy_artifact_with_no_owner_is_not_materializable(service, tmp_path):
+    producer = _init_repo(tmp_path / "orphan-producer")
+    commit = _git(producer, "rev-parse", "HEAD").stdout.strip()
+    tree = _tree(producer, commit)
+    bundle = _bundle(producer, tmp_path / "orphan.bundle", commit)
+    raw = Path(bundle["path"]).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    assert digest == bundle["sha256"]
+    # A valid legacy inline artifact row owned by no attempt and with no custody
+    # row anywhere: stored bytes exist, but no project may import it.
+    with service.store.transaction(write=True) as conn:
+        conn.execute(
+            "INSERT INTO state_git_artifacts(commit_sha,tree_sha,bundle_sha256,"
+            "retained_ref,bundle_bytes,created_at) VALUES(?,?,?,?,?,?)",
+            (commit, tree, digest, artifacts.typed_ref(digest), raw, NOW))
+    destination = _init_repo(tmp_path / "orphan-destination")
+    service.bind_source("project-b", str(destination))
+    before = _git(destination, "for-each-ref").stdout
+    with pytest.raises(StateConflict) as raised:
+        artifacts.materialize_candidate(service.store, commit, str(destination))
+    assert str(raised.value) == f"expected Git artifact {commit}; actual None"
+    assert _git(destination, "for-each-ref").stdout == before
+    with pytest.raises(StateConflict) as raised_service:
+        service.start_external_attempt(
+            "project-b", "review", 1, "harness", "orphan-ext", "orphan-ext",
+            base_sha=commit)
+    assert str(raised_service.value) == f"expected Git artifact {commit}; actual None"
+    assert _git(destination, "for-each-ref").stdout == before
+    with service.store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM state_attempts").fetchone()[0] == 0
+
+
 # ------------------------------------------------------- b2 get_attempt ledger
 def test_get_attempt_present_custody_beats_release_ledgers(service, tmp_path):
     commit = "a" * 40
@@ -467,6 +670,103 @@ def test_get_attempt_present_custody_beats_release_ledgers(service, tmp_path):
     meta2 = service.get_attempt(attempt2["attempt_id"])["git_artifact"]
     assert meta2["custody"] == "platform_git_repo" and meta2["released"] is None
     assert meta2["retained_ref"] == custody.closure_ref(closure2)
+
+
+def test_get_attempt_public_coexistence_and_effective_projection_boundary(
+        service, tmp_path):
+    from core import state_privacy
+    # Present custody row + old typed artifact row + old release ledger.
+    commit_old = "a" * 40
+    tree_old = "b" * 40
+    closure_old = "c" * 64
+    old_digest = "d" * 64
+    attempt_old = _external_attempt(service, "project-a", "review", commit=commit_old)
+    _insert_artifact(service, commit_old, tree_old, old_digest,
+                     retained_ref="state-db:git-bundle:sha256:" + old_digest)
+    _insert_old_release(service, old_digest, commit_old, actor="old-hidden-actor")
+    _insert_custody(service, "project-a", commit_old, tree_old, old_digest, closure=closure_old)
+
+    # Present custody row + new release ledger.
+    commit_new = "e" * 40
+    tree_new = "f" * 40
+    closure_new = "1" * 64
+    attempt_new = _external_attempt(service, "project-a", "review2", commit=commit_new)
+    _insert_artifact(service, commit_new, tree_new, closure_new)
+    _insert_new_release(service, closure_new, commit_new, tree_new,
+                        actor="new-hidden-actor")
+    _insert_custody(service, "project-a", commit_new, tree_new, closure_new,
+                    closure=closure_new)
+
+    # No present custody row: released custody row + new ledger must still
+    # answer released publicly with only {released_at, rule}.
+    commit_rel = "2" * 40
+    tree_rel = "3" * 40
+    closure_rel = "4" * 64
+    attempt_rel = _external_attempt(service, "project-a", "review3", commit=commit_rel)
+    _insert_artifact(service, commit_rel, tree_rel, closure_rel)
+    _insert_custody(service, "project-a", commit_rel, tree_rel, closure_rel,
+                    closure=closure_rel, state="released", released_at=NOW)
+    _insert_new_release(service, closure_rel, commit_rel, tree_rel,
+                        actor="released-hidden-actor", rule="custody-rule@3")
+
+    # A real promoted platform row works publicly (present, then released).
+    producer = _init_repo(tmp_path / "pub-producer")
+    live_commit = _git(producer, "rev-parse", "HEAD").stdout.strip()
+    live_tree = _tree(producer, live_commit)
+    delivered = _deliver(service, "project-a", live_commit,
+                         _bundle(producer, tmp_path / "pub.bundle", live_commit))
+    attempt_live = _external_attempt(service, "project-a", "review4",
+                                     commit=live_commit)
+
+    service.open_project("project-a")
+    public = _public_service(service)
+    for attempt_id, commit, tree, closure in (
+            (attempt_old["attempt_id"], commit_old, tree_old, closure_old),
+            (attempt_new["attempt_id"], commit_new, tree_new, closure_new)):
+        opened = execute(public, "get_attempt", {"attempt_id": attempt_id})
+        meta = opened["git_artifact"]
+        assert meta["custody"] == "platform_git_repo"
+        assert meta["legacy_cas_path"] is None and meta["released"] is None
+        assert meta["retained_ref"] == custody.closure_ref(closure)
+        assert meta["bundle_sha256"] == closure
+        assert meta["tree_sha"] == tree and meta["commit_sha"] == commit
+    assert "hidden-actor" not in json.dumps(
+        [execute(public, "get_attempt", {"attempt_id": a["attempt_id"]})
+         for a in (attempt_old, attempt_new, attempt_rel, attempt_live)])
+
+    released_public = execute(public, "get_attempt",
+                              {"attempt_id": attempt_rel["attempt_id"]})["git_artifact"]
+    assert released_public["custody"] == "released"
+    assert set(released_public["released"]) == {"released_at", "rule"}
+    assert released_public["released"]["rule"] == "custody-rule@3"
+
+    live_public = execute(public, "get_attempt",
+                          {"attempt_id": attempt_live["attempt_id"]})["git_artifact"]
+    assert live_public["custody"] == "platform_git_repo"
+    assert live_public["retained_ref"] == custody.closure_ref(delivered["closure_sha256"])
+    assert live_public["tree_sha"] == live_tree
+    _mark_released(service, "project-a", live_commit, actor="live-hidden-actor")
+    live_released = execute(public, "get_attempt",
+                            {"attempt_id": attempt_live["attempt_id"]})["git_artifact"]
+    assert live_released["custody"] == "released"
+    assert set(live_released["released"]) == {"released_at", "rule"}
+    assert "live-hidden-actor" not in json.dumps(live_released)
+
+    # Privacy: the custody tables stay refused by direct table name on an
+    # untrusted connection; the derived projection carries no actor or custody
+    # table columns.
+    for table in ("state_git_custody", "state_git_custody_releases"):
+        with pytest.raises(ProjectPrivate):
+            with public.store.transaction() as conn:
+                conn.execute(f"SELECT * FROM {table}").fetchall()
+    with public.store.transaction() as conn:
+        rows = [dict(row) for row in conn.execute(
+            f"SELECT * FROM {state_privacy.ARTIFACT_EFFECTIVE_PROJECTION}").fetchall()]
+    assert rows, "opened project attempts must have an effective projection row"
+    assert all(set(row) == set(state_privacy.ARTIFACT_EFFECTIVE_COLUMNS) for row in rows)
+    assert "hidden-actor" not in json.dumps(rows)
+    assert not ({"state_git_custody", "state_git_custody_releases"}
+                & set(state_privacy.PROJECTIONS))
 
 
 @pytest.mark.parametrize("ledger", ["old", "new"])
@@ -649,6 +949,39 @@ def test_review_input_binding_refuses_missing_and_released_references(service, t
             _review_expected("project-a", released_attempt["attempt_id"], commit))
 
 
+def test_producer_identity_refuses_typed_platform_reference_without_custody_row(
+        service, tmp_path):
+    from core.state_git_custody_reads import producer_artifact_identity
+    commit = "a" * 40
+    tree = "b" * 40
+    closure = "c" * 64
+    attempt = _external_attempt(service, "project-a", "review",
+                                commit=commit, kind="candidate")
+    _insert_artifact(service, commit, tree, closure,
+                     retained_ref=custody.closure_ref(closure))
+    # No state_git_custody row exists anywhere: an artifact row carrying a
+    # typed state-git closure reference is not enough to claim platform custody.
+    with service.store.transaction() as conn:
+        with pytest.raises(StateConflict, match="missing"):
+            producer_artifact_identity(conn, "project-a", commit, trusted=True)
+    with pytest.raises(StateConflict, match="missing"):
+        service.attempts.retained_producer("project-a", attempt["attempt_id"], commit)
+    service.open_project("project-a")
+    public = _public_service(service)
+    with pytest.raises(StateConflict, match="missing"):
+        with public.store.transaction() as conn:
+            producer_artifact_identity(conn, "project-a", commit, trusted=False)
+
+    # Legacy fallback is restricted to genuine legacy retained_ref shapes.
+    unrecognized_commit = "d" * 40
+    _insert_artifact(service, unrecognized_commit, tree, closure,
+                     retained_ref="refs/vault/unrecognized")
+    with service.store.transaction() as conn:
+        with pytest.raises(StateConflict, match="unrecognized"):
+            producer_artifact_identity(
+                conn, "project-a", unrecognized_commit, trusted=True)
+
+
 # ---------------------------------------------------------- b4 bundle_bases
 def test_bundle_bases_orders_and_reports_parent_edges(service, tmp_path):
     producer = _init_repo(tmp_path / "producer")
@@ -662,6 +995,8 @@ def test_bundle_bases_orders_and_reports_parent_edges(service, tmp_path):
     assert [item["commit_sha"] for item in bases] == [second, first]
     assert bases[0]["parents"] == [first]
     assert bases[1]["parents"] == []
+    assert bases[0]["parents_available"] is True
+    assert bases[1]["parents_available"] is True
     assert bases[0]["tree_sha"] == _tree(producer, second)
     assert bases[1]["tree_sha"] == _tree(producer, first)
     assert all(item["created_at"] for item in bases)
@@ -689,8 +1024,43 @@ def test_bundle_bases_bounds_40_isolates_projects_and_empty(service):
     all_commits = {item["commit_sha"] for item in bases}
     assert other_commit not in all_commits
     assert all_commits == {f"{index:040x}" for index in range(5, 45)}
+    assert all(item["parents"] is None and item["parents_available"] is False
+               for item in bases)
     empty = execute(service, "bundle_bases", {"project_id": "project-empty"})
     assert empty["project_id"] == "project-empty" and empty["bases"] == []
+
+
+def test_bundle_bases_unavailable_repo_and_commit_never_invent_parent_edges(
+        service, tmp_path):
+    # No platform repository exists for project-b: declared base_commit_sha is
+    # metadata, never substituted for a verified Git parent edge.
+    commit_no_repo = "a" * 40
+    declared_base = "b" * 40
+    _insert_custody(service, "project-b", commit_no_repo, "c" * 40, "d" * 64,
+                    base_commit=declared_base)
+    no_repo = execute(service, "bundle_bases", {"project_id": "project-b"})
+    assert len(no_repo["bases"]) == 1
+    entry = no_repo["bases"][0]
+    assert entry["parents"] is None and entry["parents_available"] is False
+    assert entry["base_commit_sha"] == declared_base
+    assert entry["parents"] != [declared_base]
+
+    # In an existing platform repository, a commit present in Git exposes its
+    # verified parent edges while an unavailable commit reports null metadata.
+    producer = _init_repo(tmp_path / "compare-parents-producer")
+    real = _git(producer, "rev-parse", "HEAD").stdout.strip()
+    _deliver(service, "project-a", real,
+             _bundle(producer, tmp_path / "compare.bundle", real))
+    missing_commit = "e" * 40
+    _insert_custody(service, "project-a", missing_commit, "f" * 40, "1" * 64,
+                    base_commit=real, created_at="2027-01-01T00:00:00+00:00")
+    mixed = execute(service, "bundle_bases", {"project_id": "project-a"})
+    entries = {item["commit_sha"]: item for item in mixed["bases"]}
+    assert entries[real]["parents_available"] is True
+    assert entries[real]["parents"] == []
+    assert entries[missing_commit]["parents"] is None
+    assert entries[missing_commit]["parents_available"] is False
+    assert entries[missing_commit]["base_commit_sha"] == real
 
 
 def test_bundle_bases_is_private_authenticated_and_project_scoped(service):
@@ -727,6 +1097,8 @@ def test_driver_guide_documents_full_bundle_delta_and_base_discovery():
     assert "newest first" in section
     assert "most recent 40" in section
     assert "parent edges" in section
+    assert "parents_available" in section
+    assert "never an invented edge" in section
     assert "640 MiB" in section
     assert "platform_git_repo" in section
     assert "state-git:closure:sha256:" in section

@@ -773,6 +773,21 @@ def materialize_candidate(store, commit, destination):
             if released is not None:
                 raise StateConflict(f"expected Git artifact {commit}, bundle {artifact['bundle_sha256']}; "
                                     f"actual {_released_refusal(artifact['bundle_sha256'], released)}")
+            # An unassigned legacy artifact (no owning attempt row and no
+            # custody row anywhere) is not materializable by any project: it is
+            # refused in the same uniform missing class as an absent commit.
+            owner = conn.execute(
+                "SELECT 1 FROM state_attempts WHERE artifact_ref=? LIMIT 1",
+                (commit,)).fetchone()
+            if owner is None:
+                try:
+                    custody_row = conn.execute(
+                        "SELECT 1 FROM state_git_custody WHERE commit_sha=? LIMIT 1",
+                        (commit,)).fetchone()
+                except sqlite3.Error:
+                    custody_row = None
+                if custody_row is None:
+                    raise StateConflict(f"expected Git artifact {commit}; actual None")
             try:
                 raw = retained_bundle_bytes(conn, artifact)
             except StateConflict as exc:

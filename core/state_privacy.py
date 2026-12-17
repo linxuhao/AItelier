@@ -416,6 +416,21 @@ CUSTODY_RELEASE_PUBLIC_COLUMNS = frozenset({
     "bundle_sha256", "commit_sha", "released_at", "rule",
 })
 
+# The project-scoped effective artifact metadata an untrusted read of an
+# OPENED project's attempt needs to apply C1 present-custody precedence and
+# answer the new platform custody label/typed closure reference. It carries
+# only information that is already public for such an artifact/release: the
+# project id (the attempt's own opened project), commit and tree ids, the
+# closure digest exposed through bundle_sha256/retained_ref and the release
+# time exposed through `released` - never the actor, repository mapping,
+# custody ref name, intake details, base edge or stored historical bundle
+# digest. The underlying `state_git_custody` table remains refused by its own
+# name, and CUSTODY_TABLES stays disjoint from PROJECTIONS.
+ARTIFACT_EFFECTIVE_PROJECTION = "state_git_artifact_effective"
+ARTIFACT_EFFECTIVE_COLUMNS = frozenset({
+    "project_id", "commit_sha", "tree_sha", "closure_sha256", "released_at",
+})
+
 # sqlite's own schema tables and the pure JSON table-valued functions.
 _SCHEMA_TABLES = frozenset({"sqlite_master", "sqlite_schema"})
 _PURE_FUNCTIONS = frozenset({"json_each", "json_tree"})
@@ -446,6 +461,15 @@ def _arm(connection, notebook):
             "WHERE commit_sha IN (SELECT artifact_ref FROM main.state_attempts "
             f"WHERE project_id IN ({_OPENED}))")
         readable[CUSTODY_RELEASE_PUBLIC_PROJECTION] = CUSTODY_RELEASE_PUBLIC_COLUMNS
+    if "state_git_custody" in present:
+        connection.execute(
+            f"CREATE TEMP TABLE {ARTIFACT_EFFECTIVE_PROJECTION} AS "
+            "SELECT c.project_id, c.commit_sha, c.tree_sha, c.closure_sha256, "
+            "c.released_at FROM main.state_git_custody c "
+            f"WHERE c.project_id IN ({_OPENED}) AND c.commit_sha IN ("
+            "SELECT a.artifact_ref FROM main.state_attempts a "
+            f"WHERE a.project_id=c.project_id AND a.project_id IN ({_OPENED}))")
+        readable[ARTIFACT_EFFECTIVE_PROJECTION] = ARTIFACT_EFFECTIVE_COLUMNS
     if notebook is not None:
         opened = connection.execute(
             "SELECT 1 FROM main.state_project_access WHERE project_id=? "

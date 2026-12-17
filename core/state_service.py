@@ -680,19 +680,29 @@ class StateService:
                                    candidate_only=False):
         """Refuse an unavailable exact candidate before ownership or launch writes."""
         from core.state_git_artifacts import materialize_candidate
-        from core.state_git_custody_reads import materialize_project_base
+        from core.state_git_custody_reads import (
+            materialize_platform_plan, resolve_base_plan)
         from core.run_isolation import validate_base_sha
         validate_base_sha(base_sha)
         try:
+            # Reader 2 authority is decided from State metadata alone, before
+            # any Git command, destination ref change or base-request write.
+            # A foreign/released/unknown custody commit therefore takes the
+            # same path as a random absent 40-hex commit in every project.
+            plan = resolve_base_plan(self.store, project_id, base_sha)
             source = self._source(project_id)
-            # Reader 2: the project's present platform custody row wins; a
-            # foreign/unassigned custody commit is refused uniformly, and only
-            # a commit with no custody row anywhere falls back to the legacy
-            # old-store/source path.
-            identity = materialize_project_base(self.store, project_id, base_sha, source)
-            if identity is None:
+            if plan["kind"] == "platform":
+                identity = materialize_platform_plan(self.store, project_id, plan, source)
+            elif plan["kind"] == "legacy":
+                # A genuine legacy artifact row owned by an attempt keeps the
+                # old-store/source materialize path.
                 identity = materialize_candidate(self.store, base_sha, source)
-            if identity is None and not candidate_only:
+            else:
+                # Legacy no-custody project with no eligible artifact: keep the
+                # existing source-verification behavior (and accept in
+                # candidate_only request_attempt_base) exactly as before.
+                identity = None
+            if identity is None and plan["kind"] != "platform" and not candidate_only:
                 actual = None
                 if source:
                     try:

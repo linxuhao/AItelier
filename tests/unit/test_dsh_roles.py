@@ -234,7 +234,10 @@ def test_the_steward_takes_its_own_route_for_children_and_bounds_its_seen_images
     assert steward["image_retain"] == IMAGE_RETAIN
     assert steward["image_retain"]["max_base64_bytes"] >= -(-4 * 1024 * 1024 // 3) * 4 == 5_592_408
     for role in ("director", "worker"):
-        assert "child_route" not in table[role] and "image_retain" not in table[role]
+        assert "child_route" not in table[role]
+        # 2026-12-17: 34 MB of screenshots wedged the wuxia director; 16 MiB at most.
+        assert table[role]["image_retain"] == {"max_images": 24, "count_quantum": 8,
+                                               "max_base64_bytes": 16777216, "byte_quantum": 8388608}
 
 
 def test_child_route_and_image_retain_are_accepted_on_any_role():

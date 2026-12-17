@@ -84,6 +84,168 @@ CREATE TABLE {name} (
 )
 """
 
+# Additive schema for the default-off per-project platform Git custody store
+# (design/state_platform_git_custody.md section 2.2). The tables are created by
+# State initialization so the privacy classification and canary tests can see
+# them; nothing creates a custody repository or writes a custody row while the
+# feature flag in core.state_git_custody is unset/disabled, and old readers
+# ignore these tables. Every object is IF NOT EXISTS, so re-running
+# initialization is idempotent and leaves the existing artifact/release tables
+# and their triggers untouched.
+GIT_CUSTODY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS state_git_projects (
+    project_id TEXT PRIMARY KEY
+        CHECK(typeof(project_id)='text' AND length(project_id)>0),
+    repo_key TEXT NOT NULL UNIQUE
+        CHECK(typeof(repo_key)='text' AND length(repo_key) BETWEEN 1 AND 128
+              AND repo_key GLOB '[A-Za-z0-9]*'
+              AND repo_key NOT GLOB '*[^A-Za-z0-9_-]*'),
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS state_git_custody (
+    project_id TEXT NOT NULL,
+    commit_sha TEXT NOT NULL
+        CHECK(length(commit_sha)=40 AND commit_sha NOT GLOB '*[^0-9a-f]*'),
+    tree_sha TEXT NOT NULL
+        CHECK(length(tree_sha)=40 AND tree_sha NOT GLOB '*[^0-9a-f]*'),
+    bundle_sha256 TEXT NOT NULL
+        CHECK(length(bundle_sha256)=64 AND bundle_sha256 NOT GLOB '*[^0-9a-f]*'),
+    closure_sha256 TEXT NOT NULL
+        CHECK(length(closure_sha256)=64 AND closure_sha256 NOT GLOB '*[^0-9a-f]*'),
+    intake_kind TEXT NOT NULL
+        CHECK(intake_kind IN ('bootstrap','delta','migrated','repair')),
+    base_commit_sha TEXT
+        CHECK(base_commit_sha IS NULL OR (length(base_commit_sha)=40
+              AND base_commit_sha NOT GLOB '*[^0-9a-f]*')),
+    ref_name TEXT NOT NULL CHECK(ref_name='refs/aitelier/custody/' || commit_sha),
+    state TEXT NOT NULL CHECK(state IN ('present','released')),
+    created_at TEXT NOT NULL,
+    released_at TEXT,
+    PRIMARY KEY(project_id, commit_sha),
+    CHECK((state='present' AND released_at IS NULL)
+          OR (state='released' AND released_at IS NOT NULL)),
+    CHECK(intake_kind<>'delta'
+          OR (base_commit_sha IS NOT NULL AND base_commit_sha<>commit_sha))
+);
+CREATE INDEX IF NOT EXISTS state_git_custody_project_state
+ON state_git_custody(project_id, state, created_at);
+CREATE INDEX IF NOT EXISTS state_git_custody_commit ON state_git_custody(commit_sha);
+CREATE TRIGGER IF NOT EXISTS state_git_custody_delta_base_present
+BEFORE INSERT ON state_git_custody
+WHEN NEW.intake_kind='delta' AND NOT EXISTS (
+    SELECT 1 FROM state_git_custody b
+    WHERE b.project_id=NEW.project_id AND b.commit_sha=NEW.base_commit_sha
+      AND b.state='present')
+BEGIN SELECT RAISE(ABORT,'a delta base must be a present same-project custody commit'); END;
+CREATE TRIGGER IF NOT EXISTS state_git_custody_delta_base_update
+BEFORE UPDATE OF intake_kind, base_commit_sha, project_id ON state_git_custody
+WHEN NEW.intake_kind='delta' AND NOT EXISTS (
+    SELECT 1 FROM state_git_custody b
+    WHERE b.project_id=NEW.project_id AND b.commit_sha=NEW.base_commit_sha
+      AND b.state='present')
+BEGIN SELECT RAISE(ABORT,'a delta base must be a present same-project custody commit'); END;
+CREATE TABLE IF NOT EXISTS state_git_custody_intake (
+    intake_id TEXT PRIMARY KEY
+        CHECK(typeof(intake_id)='text' AND length(intake_id)>0),
+    project_id TEXT NOT NULL,
+    commit_sha TEXT NOT NULL
+        CHECK(length(commit_sha)=40 AND commit_sha NOT GLOB '*[^0-9a-f]*'),
+    base_commit_sha TEXT
+        CHECK(base_commit_sha IS NULL OR (length(base_commit_sha)=40
+              AND base_commit_sha NOT GLOB '*[^0-9a-f]*')),
+    kind TEXT NOT NULL CHECK(kind IN ('bootstrap','delta','migrated','repair')),
+    state TEXT NOT NULL
+        CHECK(state IN ('fetching','verified','promoting','committed','abandoned')),
+    quarantine_path TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK(kind<>'delta'
+          OR (base_commit_sha IS NOT NULL AND base_commit_sha<>commit_sha))
+);
+CREATE INDEX IF NOT EXISTS state_git_custody_intake_lookup
+ON state_git_custody_intake(project_id, commit_sha, state);
+CREATE TABLE IF NOT EXISTS state_git_custody_pins (
+    pin_id TEXT PRIMARY KEY
+        CHECK(typeof(pin_id)='text' AND length(pin_id) BETWEEN 1 AND 128
+              AND pin_id GLOB '[A-Za-z0-9]*'
+              AND pin_id NOT GLOB '*[^A-Za-z0-9._-]*'
+              AND pin_id NOT LIKE '%..%'),
+    project_id TEXT NOT NULL,
+    base_commit_sha TEXT NOT NULL
+        CHECK(length(base_commit_sha)=40 AND base_commit_sha NOT GLOB '*[^0-9a-f]*'),
+    ref_name TEXT NOT NULL
+        CHECK(ref_name='refs/aitelier/pins/' || pin_id || '/' || base_commit_sha),
+    intake_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS state_git_custody_pins_project
+ON state_git_custody_pins(project_id, base_commit_sha);
+CREATE TABLE IF NOT EXISTS state_git_custody_migration (
+    project_id TEXT NOT NULL,
+    commit_sha TEXT NOT NULL
+        CHECK(length(commit_sha)=40 AND commit_sha NOT GLOB '*[^0-9a-f]*'),
+    phase TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0
+        CHECK(typeof(attempts)='integer' AND attempts >= 0),
+    last_error TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(project_id, commit_sha)
+);
+CREATE TABLE IF NOT EXISTS state_git_custody_releases (
+    bundle_sha256 TEXT PRIMARY KEY
+        CHECK(length(bundle_sha256)=64 AND bundle_sha256 NOT GLOB '*[^0-9a-f]*'),
+    commit_sha TEXT NOT NULL
+        CHECK(length(commit_sha)=40 AND commit_sha NOT GLOB '*[^0-9a-f]*'),
+    tree_sha TEXT NOT NULL
+        CHECK(length(tree_sha)=40 AND tree_sha NOT GLOB '*[^0-9a-f]*'),
+    released_at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    rule TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS state_git_custody_releases_commit
+ON state_git_custody_releases(commit_sha);
+CREATE TRIGGER IF NOT EXISTS state_git_custody_releases_no_update
+BEFORE UPDATE ON state_git_custody_releases
+BEGIN SELECT RAISE(ABORT,'release records are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS state_git_custody_releases_no_delete
+BEFORE DELETE ON state_git_custody_releases
+BEGIN SELECT RAISE(ABORT,'release records are append-only'); END;
+CREATE TABLE IF NOT EXISTS state_git_gc_runs (
+    project_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    packs_before INTEGER CHECK(packs_before IS NULL OR packs_before >= 0),
+    packs_after INTEGER CHECK(packs_after IS NULL OR packs_after >= 0),
+    object_count_before INTEGER CHECK(object_count_before IS NULL OR object_count_before >= 0),
+    object_count_after INTEGER CHECK(object_count_after IS NULL OR object_count_after >= 0),
+    object_bytes_before INTEGER CHECK(object_bytes_before IS NULL OR object_bytes_before >= 0),
+    object_bytes_after INTEGER CHECK(object_bytes_after IS NULL OR object_bytes_after >= 0),
+    reclaimed_bytes INTEGER CHECK(reclaimed_bytes IS NULL OR reclaimed_bytes >= 0),
+    peak_rss_bytes INTEGER CHECK(peak_rss_bytes IS NULL OR peak_rss_bytes >= 0),
+    result TEXT NOT NULL,
+    detail TEXT,
+    PRIMARY KEY(project_id, run_id)
+);
+CREATE INDEX IF NOT EXISTS state_git_gc_runs_started
+ON state_git_gc_runs(project_id, started_at);
+CREATE TABLE IF NOT EXISTS state_git_fsck_runs (
+    project_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    checked_at TEXT NOT NULL,
+    ok INTEGER NOT NULL CHECK(ok IN (0,1)),
+    errors INTEGER NOT NULL DEFAULT 0
+        CHECK(typeof(errors)='integer' AND errors >= 0),
+    object_count INTEGER NOT NULL
+        CHECK(typeof(object_count)='integer' AND object_count >= 0),
+    object_bytes INTEGER NOT NULL
+        CHECK(typeof(object_bytes)='integer' AND object_bytes >= 0),
+    PRIMARY KEY(project_id, run_id)
+);
+CREATE INDEX IF NOT EXISTS state_git_fsck_runs_checked
+ON state_git_fsck_runs(project_id, checked_at);
+"""
+
 EXTRA_SCHEMA = f"""
 CREATE INDEX IF NOT EXISTS state_attempts_executor_key ON state_attempts(execution_kind,attempt_id);
 CREATE INDEX IF NOT EXISTS state_acceptances_attempt_key ON state_acceptances(attempt_id);
@@ -203,6 +365,7 @@ BEFORE DELETE ON state_external_owners
 BEGIN SELECT RAISE(ABORT,'external owner lifecycle is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS state_external_observations_no_delete BEFORE DELETE ON state_external_observations
 BEGIN SELECT RAISE(ABORT,'external observations are append-only'); END;
+{GIT_CUSTODY_SCHEMA}
 """
 
 

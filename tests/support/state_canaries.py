@@ -139,6 +139,66 @@ def _plan():
             "payload_after) VALUES(?,?,'raw',NULL,1,1,?,?,'no-live-consumer@1',1,1,0,0)",
             (hashlib.sha256(c("state_git_bundle_releases").encode()).hexdigest(),
              c("state_git_bundle_releases") + "-commit", now, c("state_git_bundle_releases"))),
+        # Per-project platform Git custody (design/state_platform_git_custody.md):
+        # the project-to-repository mapping, custody rows, intake/pin rows,
+        # migration checkpoints, the append-only custody release ledger, and the
+        # maintenance accounting rows. Each canary sits in a text identity or
+        # actor column; digest/oid columns use derived hex values so the schema
+        # CHECK constraints admit the planted row.
+        "state_git_projects": (
+            ("INSERT INTO state_git_projects(project_id,repo_key,created_at) VALUES(?,?,?)"),
+            (c("state_git_projects"),
+             "p-" + hashlib.sha256(c("state_git_projects").encode()).hexdigest(), now)),
+        "state_git_custody": (
+            ("INSERT INTO state_git_custody(project_id,commit_sha,tree_sha,bundle_sha256,"
+             "closure_sha256,intake_kind,base_commit_sha,ref_name,state,created_at,released_at) "
+             "VALUES(?,?,?,?,?,'bootstrap',NULL,?,'present',?,NULL)"),
+            (c("state_git_custody"),
+             hashlib.sha256((c("state_git_custody") + "-commit").encode()).hexdigest()[:40],
+             hashlib.sha256((c("state_git_custody") + "-tree").encode()).hexdigest()[:40],
+             hashlib.sha256((c("state_git_custody") + "-bundle").encode()).hexdigest(),
+             hashlib.sha256((c("state_git_custody") + "-closure").encode()).hexdigest(),
+             "refs/aitelier/custody/" + hashlib.sha256(
+                 (c("state_git_custody") + "-commit").encode()).hexdigest()[:40], now)),
+        "state_git_custody_intake": (
+            ("INSERT INTO state_git_custody_intake(intake_id,project_id,commit_sha,base_commit_sha,"
+             "kind,state,quarantine_path,created_at,updated_at) "
+             "VALUES(?,?,?,NULL,'bootstrap','fetching',?,?,?)"),
+            (c("state_git_custody_intake"), OPEN,
+             hashlib.sha256((c("state_git_custody_intake") + "-commit").encode()).hexdigest()[:40],
+             c("state_git_custody_intake"), now, now)),
+        "state_git_custody_pins": (
+            ("INSERT INTO state_git_custody_pins(pin_id,project_id,base_commit_sha,ref_name,"
+             "intake_id,created_at) VALUES(?,?,?,?,?,?)"),
+            (c("state_git_custody_pins"), OPEN,
+             hashlib.sha256((c("state_git_custody_pins") + "-base").encode()).hexdigest()[:40],
+             "refs/aitelier/pins/" + c("state_git_custody_pins") + "/" + hashlib.sha256(
+                 (c("state_git_custody_pins") + "-base").encode()).hexdigest()[:40],
+             c("state_git_custody_pins") + "-intake", now)),
+        "state_git_custody_migration": (
+            ("INSERT INTO state_git_custody_migration(project_id,commit_sha,phase,attempts,"
+             "last_error,updated_at) VALUES(?,?,'exported',0,?,?)"),
+            (c("state_git_custody_migration"),
+             hashlib.sha256((c("state_git_custody_migration") + "-commit").encode()).hexdigest()[:40],
+             c("state_git_custody_migration"), now)),
+        "state_git_custody_releases": (
+            ("INSERT INTO state_git_custody_releases(bundle_sha256,commit_sha,tree_sha,"
+             "released_at,actor,rule) VALUES(?,?,?,?,?,'no-live-consumer@3/retention=30d')"),
+            (hashlib.sha256(c("state_git_custody_releases").encode()).hexdigest(),
+             hashlib.sha256((c("state_git_custody_releases") + "-commit").encode()).hexdigest()[:40],
+             hashlib.sha256((c("state_git_custody_releases") + "-tree").encode()).hexdigest()[:40],
+             now, c("state_git_custody_releases"))),
+        "state_git_gc_runs": (
+            ("INSERT INTO state_git_gc_runs(project_id,run_id,started_at,finished_at,packs_before,"
+             "packs_after,object_count_before,object_count_after,object_bytes_before,"
+             "object_bytes_after,reclaimed_bytes,peak_rss_bytes,result,detail) "
+             "VALUES(?,?,?,NULL,0,0,0,0,0,0,0,0,'ok',?)"),
+            (c("state_git_gc_runs"), c("state_git_gc_runs") + "-run", now,
+             c("state_git_gc_runs"))),
+        "state_git_fsck_runs": (
+            ("INSERT INTO state_git_fsck_runs(project_id,run_id,checked_at,ok,errors,object_count,"
+             "object_bytes) VALUES(?,?,?,1,0,0,0)"),
+            (c("state_git_fsck_runs"), c("state_git_fsck_runs") + "-run", now)),
         # A LIVE claim on the OPENED project's public node. Its holder and lease
         # are public there; the canary sits only in the PRIVATE columns
         # (workspace, request key) that no public read may carry.

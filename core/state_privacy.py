@@ -92,6 +92,18 @@ PRIVATE_STATE_TABLES = frozenset({
     # same verdict, because SQLite expands it into reads of the tables
     # themselves.
     "state_git_bundle_releases",
+    # Per-project platform Git custody (design/state_platform_git_custody.md
+    # section 2.2): the project-to-repository mapping, every custody row (which
+    # project holds which commit's objects and its closure digest), the intake
+    # and pin rows, the migration checkpoint, the append-only custody release
+    # ledger, and the GC/fsck accounting. All of them name a project, a commit
+    # and/or private filesystem paths, and the release actor is private for the
+    # same reason the old ledger's is. No projection: an untrusted connection
+    # cannot read any row of these tables until a reader adds the one public
+    # projection it needs (the new release ledger's four public columns).
+    "state_git_projects", "state_git_custody", "state_git_custody_intake",
+    "state_git_custody_pins", "state_git_custody_migration",
+    "state_git_custody_releases", "state_git_gc_runs", "state_git_fsck_runs",
     # Who is working on what (design/multi-driver-coop.md §4.2). The declared
     # workspace, request key and every history row (release reasons) are
     # private; a public read of an OPENED project sees only the projected

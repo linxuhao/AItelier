@@ -115,6 +115,82 @@ class ToolDenied(Exception):
     """The caller may not run this tool. Surfaces to the model as a tool error."""
 
 
+class TunnelDenied(ToolDenied):
+    """The public tunnel route refused the caller for lack of its external token.
+
+    Distinct from the other denials because `_wrap` renders it for the one
+    onboarding probe (`driver_whoami`) as an anonymous answer instead of a bare
+    denial; every other tool still receives the denial text.
+    """
+
+
+# What an unauthenticated MCP caller needs to know to get a credential. Both
+# the denial texts and `driver_whoami`'s anonymous answer point here, so a
+# caller can find the onboarding path from the error itself. None of these
+# strings says whether a token is configured or whether a presented token
+# matched: the same text is returned for every denial of a given route.
+DRIVER_IDENTITY_DOC = "docs/driver-identity.md"
+DRIVER_SELF_REGISTER_COMMAND = (
+    'python3 scripts/driver_token.py self-register <id> --display-name "<name>"')
+EXTERNAL_TOKEN_HEADER = "X-AItelier-MCP-External-Token"
+ONBOARDING_TOOLS = frozenset({"driver_whoami"})
+
+
+def _tunnel_denial_message(name: str) -> str:
+    """Generic denial for the public tunnel route, independent of token state."""
+    return (
+        f"unauthorized: tool '{name}' over the public tunnel requires the "
+        f"external token in the {EXTERNAL_TOKEN_HEADER} header. For a registered "
+        f"driver credential see {DRIVER_IDENTITY_DOC} and run "
+        f"`{DRIVER_SELF_REGISTER_COMMAND}`.")
+
+
+def _credential_guidance() -> str:
+    """Credential kinds accepted on the non-tunnel routes, with the doc/command."""
+    return (
+        f"Expected credential: a registered driver token in "
+        f"{authz.DRIVER_TOKEN_HEADER}, the owner CLI admin token in "
+        f"{authz.ADMIN_TOKEN_HEADER} (off-tunnel only), or an allowlisted "
+        f"Cloudflare Access login. Driver setup: {DRIVER_IDENTITY_DOC} and "
+        f"`{DRIVER_SELF_REGISTER_COMMAND}`.")
+
+
+def driver_onboarding() -> dict:
+    """Public onboarding hint attached to an anonymous `driver_whoami` answer."""
+    return {
+        "summary": (
+            "No credential was recognized on this call. To act as a registered "
+            f"driver, read {DRIVER_IDENTITY_DOC} and run "
+            f"`{DRIVER_SELF_REGISTER_COMMAND}`."),
+        "doc": DRIVER_IDENTITY_DOC,
+        "command": DRIVER_SELF_REGISTER_COMMAND,
+        "expected_credentials": {
+            "registered_driver": authz.DRIVER_TOKEN_HEADER,
+            "owner_cli_off_tunnel": authz.ADMIN_TOKEN_HEADER,
+            "public_tunnel": EXTERNAL_TOKEN_HEADER,
+        },
+    }
+
+
+def anonymous_driver_whoami(enabled=None) -> dict:
+    """What `driver_whoami` answers when the call carries no verifiable identity."""
+    return {
+        "enabled": enabled,
+        "kind": "anonymous",
+        "actor": None,
+        "driver_id": None,
+        "is_admin": False,
+        "onboarding": driver_onboarding(),
+    }
+
+
+def _driver_identity_enabled():
+    try:
+        return authz.driver_registry() is not None
+    except Exception:
+        return None
+
+
 class ToolError(Exception):
     """A tool cannot answer, for a reason the caller can act on.
 
@@ -157,7 +233,7 @@ _EXTERNAL_TOKEN = os.getenv("AITELIER_MCP_EXTERNAL_TOKEN", "").strip()
 
 def _external_token_ok(request) -> bool:
     headers = getattr(request, "headers", None)
-    token = (headers.get("X-AItelier-MCP-External-Token", "")
+    token = (headers.get(EXTERNAL_TOKEN_HEADER, "")
              if headers is not None else "")
     return bool(_EXTERNAL_TOKEN and token
                 and hmac.compare_digest(token, _EXTERNAL_TOKEN))
@@ -191,7 +267,7 @@ def _authorize(name: str, ctx: Context | None) -> None:
                 name, _h.get("host"), _h.get("cf-ray"),
                 _h.get("cf-access-jwt-assertion") is not None,
                 _h.get("x-aitelier-mcp-external-token") is not None)
-            raise ToolDenied("unauthorized")
+            raise TunnelDenied(_tunnel_denial_message(name))
         return
     if kind == "read" and name not in _PRIVATE_READ_TOOLS:
         return
@@ -203,17 +279,21 @@ def _authorize(name: str, ctx: Context | None) -> None:
         # request to check" must never be a reason to proceed.
         if kind == "write":
             raise ToolDenied(
-                f"'{name}' changes state and this call carries no verifiable identity")
+                f"'{name}' changes state and this call carries no verifiable "
+                f"identity; {_credential_guidance()}")
         raise ToolDenied(
-            f"'{name}' reads private state and this call carries no verifiable identity")
+            f"'{name}' reads private state and this call carries no verifiable "
+            f"identity; {_credential_guidance()}")
     if not authz.request_can_write(request):
         code = authz.write_denial_reason(request)
         # `detail` is denial_body's human-message key ("message" was a guess, and
         # the .get fallback silently shipped the bare code to the model — live DSH
         # run 2026-08-24 showed `denied: write_denied_not_authenticated`). Keep the
-        # code too: the message alone doesn't grep.
+        # code too: the message alone doesn't grep. The credential guidance names
+        # the accepted credential kinds and the onboarding doc/command.
         body = authz.denial_body(code)
-        raise ToolDenied(f"{body.get('detail', code)} ({code})")
+        raise ToolDenied(
+            f"{body.get('detail', code)} ({code}); {_credential_guidance()}")
 
 
 def _wrap(mcp: FastMCP, fn: Callable, name: str) -> Callable:
@@ -233,6 +313,12 @@ def _wrap(mcp: FastMCP, fn: Callable, name: str) -> Callable:
             await anyio.to_thread.run_sync(
                 _authorize, name, mcp.get_context())
         except ToolDenied as e:
+            if name in ONBOARDING_TOOLS and isinstance(e, TunnelDenied):
+                # The onboarding probe answers an unauthenticated tunnel caller
+                # usefully (kind=anonymous plus how to self-register), without
+                # running the tool body or weakening the gate for every other
+                # tool. The credential-guidance text is in the payload too.
+                return anonymous_driver_whoami(_driver_identity_enabled())
             action = kwargs.get("action")
             if action is None and args:
                 action = args[0]

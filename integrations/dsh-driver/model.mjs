@@ -185,6 +185,13 @@ export function offloadedImagePlaceholder(ref) {
   return `[一张图已移出上下文（${name || ref?.attachmentId || '?'}），不能再看]`;
 }
 
+/** The same line for a session that reads files itself (the director, a worker): the tool result
+ *  that brought the image names its path, so it can be opened again. Fixed text, as above. */
+export function offloadedFileImagePlaceholder(ref) {
+  const name = typeof ref?.name === 'string' ? ref.name : '';
+  return `[图片已移出上下文（${name || ref?.attachmentId || '?'}）；要再看请用 read_image 重新打开原文件]`;
+}
+
 /** The base64 length of every image the model has already seen: the image blocks of the `user`
  *  and `tool` messages before the last `assistant` message (the same two kinds DSH
  *  `offloadOldestImages` walks), measured on the data URL actually sent. Everything after that
@@ -405,21 +412,25 @@ export const rootReasoningEffort = value => REASONING_EFFORTS.includes(value) ? 
  *  children default to workerEffort. The runtime passes both from roles.json. An
  *  explicit DSH reasoningEffort is passed through.
  *
- *  Step 24.2c: `imageRetain` is the root role's roles.json `image_retain` (the steward's); with it
- *  the root session keeps at most that many already-seen images (R-M3) and asks DSH to offload
- *  the rest with IMAGE_OFFLOAD_REQUIRED. Its byte cap must hold one request image, or a large
- *  photo would be offloaded the step after it was first seen: checked here, at install.
+ *  Step 24.2c: `imageRetain` is the root role's roles.json `image_retain`; with it the root
+ *  session keeps at most that many already-seen images (R-M3) and asks DSH to offload the rest
+ *  with IMAGE_OFFLOAD_REQUIRED. `childImageRetain` is the same for every native child (the
+ *  worker role's): without one, 2026-12-17, 56 screenshots (34 MB) made every request of the
+ *  wuxia director too large for its provider, for good. A byte cap must hold one request image,
+ *  or a large photo would be offloaded the step after it was first seen: checked at install.
  *  `rootReadsFiles` is false for a root role that forbids `read` (fileLine). */
 export function installHostModel(ctx, { LlmAdapter, LlmError, projectOffloadedImages }, { request, project, session, rootEffort = 'max',
-  workerEffort = 'high', retry = {}, routeInput = async () => TEXT_ONLY, imageRetain, rootReadsFiles = true }) {
-  if (imageRetain) {
+  workerEffort = 'high', retry = {}, routeInput = async () => TEXT_ONLY, imageRetain, childImageRetain, rootReadsFiles = true }) {
+  const budgetOf = imageRetain => {
+    if (!imageRetain) return undefined;
     if (!(imageRetain.max_base64_bytes >= base64Length(REQUEST_IMAGE_MAX_BYTES)))
       throw new Error(`image_retain.max_base64_bytes ${imageRetain.max_base64_bytes} is under one request image (${base64Length(REQUEST_IMAGE_MAX_BYTES)} base64 bytes)`);
     if (typeof LlmError !== 'function' || typeof projectOffloadedImages !== 'function')
       throw new Error('image_retain needs DSH LlmError and projectOffloadedImages');
-  }
-  const retain = imageRetain && { maxImages: imageRetain.max_images, countQuantum: imageRetain.count_quantum,
-    maxBytes: imageRetain.max_base64_bytes, byteQuantum: imageRetain.byte_quantum };
+    return { maxImages: imageRetain.max_images, countQuantum: imageRetain.count_quantum,
+      maxBytes: imageRetain.max_base64_bytes, byteQuantum: imageRetain.byte_quantum };
+  };
+  const rootRetain = budgetOf(imageRetain), childRetain = budgetOf(childImageRetain);
   const retryOptions = { budgetMs: retry.budgetMs ?? modelRetryBudgetMs(), delayMs: retry.delayMs ?? RETRY_DELAY_MS,
     maxDelayMs: retry.maxDelayMs ?? RETRY_MAX_DELAY_MS, log: retry.log ?? stderrRetryLog,
     ...(retry.now ? { now: retry.now } : {}), ...(retry.sleep ? { sleep: retry.sleep } : {}),
@@ -441,15 +452,17 @@ export function installHostModel(ctx, { LlmAdapter, LlmError, projectOffloadedIm
       const routes = await routeInput(options.signal);
       const root = (options.sessionId ?? session) === session;
       const textOnly = !unmeasured(routes) && !takesImage(root ? routes.root : routes.child);
-      // R-M3 (7.8.12b "八" 4), the root session of a role with image_retain only: offloaded images
+      // R-M3 (7.8.12b "八" 4), a session whose role has image_retain only: offloaded images
       // become their fixed placeholder lines, and when the images already seen exceed the budget
       // the call fails before any request, naming how many of the oldest DSH must offload.
-      const messages = root && retain ? projectOffloadedImages(options.messages, offloadedImagePlaceholder) : options.messages;
+      const retain = root ? rootRetain : childRetain;
+      const messages = retain ? projectOffloadedImages(options.messages,
+        root && !rootReadsFiles ? offloadedImagePlaceholder : offloadedFileImagePlaceholder) : options.messages;
       const imageUrls = textOnly ? new Map() : await requestImageUrls(ctx, { messages }, options.signal);
-      if (root && retain && !textOnly) {
+      if (retain && !textOnly) {
         const seen = seenImageLengths(messages, imageUrls);
         const offloadImages = offloadedImagePrefixCount(seen, retain);
-        if (offloadImages > 0) throw new LlmError(`the root session keeps at most ${retain.maxImages} seen images`
+        if (offloadImages > 0) throw new LlmError(`the ${root ? 'root' : 'child'} session keeps at most ${retain.maxImages} seen images`
           + ` (${retain.maxBytes} base64 bytes); ${seen.length} are seen, offload the ${offloadImages} oldest`, 'IMAGE_OFFLOAD_REQUIRED', { offloadImages });
       }
       // One signal for the whole call: a retry lives inside the same 30-minute

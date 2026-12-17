@@ -264,6 +264,7 @@ test('24.2c: the runtime hands installHostModel the root role\'s image_retain, i
   const call = callArguments(source, 'installHostModel');
   assert.match(call, /^ctx, llm, \{/, 'the whole dsh-llm module: LlmAdapter, LlmError and projectOffloadedImages');
   assert.equal(propertyValue(call, 'imageRetain'), 'rootEntry.image_retain');
+  assert.match(call, /\.\.\.\(steward \? \{\} : \{ childImageRetain: roles\.worker\.image_retain \}\)/, 'native children carry the worker role\'s budget, a steward\'s child none');
   assert.equal(propertyValue(call, 'rootReadsFiles'), "!rootEntry.forbidden.includes('read')");
   assert.match(source, /const rootEntry = roles\[steward \? 'steward' : 'director'\];/);
   assert.equal(REQUEST_IMAGE_MAX_BYTES, 4 * 1024 * 1024);

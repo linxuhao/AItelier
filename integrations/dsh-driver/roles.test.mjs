@@ -62,7 +62,8 @@ test('step 24.2c: the steward sends its children to its own route and bounds its
   assert.ok(table.steward.image_retain.max_base64_bytes >= Math.ceil(4 * 1024 * 1024 / 3) * 4);
   for (const role of ['director', 'worker']) {
     assert.ok(!Object.hasOwn(table[role], 'child_route'), role);
-    assert.ok(!Object.hasOwn(table[role], 'image_retain'), role);
+    // 2026-12-17: 34 MB of screenshots wedged the wuxia director; both roles keep 16 MiB at most.
+    assert.deepEqual(table[role].image_retain, { max_images: 24, count_quantum: 8, max_base64_bytes: 16777216, byte_quantum: 8388608 }, role);
   }
   const accepted = variant(t => { t.director.child_route = 'd-children'; t.worker.image_retain = { ...t.steward.image_retain, max_images: 1 }; });
   assert.deepEqual(validateRoles(structuredClone(accepted)), accepted);

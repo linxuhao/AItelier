@@ -93,7 +93,8 @@ and keep a per-project notebook of rules. Details, API and MCP tools:
    harness can register external attempts, submit per-criterion evidence and verify nodes over
    HTTP or MCP, with or without the rest of AItelier (see
    [Use State DAG without workflows](#use-state-dag-without-workflows) and
-   [Use AItelier from another agent](#use-aitelier-from-another-agent-mcp)).
+   [Use AItelier from another agent](#use-aitelier-from-another-agent-mcp); to get a driver
+   identity first, see [Connect an agent as a driver](#connect-an-agent-as-a-driver)).
 
 Directors can also call **deterministic SkillFlow pipelines** — including the DPE
 software-delivery pipeline and pipelines generated from a description — when a task needs one;
@@ -619,6 +620,17 @@ echo 'AITELIER_MCP_URL=http://127.0.0.1:4444/mcp' >> ~/.dsh/.env   # where your 
 ```
 
 Any other MCP host configures the same endpoint URL directly (streamable HTTP transport). It needs a running backend — [Install](#install) above, or `docker compose up -d`.
+
+## Connect an agent as a driver
+
+An agent that writes to the State DAG needs its own driver identity (`driver:<id>`), not the owner's admin token. Details: [docs/driver-identity.md](docs/driver-identity.md) ("New driver? Start here"); the working loop: [docs/state-agent-driver.md](docs/state-agent-driver.md).
+
+1. On the server, from the repo root, run once: `python3 scripts/driver_token.py self-register <id> --display-name "<name>"`. It writes `~/.aitelier-drivers/<id>.token` (0600), never prints the token and never creates an admin driver. Re-running it is safe; if <id> already exists and your token file is missing, it refuses (exit 3) unless you pass --rotate, which invalidates the old token.
+2. Run your agent with `AITELIER_DRIVER_ID=<id>`.
+3. Verify with `GET /api/drivers/me` or MCP `driver_whoami`; it must answer `driver:<id>`.
+4. Membership: to take over another driver's claim or attempt, or to receive messages sent to a project's members, ask the owner (or an admin driver) to add you: `PUT /api/drivers/<id>/projects/<project_id>` with `{"status":"member","expected_revision":<n>,"reason":"..."}` (`<n>` = current membership revision, 0 if none; see [docs/multi-driver-rollout.md](docs/multi-driver-rollout.md)).
+
+Then follow the driver loop (whoami → claim → dispatch → heartbeat) in [docs/state-agent-driver.md](docs/state-agent-driver.md).
 
 ## Deterministic pipelines (SkillFlow)
 

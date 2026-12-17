@@ -34,6 +34,7 @@ review determines acceptance. See `docs/output-target-migration.md` for deployme
 
 This guidance applies to any coding agent (Claude Code, Codex) working in this repository.
 Under Developpement, no backward compatbility is needed.
+Need State DAG writes? Get a driver identity first: see `docs/driver-identity.md` ("New driver? Start here").
 
 ## Project Overview
 

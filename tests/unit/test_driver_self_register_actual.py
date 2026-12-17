@@ -103,3 +103,111 @@ def test_absent_driver_get_is_404_auth_and_input_refusals_stay_distinct(world):
     assert client.get('/api/drivers/owner-cli',headers=headers).status_code==200
     assert client.get('/api/drivers/absent',headers={'X-AItelier-Admin-Token':'synthetic-wrong'}).status_code==403
     assert client.post('/api/drivers',headers=headers,json={'driver_id':'bad id','display_name':'Bad'}).status_code==422
+
+
+def _add_project(reg, project_id='demo'):
+    with reg.db.get_connection() as conn:
+        conn.execute('CREATE TABLE IF NOT EXISTS state_projects (project_id TEXT PRIMARY KEY)')
+        conn.execute('INSERT OR IGNORE INTO state_projects(project_id) VALUES(?)', (project_id,))
+        conn.commit()
+
+
+def test_member_command_adds_reports_revision_and_is_idempotent(world, capsys, monkeypatch):
+    module, client, reg, call, headers = world
+    _add_project(reg, 'demo')
+    reg.register('codex', 'Codex', actor='driver:owner-cli')
+    before = len(reg.audit('codex'))
+    added = module.set_membership('codex', 'demo', reason='join P4', headers=headers, call=call)
+    assert added['changed'] is True
+    assert added['revision'] == 1
+    assert added['membership']['status'] == 'member'
+    assert added['membership']['driver_id'] == 'codex'
+    assert added['membership']['project_id'] == 'demo'
+    assert len(reg.audit('codex')) == before + 1
+    members = reg.project_members('demo')
+    assert len(members) == 1
+    assert {k: members[0][k] for k in ('project_id', 'driver_id', 'status', 'revision')} == {
+        'project_id': 'demo', 'driver_id': 'codex', 'status': 'member', 'revision': 1}
+    again = module.set_membership('codex', 'demo', reason='again', headers=headers, call=call)
+    assert again['changed'] is False
+    assert again['revision'] == 1
+    assert again['membership']['status'] == 'member'
+    assert len(reg.audit('codex')) == before + 1
+    explicit = module.set_membership('codex', 'demo', expected_revision=1, headers=headers, call=call)
+    assert explicit['changed'] is False and explicit['revision'] == 1
+    removed = module.set_membership('codex', 'demo', status='removed', expected_revision=1,
+                                    reason='leave', headers=headers, call=call)
+    assert removed['changed'] is True and removed['revision'] == 2
+    assert removed['membership']['status'] == 'removed'
+    back = module.set_membership('codex', 'demo', reason='rejoin', headers=headers, call=call)
+    assert back['changed'] is True and back['revision'] == 3
+    assert back['membership']['status'] == 'member'
+    monkeypatch.setattr(module, '_owner_headers', lambda: dict(headers))
+    assert module.main(['member', 'codex', 'demo', '--status', 'removed',
+                        '--reason', 'cli leave']) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed['revision'] == 4
+    assert printed['membership']['status'] == 'removed'
+    assert headers['X-AItelier-Admin-Token'] not in json.dumps(printed)
+
+
+@pytest.mark.parametrize('kind', ['nonadmin', 'wrong_owner', 'unknown_driver', 'unknown_project',
+                                  'bad_status', 'bad_reason', 'stale_revision'])
+def test_member_refusals_change_nothing(world, kind):
+    module, client, reg, call, owner = world
+    _add_project(reg, 'demo')
+    reg.register('codex', 'Codex', actor='driver:owner-cli')
+    headers = owner
+    target, project, kwargs = 'codex', 'demo', {}
+    if kind == 'nonadmin':
+        token = reg.register('nonadmin', 'Nonadmin', actor='driver:owner-cli')['token']
+        headers = {'X-AItelier-Driver-Token': token}
+    elif kind == 'wrong_owner':
+        headers = {'X-AItelier-Admin-Token': 'synthetic-wrong-owner'}
+    elif kind == 'unknown_driver':
+        target = 'ghost'
+    elif kind == 'unknown_project':
+        project = 'missing'
+    elif kind == 'bad_status':
+        kwargs['status'] = 'owner'
+    elif kind == 'bad_reason':
+        kwargs['reason'] = '   '
+    else:
+        kwargs['expected_revision'] = 2
+    before_audit = reg.audit()
+    before_members = reg.project_members('demo')
+    with pytest.raises(SystemExit) as info:
+        module.set_membership(target, project, headers=headers, call=call, **kwargs)
+    message = getattr(info.value, 'message', None) or str(info.value)
+    assert message
+    if kind == 'nonadmin':
+        assert '403' in message and 'admin' in message.lower()
+    elif kind == 'unknown_driver':
+        assert 'no driver' in message and info.value.code == 3
+    elif kind == 'unknown_project':
+        assert 'no State project' in message
+    elif kind == 'bad_status':
+        assert 'status must be member or removed' in message and info.value.code == 3
+    elif kind == 'bad_reason':
+        assert 'reason' in message and info.value.code == 3
+    elif kind == 'stale_revision':
+        assert 'membership revision is' in message and info.value.code == 3
+    assert reg.audit() == before_audit
+    assert reg.project_members('demo') == before_members
+
+
+def test_member_cli_refusal_exit_codes(world, monkeypatch, capsys):
+    module, client, reg, call, owner = world
+    _add_project(reg, 'demo')
+    reg.register('codex', 'Codex', actor='driver:owner-cli')
+    monkeypatch.setattr(module, '_owner_headers', lambda: dict(owner))
+    assert module.main(['member', 'ghost', 'demo']) == 3
+    assert 'no driver' in capsys.readouterr().err
+    assert module.main(['member', 'codex', 'demo', '--reason', '  ']) == 3
+    assert 'reason' in capsys.readouterr().err
+    monkeypatch.setattr(module, '_owner_headers', lambda: {})
+    assert module.main(['member', 'codex', 'demo']) == 2
+    with pytest.raises(SystemExit) as info:
+        module.main(['member', 'codex', 'demo', '--status', 'owner'])
+    assert info.value.code == 2
+    assert reg.project_members('demo') == []

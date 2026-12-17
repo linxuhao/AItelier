@@ -30,12 +30,20 @@ On linxuhaserver, as the shared `linxuhao` account, from `~/AItelier`:
    Quick check without printing the token:
    `AITELIER_DRIVER_ID=<id> python3 -c "import json,urllib.request;from core.driver_credentials import auth_headers;print(json.load(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:4444/api/drivers/me',headers=auth_headers()))))"`
 5. Ask the owner (or an admin driver) to add you to projects if you need a
-   membership (`PUT /api/drivers/<id>/projects/<project_id>`); P0 does not
-   enforce membership for writes.
+   membership:
+   `python3 scripts/driver_token.py member <driver_id> <project_id> --reason "<why>"`
+   - admin only, idempotent, prints the resulting membership revision; add
+     `--status removed` to remove a membership and `--expected-revision N` for a
+     CAS check;
+   - the request body fields are `{"status": "member"|"removed",
+     "expected_revision": <int>, "reason": <1..2000 chars>}` (also documented
+     in `docs/multi-driver-rollout.md` §1 and under "API (/api/drivers)" below);
+   - P0 does not enforce membership for writes.
 
 Conventions: read only your own token file; the `.env` admin token is read only by
-`self-register` itself, never by you; write only through the API, never the
-database; don't touch other drivers' worktrees or processes.
+the owner-side scripts (`self-register`, `member`), never by you; write only
+through the API, never the database; don't touch other drivers' worktrees or
+processes.
 
 Writing novels as a driver? Current state comes in the chapter context pack;
 look up history with MCP `novel_ledger_query` or `GET /api/projects/<id>/novel/ledger`
@@ -114,8 +122,11 @@ attribution, not proof. Mitigations: per-driver files, audit log
 - Admin (off-tunnel `is_admin` driver such as `owner-cli`, or the owner's email):
   `POST /` register (token returned once), `POST /{id}/rotate`,
   `POST /{id}/status` (`active|suspended|retired`; `public` cannot be retired),
-  `POST /{id}/admin`, `PUT /{id}/projects/{project_id}` (`member|removed`, CAS on
-  revision), `GET /{id}/audit`.
+  `POST /{id}/admin`, `PUT /{id}/projects/{project_id}` (body
+  `{"status": "member"|"removed", "expected_revision": <int>, "reason": <text>}`,
+  CAS on revision; owner CLI wrapper:
+  `python3 scripts/driver_token.py member <id> <project_id> [--status member|removed] [--expected-revision N] [--reason "<why>"]`),
+  `GET /{id}/audit`.
 - With the feature off every route except `/me` answers 404.
 
 Tokens are stored only as HMAC-SHA256(pepper, token); the audit never carries a

@@ -7,6 +7,7 @@
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Python](https://img.shields.io/badge/python-3.12%2B-3776AB)
 [![npm: aitelier-dsh-director](https://img.shields.io/npm/v/aitelier-dsh-director?label=npm%20aitelier-dsh-director)](https://www.npmjs.com/package/aitelier-dsh-director)
+[![npm: dsh-plugin-aitelier](https://img.shields.io/npm/v/dsh-plugin-aitelier?label=npm%20dsh-plugin-aitelier)](https://www.npmjs.com/package/dsh-plugin-aitelier)
 [![Pipelines: SkillFlow](https://img.shields.io/badge/pipelines-SkillFlow%20(MIT)-F59E0B)](https://github.com/linxuhao/SkillFlow)
 
 </div>
@@ -23,7 +24,9 @@ otherwise.
 It runs inside the AItelier backend (one director per State DAG, the steward as project
 `aitelier-home`, chat channels on the dashboard), or with no backend at all as the
 [`aitelier-dsh-director`](https://www.npmjs.com/package/aitelier-dsh-director) plugin for
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). Directors dispatch DSH's
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). (That plugin runs the steward,
+director and worker sessions; a second one, [`dsh-plugin-aitelier`](https://www.npmjs.com/package/dsh-plugin-aitelier), only gives any DSH profile the
+AItelier MCP tools, `mcp__aitelier__*`.) Directors dispatch DSH's
 native subagents by default; when a task fits an existing deterministic pipeline, a director can
 run one ([Deterministic pipelines (SkillFlow)](docs/pipelines.md)).
 
@@ -112,7 +115,7 @@ Honest, current state — so nothing here reads as more finished than it is.
 | **Resident directors and steward in the backend** — one DSH director per State DAG, the steward as project `aitelier-home`, Slack and WeChat chat channels, proposals approved by the owner | ✅ Available today |
 | **Family care** — family group chats (replies checked by code for live binding codes, private project names and host paths), family memory and lists, reminders, connections whose tools marked outward wait for confirmation | ✅ Available today (backend steward) |
 | Persistent **State DAG** — revisioned goals, dependencies, attempts, evidence, acceptance and driver/API access | ✅ Implemented and tested; private project DAG viewer, no automatic legacy migration |
-| **MCP endpoint + DeepSeek Harness plugin** — State DAG and pipeline tools for any MCP-speaking agent | ✅ Available today |
+| **MCP endpoint + DeepSeek Harness plugin** — State DAG and pipeline tools for any MCP-speaking agent; npm [`dsh-plugin-aitelier`](https://www.npmjs.com/package/dsh-plugin-aitelier) gives a DSH profile those tools as `mcp__aitelier__*` | ✅ Available today (0.1.9) |
 | **Deterministic pipelines on [SkillFlow](https://github.com/linxuhao/SkillFlow)** — durable workflow-graph execution, tools, checkpoints, append-only trace; a tool directors can call | ✅ Available today |
 | DPE **software-delivery pipeline** — research → architect → plan → implement → verify, with Green/Red review, approve/reject-with-feedback checkpoints and a goal-loop | ✅ Available today |
 | **Generate a pipeline from a plain-language description** — grounded generator provisions missing tools, wires + gates the graph, registers it to run by name | ✅ Available today |
@@ -169,10 +172,12 @@ The backend exposes the State DAG tools (`state_graph_help`, `state_graph_read`,
 
 Authorization is **per tool**, not per route: ordinary workflow read tools are open; private State reads and write tools require the same authorization as the web UI (Cloudflare Access allowlist, or `AITELIER_ADMIN_TOKEN` off-tunnel). Without credentials you get a legitimate read-only installation — write tools answer `denied: …` and change nothing.
 
-For **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)** (`dsh`) there's a ready plugin bundle in [`integrations/dsh/`](integrations/dsh/) — one command installs it into a profile and registers the tools as `mcp__aitelier__*`:
+For **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)** (`dsh`) there's a ready plugin bundle, published on npm as [`dsh-plugin-aitelier`](https://www.npmjs.com/package/dsh-plugin-aitelier) (source: [`integrations/dsh/`](integrations/dsh/)) — one command installs it into a profile and registers the tools as `mcp__aitelier__*`:
 
 ```bash
-dsh plugin --profile headless add <path-to>/AItelier/integrations/dsh
+corepack enable pnpm     # `dsh plugin` drives pnpm; on a node-only box it refuses
+dsh plugin --profile headless add dsh-plugin-aitelier
+# or from a checkout: dsh plugin --profile headless add <path-to>/AItelier/integrations/dsh
 echo 'AITELIER_MCP_URL=http://127.0.0.1:4444/mcp' >> ~/.dsh/.env   # where your AItelier runs
 ```
 

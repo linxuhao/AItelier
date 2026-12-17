@@ -7,6 +7,7 @@
   import { langStore, setLang } from '../stores/i18n';
   import { presenceStore } from '../stores/presence';
   import { t } from '../lib/i18n.svelte';
+  import QuotaBadge from './QuotaBadge.svelte';
   let route=$state(typeof window==='undefined'?'#/':window.location.hash);
   onMount(()=>{const changed=()=>{route=window.location.hash;};window.addEventListener('hashchange',changed);return ()=>window.removeEventListener('hashchange',changed);});
 
@@ -59,6 +60,8 @@
             👁 {$presenceStore.total}
           </span>
         {/if}
+        <!-- The quota API answers readers only, and readers are exactly the writers. -->
+        {#if $authStore.canWrite}<QuotaBadge />{/if}
       </li>
     </ul>
     <ul>

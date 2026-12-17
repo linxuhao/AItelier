@@ -20,6 +20,7 @@ from core.state_commands import ProjectPrivate, execute
 from core.state_graph import CLOSED_STATUSES, StateGraphError, StateNotFound, StateWriteBusy
 from core.state_driver_guide import STATE_DRIVER_GUIDE_INDEX
 from core.state_driver_index import snapshot_notebook
+from core.state_driver_notes import _redact
 
 router = APIRouter(prefix="/api/dsh-drivers", tags=["DSH drivers"])
 
@@ -603,10 +604,20 @@ async def completion(project_id: str, body: Completion, request: Request, runtim
                 await asyncio.wait({task}, timeout=_DSH_COMPLETION_KEEPALIVE_SEC)
                 if not task.done():
                     yield " "
-            # Same propagation as the awaited call it replaces: an error out of
-            # `generate_native` reaches the client as a failed body, not as a
-            # turn with empty text.
-            turn = task.result()
+            # The headers are out, so a failure can no longer be an HTTP status.
+            # Raising here cut the body off after the keepalives and the driver
+            # saw only `Unexpected end of JSON input` for every provider refusal
+            # (2026-12-17: 56 calls to a retired model, unexplained for a day).
+            # The reason is the last chunk instead, and the traceback is logged.
+            try:
+                turn = task.result()
+            except Exception as exc:
+                logging.getLogger(__name__).error(
+                    "dsh driver: the model call failed for project %s session %s (%s)",
+                    project_id, body.session_id, gateway.active_model, exc_info=exc)
+                yield json.dumps({"error": _redact(
+                    f"{gateway.active_model}: {type(exc).__name__}: {exc}")[:2000]})
+                return
             gateway._dsh_last_call = time.time()
             # Persisted here, where the endpoint was chosen, and with the concrete
             # model that answered (`active_model` is the same value returned as

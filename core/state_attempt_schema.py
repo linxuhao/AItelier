@@ -87,6 +87,8 @@ CREATE TABLE {name} (
 EXTRA_SCHEMA = f"""
 CREATE INDEX IF NOT EXISTS state_attempts_executor_key ON state_attempts(execution_kind,attempt_id);
 CREATE INDEX IF NOT EXISTS state_acceptances_attempt_key ON state_acceptances(attempt_id);
+CREATE INDEX IF NOT EXISTS state_acceptances_artifact_ref ON state_acceptances(artifact_ref,created_at);
+CREATE INDEX IF NOT EXISTS state_attempts_artifact_ref ON state_attempts(artifact_ref,status);
 CREATE TABLE IF NOT EXISTS state_git_artifacts (
     commit_sha TEXT PRIMARY KEY, tree_sha TEXT NOT NULL,
     bundle_sha256 TEXT NOT NULL, retained_ref TEXT NOT NULL,

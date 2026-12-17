@@ -30,8 +30,10 @@ subtract them and a reader can
 tell "released" from "missing". ``state_git_bundle_custody`` is the read-side
 view of that partition. The bytes are released from the LEDGER at once; the
 file only returns the space after a compaction (``PRAGMA auto_vacuum`` is 0 and
-``secure_delete`` is 0, so a released payload is not zeroed either - see the
-release record and ``tools/release_bundle_store.py``'s offline procedure).
+the release forces ``PRAGMA secure_delete=OFF`` for its DELETE regardless of
+the connection's or the SQLite build's default, so a released payload is not
+zeroed either - see the release record and ``tools/release_bundle_store.py``'s
+offline procedure).
 
 
 A producer may supply a broad bundle (for example ``--all``). The supplied bytes
@@ -1104,6 +1106,18 @@ def release_plan(conn, *, window_days=0, retention_days=0, limit=None, max_paylo
     }
 
 
+def _secure_delete_mode(conn):
+    """The connection's current ``PRAGMA secure_delete`` value: 0, 1 or 2 (FAST)."""
+    return int(conn.execute("PRAGMA secure_delete").fetchone()[0])
+
+
+def _set_secure_delete_mode(conn, mode):
+    if mode == 2:
+        conn.execute("PRAGMA secure_delete=FAST")
+    else:
+        conn.execute(f"PRAGMA secure_delete={'ON' if mode else 'OFF'}")
+
+
 def release_bundles(conn, *, actor, rule=None, window_days=0, retention_days=0, limit=200,
                     max_payload_bytes=MAX_BUNDLE_BYTES, dry_run=False, admin=False):
     """Release the bundles ``release_plan`` selects, in ONE transaction.
@@ -1122,12 +1136,21 @@ def release_bundles(conn, *, actor, rule=None, window_days=0, retention_days=0, 
        records CHAIN: after(k) == before(k+1), the first ``before`` is the store
        before the release and the last ``after`` is the store today;
     4. the digests are DELETED in the plan's order: deltas first, keyframes last;
+       the DELETE runs with ``PRAGMA secure_delete=OFF`` on this connection,
+       regardless of the connection's or SQLite build's default (some builds
+       compile with ``SQLITE_SECURE_DELETE`` so it defaults to ON, which zeroes
+       every freed payload page and writes that zeroing to the WAL, making the
+       transaction scale with released payload bytes instead of rows removed).
+       The caller's setting is restored before this function returns - after
+       this call's COMMIT/ROLLBACK when it owns the transaction; a caller-owned
+       transaction keeps its setting for whatever it deletes next;
     5. the counters are re-read and compared with what the ledger just claimed
        (``rows_after``/``payload_after``). A batch that does not close is rolled
        back whole, so "released" can never be a smaller number than the bytes
        that actually left.
 
-    ``dry_run=True`` writes nothing and returns the plan. Writing needs the
+    ``dry_run=True`` writes nothing and returns the plan; it does not touch the
+    secure_delete pragma. Writing needs the
     ADMIN DOOR: the same ``ClaimError('admin_required')`` the rest of State uses
     (``core.state_portfolio.retire_context_run_protection``), so no route, tool
     or future caller can move bytes out of the ledger by accident.
@@ -1164,6 +1187,7 @@ def release_bundles(conn, *, actor, rule=None, window_days=0, retention_days=0, 
         # against the database the deletes will land in, never against a
         # snapshot another writer has already overtaken.
         conn.execute("BEGIN IMMEDIATE")
+    previous_secure_delete = None
     try:
         plan = release_plan(conn, window_days=window_days, retention_days=retention_days, limit=limit,
                             max_payload_bytes=max_payload_bytes)
@@ -1194,6 +1218,13 @@ def release_bundles(conn, *, actor, rule=None, window_days=0, retention_days=0, 
                  current_rows, current_payload, current_rows - 1, current_payload - payload))
             current_rows -= 1
             current_payload -= payload
+        # Force secure deletion OFF for the DELETE no matter what this SQLite
+        # build or connection defaults to: with it ON, every freed overflow page
+        # is zeroed and flushed to the WAL, so one batch's write lock scales with
+        # the bytes released instead of the rows removed. Restore the caller's
+        # setting after the delete/commit/rollback below.
+        previous_secure_delete = _secure_delete_mode(conn)
+        conn.execute("PRAGMA secure_delete=OFF")
         for row in plan["selected"]:
             conn.execute(f"DELETE FROM {BUNDLE_STORE} WHERE bundle_sha256=?", (row["bundle_sha256"],))
         rows_after, payload_after = store_totals(conn)
@@ -1207,6 +1238,9 @@ def release_bundles(conn, *, actor, rule=None, window_days=0, retention_days=0, 
         if own:
             conn.rollback()
         raise
+    finally:
+        if previous_secure_delete is not None:
+            _set_secure_delete_mode(conn, previous_secure_delete)
     return {**plan, "dry_run": False, "actor": actor, "released_at": released_at,
             "released_rows": plan["rows"], "released_payload_bytes": plan["payload_bytes"],
             "released_raw_size": plan["raw_size"],

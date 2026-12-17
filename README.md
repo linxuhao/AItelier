@@ -156,9 +156,9 @@ Three things worth knowing before you customize — the full routing story (prov
 > **The backend runs in Docker** — a host process would make the pipeline's git commits carry your own `~/.gitconfig` identity, so the CLI never silently falls back to one. `aitelier` starts the container for you (and creates the secret files it mounts). The one escape hatch is explicit: `aitelier server --no-docker` runs uvicorn in-process, for debugging outside a container or a deployment that supplies its own git identity.
 
 ```bash
-aitelier                          # Interactive CLI dashboard
-aitelier "build me a todo app"    # One-shot pipeline
-aitelier server                   # Backend container (start/reuse)
+aitelier                                    # Interactive CLI dashboard
+aitelier --oneshot "build me a todo app"    # One-shot pipeline
+aitelier server                             # Backend container (start/reuse)
 ```
 
 ### Resident DSH drivers: install from a clean checkout (Linux)
@@ -464,7 +464,7 @@ State lives in host `~/.AItelier` (bind-mounted). The port is published on loopb
 
 ## The State DAG in detail
 
-AItelier also provides a **State DAG** for long-lived goals, revisioned acceptance
+AItelier provides a **State DAG** for long-lived goals, revisioned acceptance
 contracts, dependencies and evidence. The driver (director) chooses a ready goal and
 dispatches a native worker or, when one fits, a SkillFlow workflow, which still owns its own
 steps, loops, retries and checkpoints.
@@ -655,7 +655,7 @@ new ones.
 
 A typical run with the DPE software-delivery pipeline:
 
-1. **Describe what you want.** Start a run with your goal: from the CLI (`aitelier "build me a todo app"`), or with `run_pipeline` over MCP from your own agent or a director.
+1. **Describe what you want.** Start a run with your goal: from the CLI (`aitelier --oneshot "build me a todo app"`), or with `run_pipeline` over MCP from your own agent or a director.
 2. **Watch it work, with checkpoints.** Research → Architect → PM → per-task Plan/Implement/Review → Final Verification. It **pauses at review checkpoints** so you can **approve** or **reject with feedback** (e.g. *"the design is missing input validation"*) and watch the agent revise.
 3. **Inspect the trace.** Every prompt, response, and tool call is in an append-only audit log — answer "why did it do that?" for any step, after the fact.
 4. **Run the result.** The generated project (code + tests + README) lands in your workspace, ready to run.

@@ -8,7 +8,7 @@ State owns product goals, versioned acceptance contracts, dependencies and evide
 Before any write, identify yourself: present your own driver token and confirm it with driver_whoami (MCP) or GET /api/drivers/me, which must answer driver:<your id>. When it answers enabled:false, driver identity is off and the legacy credential applies unchanged.
 - LAN drivers share one server account and reach http://127.0.0.1:4444 over SSH (port tunnel or remote exec). Your token lives in ~/.aitelier-drivers/<id>.token (directory 0700, file 0600); run with AITELIER_DRIVER_ID=<id> and the clients read it.
 - If that file is missing, self-register once from the repository root: python3 scripts/driver_token.py self-register <id> --display-name "<name>". It is idempotent, never prints the token, never creates an admin driver and refuses to replace an existing driver's token; only --rotate does that, and the old token then stops working.
-- Read only your own token file. The admin token in .env is used by the self-register script alone; never read it yourself or borrow another driver's file. Write only through the API, never the database. Public (Cloudflare) callers are the single driver public and cannot self-register.
+- Read only your own token file. The admin token in .env is read only by the owner-side scripts (`self-register`, `member`); never read it yourself or borrow another driver's file. Write only through the API, never the database. Public (Cloudflare) callers are the single driver public and cannot self-register.
 - A driver identity is a registered driver with its own token, never a project: do not create a project to stand for a driver, a deputy or a mailbox.
 
 ## Driver loop: whoami, claim, dispatch, heartbeat

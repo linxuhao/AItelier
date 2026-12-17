@@ -4,12 +4,20 @@
     python3 scripts/driver_token.py register codex --display-name "Codex driver"
     python3 scripts/driver_token.py rotate grok-bot
     python3 scripts/driver_token.py self-register <id> --display-name "<name>" [--rotate]
+    python3 scripts/driver_token.py member <driver_id> <project_id> [--status member|removed] [--expected-revision N] [--reason "<why>"]
 
 `self-register` is the self-service path for a NEW LAN driver on the shared
 account (design D11): it is idempotent (a token file that already authenticates
 as <id> is left alone), refuses to replace the token of a driver that already
 exists unless --rotate is given, never creates an admin driver and never
 touches `owner-cli` or `public`.
+
+`member` is the owner-side admin command for project membership: it wraps the
+validated `PUT /api/drivers/<id>/projects/<project_id>` call (same status/
+revision/reason checks), is idempotent (repeating the current status reports
+the existing membership revision without a write), and prints the resulting
+membership revision. It refuses non-admin credentials, unknown drivers or
+projects and invalid input without changing anything.
 
 Talks to the running server over loopback (127.0.0.1:4444) with the OWNER's
 credential (the legacy admin token = `owner-cli`, or an is_admin driver token
@@ -101,6 +109,66 @@ class SelfRegisterRefused(SystemExit):
         self.message = message
 
 
+class MemberRefused(SystemExit):
+    """A membership refusal that must not change anything (exit code 3)."""
+
+    def __init__(self, message: str):
+        super().__init__(3)
+        self.message = message
+
+
+DEFAULT_MEMBER_REASON = "membership updated via scripts/driver_token.py member"
+
+
+def set_membership(driver_id: str, project_id: str, *, status: str = "member",
+                   expected_revision: int | None = None, reason: str | None = None,
+                   headers: dict | None = None, call=None) -> dict:
+    """Add/update a driver's project membership through the admin PUT route.
+
+    Idempotent: when the driver already has ``status`` for the project (and an
+    explicit ``expected_revision``, if given, matches) nothing is written and
+    the existing membership revision is reported. Otherwise it sends the PUT
+    with ``expected_revision`` (the current membership revision when omitted)
+    and reports the new membership revision.
+    """
+    call = call or _call
+    if status not in ("member", "removed"):
+        raise MemberRefused("status must be member or removed")
+    if not isinstance(driver_id, str) or not driver_id:
+        raise MemberRefused("driver_id must be non-empty text")
+    if not isinstance(project_id, str) or not project_id:
+        raise MemberRefused("project_id must be non-empty text")
+    text_reason = DEFAULT_MEMBER_REASON if reason is None else reason
+    if not isinstance(text_reason, str) or not text_reason.strip() or len(text_reason) > 2000:
+        raise MemberRefused("reason must be 1..2000 characters of non-blank text")
+    text_reason = text_reason.strip()
+    if headers is None:
+        headers = _owner_headers()
+    if not headers:
+        raise MemberRefused("no owner credential on this account (AITELIER_ADMIN_TOKEN in ~/AItelier/.env)")
+    current = call("GET", f"/api/drivers/{driver_id}", None, headers, missing_ok=True)
+    if current is None:
+        raise MemberRefused(f"no driver '{driver_id}'")
+    entry = next((m for m in current.get("projects", []) if m.get("project_id") == project_id), None)
+    current_revision = entry["revision"] if entry else 0
+    if expected_revision is None:
+        expected_revision = current_revision
+    elif type(expected_revision) is not int or expected_revision != current_revision:
+        raise MemberRefused(f"membership revision is {current_revision}, not {expected_revision}; reload")
+    if entry is not None and entry.get("status") == status:
+        membership = {"project_id": project_id, "driver_id": driver_id,
+                      "status": entry["status"], "revision": entry["revision"]}
+        return {"driver_id": driver_id, "project_id": project_id, "changed": False,
+                "revision": entry["revision"], "membership": membership}
+    result = call("PUT", f"/api/drivers/{driver_id}/projects/{project_id}",
+                  {"status": status, "expected_revision": expected_revision, "reason": text_reason},
+                  headers)
+    membership = dict(result)
+    return {"driver_id": membership.get("driver_id", driver_id),
+            "project_id": membership.get("project_id", project_id),
+            "changed": True, "revision": membership["revision"], "membership": membership}
+
+
 def self_register(driver_id: str, display_name: str, *, rotate: bool = False,
                   host_label: str = "linxuhaserver", home: Path | None = None,
                   owner_headers=None, call=None) -> dict:
@@ -155,6 +223,12 @@ def main(argv=None) -> int:
     selfreg.add_argument("--display-name", default=None)
     selfreg.add_argument("--host-label", default="linxuhaserver")
     selfreg.add_argument("--rotate", action="store_true")
+    mem = sub.add_parser("member")
+    mem.add_argument("driver_id")
+    mem.add_argument("project_id")
+    mem.add_argument("--status", choices=("member", "removed"), default="member")
+    mem.add_argument("--expected-revision", type=int, default=None)
+    mem.add_argument("--reason", default=None)
     options = parser.parse_args(argv)
     if options.command == "self-register":
         try:
@@ -176,6 +250,16 @@ def main(argv=None) -> int:
     if not headers:
         print("No owner credential (AITELIER_ADMIN_TOKEN or AITELIER_OWNER_TOKEN_FILE).", file=sys.stderr)
         return 2
+    if options.command == "member":
+        try:
+            result = set_membership(options.driver_id, options.project_id, status=options.status,
+                                    expected_revision=options.expected_revision,
+                                    reason=options.reason, headers=headers)
+        except MemberRefused as exc:
+            print(exc.message, file=sys.stderr)
+            return 3
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     if options.command == "register":
         result = _call("POST", "/api/drivers", {"driver_id": options.driver_id,
                                                 "display_name": options.display_name,

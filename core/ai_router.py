@@ -288,6 +288,19 @@ def _is_spent_credit(err) -> bool:
                "or your subscription has expired" in message)
 
 
+def _is_retired_model(err) -> bool:
+    """The provider took this endpoint's model out of service.
+
+    OpenCode Go answers `Model <id> has been deprecated. Use <id> instead.`,
+    which litellm raises as a bare APIError: in no failover class, so every
+    call that drew the endpoint died with healthy candidates still queued
+    (hy4-flash-free 2026-11-30; muse-ember-1.1-free 2026-12-16, 56 calls).
+    """
+    return (isinstance(err, (litellm.exceptions.APIError,
+                             litellm.exceptions.BadRequestError))
+            and re.search(r"\bmodel \S+ has been deprecated\b", str(err), re.I) is not None)
+
+
 def is_provider_failure(error: BaseException) -> bool:
     """An endpoint failure escaping a public gateway call is not model output.
 
@@ -299,7 +312,8 @@ def is_provider_failure(error: BaseException) -> bool:
     while error is not None and id(error) not in seen:
         seen.add(id(error))
         if (isinstance(error, FAILOVER_EXCEPTIONS)
-                or is_quota_exhausted(error) or _is_spent_credit(error)):
+                or is_quota_exhausted(error) or _is_spent_credit(error)
+                or _is_retired_model(error)):
             return True
         error = error.__cause__
     return False
@@ -315,8 +329,10 @@ def _note_endpoint_spent(name: str, err) -> float:
     import time as _t
     reset = quota_reset_at(err)
     # Spent credit names no reset instant and does not come back on its own
-    # (a new grant or a top-up does), so it gets the longest hold we allow.
-    hold = _COOLDOWN_MAX_S if _is_spent_credit(err) else _COOLDOWN_FALLBACK_S
+    # (a new grant or a top-up does), nor does a retired model, so they get the
+    # longest hold we allow.
+    hold = (_COOLDOWN_MAX_S if _is_spent_credit(err) or _is_retired_model(err)
+            else _COOLDOWN_FALLBACK_S)
     until = (reset.timestamp() if reset is not None
              else _t.time() + hold)
     # A past instant means the window already reopened — nothing to park.
@@ -1704,9 +1720,11 @@ class AIGateway:
             except Exception as e:
                 # Spent Anthropic credit, an observed Anthropic API spend-limit
                 # refusal and invalid/expired Ark CodingPlan entitlement arrive
-                # as 400s: endpoint failures dressed as request errors. Reuse
-                # the bounded candidate walk and cooldown.
-                if _is_spent_credit(e) or is_spend_limit_refusal(e):
+                # as 400s: endpoint failures dressed as request errors. So is a
+                # model the provider retired. Reuse the bounded candidate walk
+                # and cooldown.
+                if (_is_spent_credit(e) or is_spend_limit_refusal(e)
+                        or _is_retired_model(e)):
                     if not self._failover(e):
                         exc = self._explain_auth(e)
                         exc._aitelier_candidates = list(self._candidates)
@@ -1803,7 +1821,8 @@ class AIGateway:
             if self._burst_hits < _BURST_TOLERANCE:
                 raise exc
         held = ""
-        if is_quota_exhausted(exc) or _is_spent_credit(exc):
+        if (is_quota_exhausted(exc) or _is_spent_credit(exc)
+                or _is_retired_model(exc)):
             import time as _t
             until = _note_endpoint_spent(failed, exc)
             if until:

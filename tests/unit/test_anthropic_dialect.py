@@ -178,3 +178,65 @@ def test_spent_credit_with_nothing_left_still_raises(wiring, monkeypatch):
                         lambda **k: (_ for _ in ()).throw(_credit()))
     with pytest.raises(Exception, match="credit balance"):
         g.generate_native(MSGS)
+
+
+# ── retired model ────────────────────────────────────────────────────
+
+def _retired():
+    """As litellm raised it 56 times on 2026-12-16/17."""
+    return litellm.exceptions.APIError(
+        status_code=400, llm_provider="openai", model="muse-ember-1.1-free",
+        message="APIError: OpenAIException - Model muse-ember-1.1-free has been "
+                "deprecated. Use muse-ember-1.1 instead.")
+
+
+def test_a_retired_model_fails_over_and_is_parked_for_the_longest_hold(wiring, monkeypatch):
+    import time
+    from core import ai_router
+    g = gw(wiring, "pool")
+    seen = []
+
+    def fake(**kwargs):
+        seen.append(kwargs["model"])
+        if kwargs["model"].startswith("anthropic/"):
+            raise _retired()
+        return _Resp()
+
+    monkeypatch.setattr(litellm, "completion", fake)
+    g.generate_native(MSGS)
+    assert g.active_model == "deepseek/deepseek-v4-flash"
+    assert len(seen) == 2, "one refused call, one answered: no retry on a retired model"
+    left = endpoint_cooldowns()["anthropic/claude-haiku-5-5"] - time.time()
+    assert left > ai_router._COOLDOWN_FALLBACK_S
+    assert gw(wiring, "pool").active_model == "deepseek/deepseek-v4-flash", (
+        "the next gateway does not draw it again")
+
+
+def test_a_retired_model_with_nothing_left_still_raises(wiring, monkeypatch):
+    from core.ai_router import is_provider_failure
+    g = gw(wiring, "anthropic/claude-haiku-5-5")
+    monkeypatch.setattr(litellm, "completion",
+                        lambda **k: (_ for _ in ()).throw(_retired()))
+    with pytest.raises(Exception, match="has been deprecated") as caught:
+        g.generate_native(MSGS)
+    assert is_provider_failure(caught.value)
+
+
+@pytest.mark.parametrize("text", [
+    "The parameter `functions` has been deprecated; use `tools`.",
+    "messages.0.content: the model has been given no text",
+])
+def test_other_api_errors_do_not_fail_over(wiring, monkeypatch, text):
+    g = gw(wiring, "pool")
+    seen = []
+
+    def fake(**kwargs):
+        seen.append(kwargs["model"])
+        raise litellm.exceptions.APIError(
+            status_code=400, llm_provider="openai", model="m", message=text)
+
+    monkeypatch.setattr(litellm, "completion", fake)
+    with pytest.raises(Exception):
+        g.generate_native(MSGS)
+    assert set(seen) == {"anthropic/claude-haiku-5-5"}
+    assert endpoint_cooldowns() == {}

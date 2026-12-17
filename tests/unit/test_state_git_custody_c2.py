@@ -1924,3 +1924,166 @@ class TestCrashRecovery:
         assert any(o["intake_id"] == "intake-orphan-live"
                    and o["action"] == "orphan_removed" for o in outcomes)
         assert not live_orphan.exists()
+
+    def test_fail_after_admission_pin_ref_failure_then_sweep_converges(
+            self, service, tmp_path, monkeypatch):
+        repo, first, second = _new_source(tmp_path)
+        base_bundle = _bundle(repo, tmp_path / "base.bundle", first)
+        _deliver(service, "project-a", first, base_bundle)
+        project_repo = custody.project_repo_path("project-a")
+        delta_bundle = _bundle(repo, tmp_path / "delta.bundle", second, f"^{first}")
+        held = intake.admit_intake(
+            service.store, project_id="project-a", commit_sha=second,
+            descriptor=_descriptor(delta_bundle, base=first))
+        pin_name = custody.pin_ref(held.pin_id, first)
+        assert custody.ref_value(project_repo, pin_name) == first
+        calls = {"n": 0}
+        real_delete = intake._delete_pin_ref
+
+        def transient_delete(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise StateConflict("simulated transient pin ref delete failure")
+            return real_delete(*args, **kwargs)
+
+        monkeypatch.setattr(intake, "_delete_pin_ref", transient_delete)
+        intake._fail_intake_after_admission(held)
+        # The abandoned row and pin row stay recovery-visible while the ref
+        # survives; quarantine is removed and the lock released.
+        rows = _project_rows(service)
+        assert len(rows["intake"]) == 1
+        assert rows["intake"][0]["intake_id"] == held.intake_id
+        assert rows["intake"][0]["state"] == "abandoned"
+        assert [r["pin_id"] for r in rows["pins"]] == [held.pin_id]
+        assert custody.ref_value(project_repo, pin_name) == first
+        assert not held.quarantine_path.exists()
+        assert intake.intake_is_live(held.intake_id) is False
+        # Sweep removes the pin ref before deleting its row and converges.
+        outcomes = intake.sweep_intakes(service.store, project_id="project-a")
+        outcome = next(o for o in outcomes if o["intake_id"] == held.intake_id)
+        assert outcome["action"] == "recovered_abandoned"
+        assert outcome["intake_state"] == "abandoned"
+        assert outcome["pin_refs_removed"] == [pin_name]
+        assert custody.ref_value(project_repo, pin_name) is None
+        rows = _project_rows(service)
+        assert rows["pins"] == []
+        assert rows["intake"][0]["state"] == "abandoned"
+        # Repeat sweep is idempotent.
+        again = intake.sweep_intakes(service.store, project_id="project-a")
+        assert next(o for o in again if o["intake_id"] == held.intake_id)[
+            "action"] == "recovered_abandoned"
+        assert custody.ref_value(project_repo, pin_name) is None
+
+    def test_rollback_pin_ref_delete_failure_keeps_recoverable_row_and_sweep_finishes(
+            self, service, tmp_path, monkeypatch):
+        repo, first, second = _new_source(tmp_path)
+        base_bundle = _bundle(repo, tmp_path / "base.bundle", first)
+        _deliver(service, "project-a", first, base_bundle)
+        project_repo = custody.project_repo_path("project-a")
+        delta_bundle = _bundle(repo, tmp_path / "delta.bundle", second, f"^{first}")
+        real_pin = intake._ensure_pin_ref_locked
+
+        def create_then_fail(repo_arg, pin_id, base_commit_sha):
+            real_pin(repo_arg, pin_id, base_commit_sha)
+            raise StateConflict("simulated failure after pin ref creation")
+
+        delete_calls = {"n": 0}
+        real_delete = intake._delete_pin_ref
+
+        def failing_delete(*args, **kwargs):
+            delete_calls["n"] += 1
+            if delete_calls["n"] == 1:
+                raise StateConflict("simulated pin ref delete failure")
+            return real_delete(*args, **kwargs)
+
+        monkeypatch.setattr(intake, "_ensure_pin_ref_locked", create_then_fail)
+        monkeypatch.setattr(intake, "_delete_pin_ref", failing_delete)
+        with pytest.raises(StateConflict, match="after pin ref creation"):
+            intake.admit_intake(
+                service.store, project_id="project-a", commit_sha=second,
+                descriptor=_descriptor(delta_bundle, base=first))
+        rows = _project_rows(service)
+        assert len(rows["intake"]) == 1
+        intake_row = rows["intake"][0]
+        assert intake_row["state"] == "abandoned"
+        assert intake_row["project_id"] == "project-a"
+        assert len(rows["pins"]) == 1
+        pin_row = rows["pins"][0]
+        pin_name = custody.pin_ref(pin_row["pin_id"], first)
+        assert pin_row["intake_id"] == intake_row["intake_id"]
+        assert custody.ref_value(project_repo, pin_name) == first
+        assert _quarantine_child_dirs(tmp_path) == []
+        assert intake.intake_is_live(intake_row["intake_id"]) is False
+        monkeypatch.setattr(intake, "_ensure_pin_ref_locked", real_pin)
+        monkeypatch.setattr(intake, "_delete_pin_ref", real_delete)
+        outcomes = intake.sweep_intakes(service.store, project_id="project-a")
+        outcome = next(o for o in outcomes
+                       if o["intake_id"] == intake_row["intake_id"])
+        assert outcome["action"] == "recovered_abandoned"
+        assert outcome["pin_refs_removed"] == [pin_name]
+        assert custody.ref_value(project_repo, pin_name) is None
+        assert _project_rows(service)["pins"] == []
+        # The base custody ref was never touched.
+        assert custody.ref_value(project_repo, custody.custody_ref(first)) == first
+
+    def test_recovery_cleans_derived_pin_ref_when_pin_row_is_missing(
+            self, service, tmp_path):
+        repo, first, second = _new_source(tmp_path)
+        base_bundle = _bundle(repo, tmp_path / "base.bundle", first)
+        _deliver(service, "project-a", first, base_bundle)
+        project_repo = custody.project_repo_path("project-a")
+        intake_id = "intake-missing-pin-row"
+        qdir = intake.quarantine_dir(intake_id)
+        os.makedirs(qdir, mode=0o700)
+        lock_path = qdir / "intake.lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        _insert_intake_row(service, intake_id, "project-a", second, base=first,
+                           kind="delta", state="abandoned", quarantine_path=qdir)
+        # Crash window: pin row was already deleted, pin ref still exists.
+        pin_name = custody.pin_ref(intake_id, first)
+        custody.ensure_ref(project_repo, pin_name, first)
+        assert _project_rows(service)["pins"] == []
+        outcomes = intake.sweep_intakes(service.store, project_id="project-a")
+        outcome = next(o for o in outcomes if o["intake_id"] == intake_id)
+        assert outcome["action"] == "recovered_abandoned"
+        assert outcome["pin_refs_removed"] == [pin_name]
+        assert custody.ref_value(project_repo, pin_name) is None
+        assert not qdir.exists()
+        assert _project_rows(service)["pins"] == []
+        assert _project_rows(service)["intake"][0]["state"] == "abandoned"
+
+    def test_mid_pack_free_space_floor_breach_refuses_without_present_row(
+            self, service, tmp_path, monkeypatch):
+        repo, first, _ = _new_source(tmp_path)
+        bundle = _bundle(repo, tmp_path / "one.bundle", first)
+        real_require = intake._require_free_space
+        observed = []
+
+        def breach_during_pack(path, needed, *, floor_override=None):
+            observed.append((needed, floor_override))
+            if needed == 0:
+                raise StateConflict(
+                    "platform Git custody filesystem has insufficient free space: "
+                    "simulated mid-pack floor breach")
+            return real_require(path, needed, floor_override=floor_override)
+
+        monkeypatch.setattr(intake, "_require_free_space", breach_during_pack)
+        monkeypatch.setattr(intake, "COPY_CHUNK_BYTES", 64)
+        with pytest.raises(StateConflict, match="mid-pack floor breach"):
+            _deliver(service, "project-a", first, bundle, free_floor=123)
+        assert any(needed == 0 and floor == 123 for needed, floor in observed)
+        project_repo = custody.project_repo_path("project-a")
+        assert custody.ref_value(project_repo, custody.custody_ref(first)) is None
+        with service.store.transaction() as conn:
+            assert conn.execute(
+                "SELECT count(*) FROM state_git_custody WHERE project_id='project-a' "
+                "AND commit_sha=?", (first,)).fetchone()[0] == 0
+            assert conn.execute(
+                "SELECT count(*) FROM state_git_artifacts WHERE commit_sha=?",
+                (first,)).fetchone()[0] == 0
+        rows = _project_rows(service)
+        assert rows["pins"] == []
+        assert len(rows["intake"]) == 1
+        assert rows["intake"][0]["state"] == "abandoned"
+        assert _quarantine_child_dirs(tmp_path) == []

@@ -539,20 +539,53 @@ def _abort_admission_quarantine(lock_fd: int | None, qdir: Path) -> None:
             pass
 
 
-def _rollback_admission(store, intake: CustodyIntake) -> None:
-    """Undo a failed admission: remove rows, pin ref and quarantine."""
+def _pin_ref_confirmed_absent(intake: CustodyIntake) -> bool:
+    """Whether the intake's pin ref is provably absent after a delete failure.
+
+    Only a clean ref lookup proving absence permits dropping the pin/intake
+    rows.  Any lookup error is treated as "may still exist" so the rows stay
+    recovery-visible.
+    """
     try:
-        with store.transaction(write=True) as conn:
-            conn.execute("DELETE FROM state_git_custody_pins WHERE intake_id=?",
-                         (intake.intake_id,))
-            conn.execute("DELETE FROM state_git_custody_intake WHERE intake_id=?",
-                         (intake.intake_id,))
+        ref_name = custody.pin_ref(intake.pin_id, intake.base_commit_sha)
+        repo_path = custody.project_repo_path(intake.project_id, intake.root)
+        if not os.path.lexists(repo_path):
+            return True
+        return custody.ref_value(repo_path, ref_name) is None
     except Exception:
-        pass
+        return False
+
+
+def _rollback_admission(store, intake: CustodyIntake) -> None:
+    """Undo a failed admission: delete the pin ref before rows/quarantine.
+
+    If the pin ref cannot be deleted (and is not provably absent), the pin row
+    and an abandoned intake row are kept so dead-intake sweep can retry and
+    remove the ref before its rows.
+    """
+    pin_ref_cleared = True
     if intake.pin_id and intake.base_commit_sha:
         try:
             _delete_pin_ref(intake.project_id, intake.root, intake.pin_id,
                             intake.base_commit_sha)
+        except Exception:
+            pin_ref_cleared = _pin_ref_confirmed_absent(intake)
+    if pin_ref_cleared:
+        try:
+            with store.transaction(write=True) as conn:
+                conn.execute("DELETE FROM state_git_custody_pins WHERE intake_id=?",
+                             (intake.intake_id,))
+                conn.execute("DELETE FROM state_git_custody_intake WHERE intake_id=?",
+                             (intake.intake_id,))
+        except Exception:
+            pass
+    else:
+        try:
+            with store.transaction(write=True) as conn:
+                conn.execute(
+                    "UPDATE state_git_custody_intake SET state='abandoned', "
+                    "updated_at=? WHERE intake_id=? AND state<>'committed'",
+                    (now(), intake.intake_id))
         except Exception:
             pass
     try:
@@ -1095,6 +1128,9 @@ def verify_intake(intake: CustodyIntake, *, expected_tree: str | None = None,
 def _fail_intake_after_admission(intake: CustodyIntake) -> None:
     """Mark an admitted-but-failed intake abandoned and clean quarantine/pin.
 
+    Crash-safe ordering: mark abandoned, delete the pin ref, then delete the
+    pin row, then remove quarantine and release the lock.  A failed pin-ref
+    delete leaves the pin row and abandoned intake row for sweep to retry.
     The project repository is never mutated except deleting the intake's own
     pin ref; the final custody ref is left to dead-intake recovery.
     """
@@ -1105,14 +1141,20 @@ def _fail_intake_after_admission(intake: CustodyIntake) -> None:
             conn.execute(
                 "UPDATE state_git_custody_intake SET state='abandoned', updated_at=? "
                 "WHERE intake_id=? AND state<>'committed'", (now(), intake.intake_id))
-            conn.execute("DELETE FROM state_git_custody_pins WHERE intake_id=?",
-                         (intake.intake_id,))
     except Exception:
         pass
+    pin_ref_cleared = True
     if intake.pin_id and intake.base_commit_sha:
         try:
             _delete_pin_ref(intake.project_id, intake.root, intake.pin_id,
                             intake.base_commit_sha)
+        except Exception:
+            pin_ref_cleared = False
+    if pin_ref_cleared:
+        try:
+            with intake.store.transaction(write=True) as conn:
+                conn.execute("DELETE FROM state_git_custody_pins WHERE intake_id=?",
+                             (intake.intake_id,))
         except Exception:
             pass
     try:
@@ -1180,8 +1222,14 @@ def _missing_project_objects(repo: Path, oids: list[str]) -> list[str]:
     return missing
 
 
-def _pack_missing_objects(qrepo: Path, repo: Path, missing_oids: list[str]) -> None:
-    """Pack/index ONLY the missing closure objects from quarantine into repo."""
+def _pack_missing_objects(qrepo: Path, repo: Path, missing_oids: list[str],
+                          free_floor=None) -> None:
+    """Pack/index ONLY the missing closure objects from quarantine into repo.
+
+    Pack output is streamed to index-pack through bounded chunks; the
+    configured free-space floor is checked periodically during the write and
+    both processes are stopped if the floor is breached.
+    """
     if not missing_oids:
         return
     git = custody._GIT
@@ -1199,13 +1247,13 @@ def _pack_missing_objects(qrepo: Path, repo: Path, missing_oids: list[str]) -> N
             index = subprocess.Popen(
                 [*base, "-C", str(repo), "-c", "pack.threads=1",
                  "index-pack", "--stdin", "--fix-thin"],
-                stdin=pack.stdout, stdout=subprocess.DEVNULL, stderr=idx_err, env=env)
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=idx_err,
+                env=env)
         except BaseException:
             pack.kill()
             pack.wait()
             raise StateConflict(
                 "platform Git custody missing-object index-pack failed to start")
-        pack.stdout.close()
         timed_out: list[bool] = []
         lock = threading.Lock()
 
@@ -1218,18 +1266,70 @@ def _pack_missing_objects(qrepo: Path, repo: Path, missing_oids: list[str]) -> N
                 except OSError:
                     pass
 
+        def stop_processes():
+            for process in (pack, index):
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            for process in (pack, index):
+                try:
+                    process.wait(timeout=5)
+                except Exception:
+                    pass
+
         timer = threading.Timer(GIT_TIMEOUT_SEC, expire)
         timer.daemon = True
         timer.start()
+        floor_breach = None
+        stream_error = None
+        wrote_any = False
         try:
+            try:
+                while True:
+                    read_chunk = getattr(pack.stdout, "read1", pack.stdout.read)
+                    chunk = read_chunk(COPY_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    try:
+                        _require_free_space(repo, 0, floor_override=free_floor)
+                    except StateConflict as exc:
+                        floor_breach = exc
+                        stop_processes()
+                        break
+                    try:
+                        index.stdin.write(chunk)
+                        index.stdin.flush()
+                        wrote_any = True
+                    except (BrokenPipeError, OSError) as exc:
+                        stream_error = exc
+                        stop_processes()
+                        break
+                if wrote_any and floor_breach is None and stream_error is None:
+                    try:
+                        _require_free_space(repo, 0, floor_override=free_floor)
+                    except StateConflict as exc:
+                        floor_breach = exc
+                        stop_processes()
+            finally:
+                for stream in (pack.stdout, index.stdin):
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
             pack_code = pack.wait()
             index_code = index.wait()
+        except BaseException:
+            stop_processes()
+            raise
         finally:
             timer.cancel()
         if timed_out:
             raise StateConflict(
                 f"platform Git custody missing-object pack exceeded {GIT_TIMEOUT_SEC}s")
-        if pack_code != 0 or index_code != 0:
+        if floor_breach is not None:
+            raise floor_breach
+        if stream_error is not None or pack_code != 0 or index_code != 0:
             pack_err.seek(0)
             idx_err.seek(0)
             detail = (idx_err.read(65536) or pack_err.read(65536)).decode(
@@ -1321,7 +1421,8 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
             if missing_oids:
                 _require_free_space(intake.root, intake.source_size,
                                     floor_override=free_floor)
-                _pack_missing_objects(qrepo, repo, missing_oids)
+                _pack_missing_objects(qrepo, repo, missing_oids,
+                                      free_floor=free_floor)
             _verify_commit_tree(repo, intake.commit_sha, intake.tree_sha)
             _closure_missing(repo, intake.commit_sha)
             project_digest = custody.closure_digest(repo, intake.commit_sha)
@@ -1646,6 +1747,17 @@ def recover_intake(store, intake_id: str, *, root=None, free_floor=None) -> dict
                         "commit_sha=? AND state='present'",
                         (project_id, commit_sha)).fetchone() is not None
                     pins = _pin_rows_for(conn, intake_id)
+                if fresh_row is not None and fresh_row.get("base_commit_sha") is not None:
+                    base_commit = _require_commit(
+                        fresh_row["base_commit_sha"], "intake base commit")
+                    derived_ref = custody.pin_ref(intake_id, base_commit)
+                    if not any(pin["ref_name"] == derived_ref for pin in pins):
+                        pins.append({
+                            "pin_id": intake_id,
+                            "project_id": project_id,
+                            "base_commit_sha": base_commit,
+                            "ref_name": derived_ref,
+                        })
                 other_live = False
                 if not present:
                     other_live = _other_live_intake_exists(

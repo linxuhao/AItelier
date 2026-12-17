@@ -15,6 +15,15 @@ refuses without touching the filesystem when ``AITELIER_STATE_GIT_CUSTODY`` is
 unset or not an explicit affirmative value.  No production reader/writer is
 switched on by this module; the intake functions are the callable contract the
 delivery writer switch will invoke.
+
+Quarantine intake hardening (design 3.2/5.2): each quarantine directory is
+created under a temporary private name, its ``intake.lock`` is created and
+exclusively flocked, and it is published at ``quarantine/<intake_id>`` only by
+atomic rename, so a concurrent sweeper can never observe an unlocked published
+directory or touch a live staging creator.  Repair re-delivery performs the
+whole-closure content verification under the shared project repository lock and
+re-checks intake, released, closure and ref preconditions under the exclusive
+lock before mutating objects, refs or rows.
 """
 from __future__ import annotations
 
@@ -41,6 +50,7 @@ from core.state_graph import StateConflict, now
 __all__ = [
     "MAX_BUNDLE_BYTES",
     "QUARANTINE_DIRNAME", "INTAKE_LOCK_FILENAME", "QUARANTINE_REPO_DIRNAME",
+    "TEMP_QUARANTINE_PREFIX", "TOMBSTONE_PREFIX",
     "BUNDLE_COPY_NAME", "COPY_CHUNK_BYTES", "SCRATCH_REF",
     "BASE_REFUSAL_MESSAGE", "RELEASED_TOKEN",
     "CustodyIntake",
@@ -65,6 +75,12 @@ FREE_SPACE_FLOOR_ENV = "AITELIER_STATE_GIT_FREE_SPACE_FLOOR_BYTES"
 DEFAULT_FREE_SPACE_FLOOR_BYTES = 5 * 1024 ** 3
 GIT_TIMEOUT_SEC = custody._GIT_TIMEOUT_SEC
 TOMBSTONE_PREFIX = "tombstone-"
+# Quarantine directories are built under a temporary sibling name while the
+# intake lock file is created and exclusively flocked, then atomically renamed
+# to the final intake_id path. A sweeper only ever sees either a temp-named
+# staging directory (guarded by the root staging lock) or a fully locked final
+# directory, never an unlocked published directory.
+TEMP_QUARANTINE_PREFIX = "tmp-"
 
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -420,7 +436,121 @@ def _require_enabled(operation: str) -> None:
     custody._require_enabled(operation)
 
 
+@contextmanager
+def _quarantine_staging_lock(base: Path, *, exclusive: bool, blocking: bool = True):
+    """Flock the root lock file shared by staging creators and the sweeper.
+
+    Creators hold a shared lock across temp-directory creation, lock-file
+    creation and the atomic rename that publishes the final intake path; the
+    sweeper takes a nonblocking exclusive lock before it may remove a temp-named
+    staging directory. While a creator is inside that window the sweeper cannot
+    acquire the exclusive lock and leaves the temp directory untouched, closing
+    every mkdir-to-lock race. The persistent root lock inode is shared with
+    first-time repository initialization and is never unlinked, so two
+    processes can never hold locks on different inodes.
+    """
+    path = Path(base) / custody.ROOT_LOCK_FILENAME
+    try:
+        fd = os.open(
+            path,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0), 0o600)
+    except OSError as exc:
+        raise StateConflict("custody quarantine staging lock is unavailable") from exc
+    locked = False
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError as exc:
+            raise StateConflict("custody quarantine staging lock is unavailable") from exc
+        flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        if not blocking:
+            flags |= fcntl.LOCK_NB
+        try:
+            fcntl.flock(fd, flags)
+        except BlockingIOError as exc:
+            if blocking:
+                raise StateConflict("custody quarantine staging lock is unavailable") from exc
+            yield None
+            return
+        locked = True
+        yield fd
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _create_intake_lock_file(directory: Path) -> int:
+    lock_path = Path(directory) / INTAKE_LOCK_FILENAME
+    fd = os.open(
+        lock_path,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise StateConflict("custody intake lock must be a regular file")
+        os.fchmod(fd, 0o600)
+        return fd
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _acquire_intake_lock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise StateConflict("custody intake quarantine lock is already held") from exc
+
+
+def _discard_unpublished_quarantine(temp_dir: Path | None,
+                                    lock_fd: int | None) -> None:
+    """Best-effort removal of an unpublished staging directory and its lock."""
+    try:
+        if temp_dir is not None and os.path.lexists(temp_dir):
+            try:
+                _remove_quarantine_dir(temp_dir)
+            except Exception:
+                # The unpublished staging dir is already excluded from the
+                # sweeper by the staging lock; remove it directly if the
+                # tombstone rename itself failed.
+                try:
+                    _clear_tombstone(temp_dir)
+                except Exception:
+                    pass
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+
 def _create_quarantine_dir(intake_id: str, root):
+    """Stage a locked quarantine directory and publish it atomically.
+
+    The directory is built under a private temporary name, its ``intake.lock``
+    is created and exclusively flocked, and only then is it renamed to the
+    final ``quarantine/<intake_id>`` path. A concurrent sweeper therefore never
+    observes an unlocked final intake directory: a temp-named directory is
+    guarded by :func:`_quarantine_staging_lock`, and the final path appears only
+    with a live flock already held.
+    """
     base = custody.ensure_custody_root(root)
     qroot = base / QUARANTINE_DIRNAME
     if os.path.lexists(qroot):
@@ -432,42 +562,55 @@ def _create_quarantine_dir(intake_id: str, root):
             pass
         base_q = custody._private_directory(qroot, label="quarantine root")
     qdir = base_q / intake_id
-    try:
-        os.mkdir(qdir, 0o700)
-    except FileExistsError as exc:
-        raise StateConflict("custody quarantine directory already exists") from exc
-    custody._private_directory(qdir, label="quarantine directory")
-    lock_path = qdir / INTAKE_LOCK_FILENAME
-    fd = None
-    try:
-        fd = os.open(
-            lock_path,
-            os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0), 0o600)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise StateConflict("custody intake lock must be a regular file")
-        os.fchmod(fd, 0o600)
+    if os.path.lexists(qdir):
+        raise StateConflict("custody quarantine directory already exists")
+    temp_dir: Path | None = None
+    lock_fd: int | None = None
+    published = False
+    with _quarantine_staging_lock(base, exclusive=False, blocking=True):
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise StateConflict("custody intake quarantine lock is already held") from exc
-    except BaseException:
-        if fd is not None:
+            for _ in range(16):
+                candidate = base_q / (TEMP_QUARANTINE_PREFIX + secrets.token_hex(16))
+                if os.path.lexists(candidate):
+                    continue
+                try:
+                    os.mkdir(candidate, 0o700)
+                except FileExistsError:
+                    continue
+                temp_dir = candidate
+                break
+            if temp_dir is None:  # pragma: no cover - random collision exhaustion
+                raise StateConflict("custody quarantine directory could not be staged")
+            custody._private_directory(temp_dir, label="quarantine staging directory")
+            lock_fd = _create_intake_lock_file(temp_dir)
+            _acquire_intake_lock(lock_fd)
+            if os.path.lexists(qdir):
+                raise StateConflict("custody quarantine directory already exists")
             try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            _remove_quarantine_dir(qdir)
-        except Exception:
-            pass
-        raise
-    return base, qdir, fd
+                os.rename(temp_dir, qdir)
+            except OSError as exc:
+                if exc.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):
+                    raise StateConflict(
+                        "custody quarantine directory already exists") from exc
+                raise StateConflict(
+                    "custody quarantine directory could not be published") from exc
+            published = True
+            temp_dir = None
+            result = (base, qdir, lock_fd)
+            lock_fd = None
+            return result
+        finally:
+            if not published:
+                _discard_unpublished_quarantine(temp_dir, lock_fd)
 
 
 def _is_tombstone_name(name: str) -> bool:
     return (isinstance(name, str) and name.startswith(TOMBSTONE_PREFIX)
+            and _SAFE_COMPONENT_RE.fullmatch(name) is not None)
+
+
+def _is_temp_quarantine_name(name: str) -> bool:
+    return (isinstance(name, str) and name.startswith(TEMP_QUARANTINE_PREFIX)
             and _SAFE_COMPONENT_RE.fullmatch(name) is not None)
 
 
@@ -1586,8 +1729,216 @@ def _cleanup_committed_intake(intake: CustodyIntake) -> list[str]:
     return errors
 
 
+def _check_promotion_ref_precondition(repo: Path, ref_name: str,
+                                      commit_sha: str) -> None:
+    current = custody.ref_value(repo, ref_name)
+    if current is not None and current != commit_sha:
+        raise StateConflict(
+            f"platform Git custody ref {ref_name} already points to a different commit")
+
+
+def _read_promotion_preconditions(intake: CustodyIntake, repo: Path) -> bool:
+    """Re-check the intake, released, delta-base and ref preconditions.
+
+    Called under the shared lock before read-only verification and again under
+    the exclusive project repository lock before any mutation, so a state
+    change during a slow repair verification is refused explicitly instead of
+    being committed from a stale observation.
+    """
+    with intake.store.transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM state_git_custody_intake WHERE intake_id=?",
+            (intake.intake_id,)).fetchone()
+        if (row is None or row["state"] not in ("verified", "promoting")
+                or row["project_id"] != intake.project_id
+                or row["commit_sha"] != intake.commit_sha
+                or row["kind"] != intake.kind
+                or row["base_commit_sha"] != intake.base_commit_sha
+                or row["quarantine_path"] != str(intake.quarantine_path)):
+            raise StateConflict("custody intake is no longer active")
+        if _commit_released(conn, intake.project_id, intake.commit_sha):
+            raise StateConflict(_released_message(intake.commit_sha))
+        if intake.kind == "delta":
+            if intake.base_commit_sha is None:
+                raise StateConflict("a delta intake requires a declared base")
+            base_row = conn.execute(
+                "SELECT 1 FROM state_git_custody WHERE project_id=? AND "
+                "commit_sha=? AND state='present'",
+                (intake.project_id, intake.base_commit_sha)).fetchone()
+            if base_row is None:
+                raise StateConflict(
+                    "delta base is no longer a present same-project commit")
+        existing_present_custody = conn.execute(
+            "SELECT 1 FROM state_git_custody WHERE project_id=? AND "
+            "commit_sha=? AND state='present'",
+            (intake.project_id, intake.commit_sha)).fetchone() is not None
+    _check_promotion_ref_precondition(
+        repo, custody.custody_ref(intake.commit_sha), intake.commit_sha)
+    return existing_present_custody
+
+
+def _verify_promoted_closure(repo: Path, intake: CustodyIntake) -> None:
+    _verify_commit_tree(repo, intake.commit_sha, intake.tree_sha)
+    _closure_missing(repo, intake.commit_sha)
+    project_digest = custody.closure_digest(repo, intake.commit_sha)
+    if project_digest != intake.closure_sha256:
+        raise StateConflict(
+            "promoted project closure digest differs from the verified closure")
+
+
+def _commit_promotion_locked(intake: CustodyIntake, repo: Path, *,
+                             expected_ref_name: str, typed_closure_ref: str,
+                             expected_repo_key: str, missing_oids: list[str],
+                             finalize=None) -> dict:
+    """Create the final ref and run the short final SQLite transaction."""
+    ref_name = expected_ref_name
+    ref_created = custody.ensure_ref(repo, ref_name, intake.commit_sha)
+    digest = intake.closure_sha256
+    write_start = time.monotonic()
+    final_write_seconds = 0.0
+    try:
+        with intake.store.transaction(write=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM state_git_custody_intake WHERE intake_id=?",
+                (intake.intake_id,)).fetchone()
+            if (row is None or row["state"] != "promoting"
+                    or row["project_id"] != intake.project_id
+                    or row["commit_sha"] != intake.commit_sha
+                    or row["kind"] != intake.kind
+                    or row["base_commit_sha"] != intake.base_commit_sha
+                    or row["quarantine_path"] != str(intake.quarantine_path)):
+                raise StateConflict("custody intake is no longer active")
+            if _commit_released(conn, intake.project_id, intake.commit_sha):
+                raise StateConflict(_released_message(intake.commit_sha))
+            if intake.kind == "delta":
+                base_row = conn.execute(
+                    "SELECT 1 FROM state_git_custody WHERE project_id=? AND "
+                    "commit_sha=? AND state='present'",
+                    (intake.project_id, intake.base_commit_sha)).fetchone()
+                if base_row is None:
+                    raise StateConflict(
+                        "delta base is no longer a present same-project commit")
+            artifact = conn.execute(
+                "SELECT tree_sha, bundle_sha256 FROM state_git_artifacts "
+                "WHERE commit_sha=?", (intake.commit_sha,)).fetchone()
+            artifact_created = False
+            if artifact is not None:
+                if artifact["tree_sha"] != intake.tree_sha:
+                    raise StateConflict(
+                        "retained artifact tree conflicts with the delivered commit")
+                # Preserve a legacy/migrated row's recorded historical
+                # bundle digest; never rewrite the immutable artifact row.
+                artifact_bundle_digest = artifact["bundle_sha256"]
+                if (not isinstance(artifact_bundle_digest, str)
+                        or not _DIGEST_RE.fullmatch(artifact_bundle_digest)):
+                    raise StateConflict(
+                        "retained artifact bundle digest is malformed")
+            else:
+                artifact_bundle_digest = digest
+                # Plain INSERT only; insert-once rows carry empty inline
+                # bytes, the typed closure ref and the closure digest.
+                conn.execute(
+                    "INSERT INTO state_git_artifacts(commit_sha,tree_sha,"
+                    "bundle_sha256,retained_ref,bundle_bytes,created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (intake.commit_sha, intake.tree_sha, digest,
+                     typed_closure_ref, b"", now()))
+                artifact_created = True
+            existing = conn.execute(
+                "SELECT * FROM state_git_custody WHERE project_id=? AND "
+                "commit_sha=?", (intake.project_id, intake.commit_sha)).fetchone()
+            custody_created = False
+            if existing is not None:
+                if existing["state"] == "released":
+                    raise StateConflict(_released_message(intake.commit_sha))
+                if existing["tree_sha"] != intake.tree_sha:
+                    raise StateConflict(
+                        "existing custody row has a conflicting tree")
+                if existing["closure_sha256"] != digest:
+                    raise StateConflict(
+                        "existing custody row has a conflicting closure digest")
+                stored_bundle_digest = existing["bundle_sha256"]
+            else:
+                base_value = intake.base_commit_sha if intake.kind == "delta" else None
+                stored_bundle_digest = artifact_bundle_digest
+                conn.execute(
+                    "INSERT INTO state_git_custody(project_id,commit_sha,"
+                    "tree_sha,bundle_sha256,closure_sha256,intake_kind,"
+                    "base_commit_sha,ref_name,state,created_at,released_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,'present',?,NULL)",
+                    (intake.project_id, intake.commit_sha, intake.tree_sha,
+                     stored_bundle_digest, digest, intake.kind, base_value,
+                     ref_name, now()))
+                custody_created = True
+            project = conn.execute(
+                "SELECT repo_key FROM state_git_projects WHERE project_id=?",
+                (intake.project_id,)).fetchone()
+            expected_key = expected_repo_key
+            project_created = False
+            if project is None:
+                conn.execute(
+                    "INSERT INTO state_git_projects(project_id,repo_key,created_at) "
+                    "VALUES(?,?,?)", (intake.project_id, expected_key, now()))
+                project_created = True
+            elif project["repo_key"] != expected_key:
+                raise StateConflict(
+                    "project custody repository mapping conflicts")
+            updated = conn.execute(
+                "UPDATE state_git_custody_intake SET state='committed', "
+                "updated_at=? WHERE intake_id=? AND state='promoting'",
+                (now(), intake.intake_id))
+            if updated.rowcount != 1:
+                raise StateConflict("custody intake is no longer active")
+            if finalize is not None:
+                finalize(conn, {
+                    "intake_id": intake.intake_id,
+                    "project_id": intake.project_id,
+                    "commit_sha": intake.commit_sha,
+                    "tree_sha": intake.tree_sha,
+                    "bundle_sha256": stored_bundle_digest,
+                    "closure_sha256": digest,
+                    "closure_ref": typed_closure_ref,
+                    "ref_name": ref_name,
+                    "artifact_created": artifact_created,
+                    "custody_created": custody_created,
+                    "project_created": project_created,
+                    "ref_created": ref_created,
+                })
+    finally:
+        final_write_seconds = time.monotonic() - write_start
+    return {
+        "intake_id": intake.intake_id,
+        "project_id": intake.project_id,
+        "commit_sha": intake.commit_sha,
+        "tree_sha": intake.tree_sha,
+        "closure_sha256": digest,
+        "bundle_sha256": stored_bundle_digest,
+        "retained_ref": typed_closure_ref,
+        "ref_name": ref_name,
+        "kind": intake.kind,
+        "base_commit_sha": intake.base_commit_sha,
+        "artifact_created": artifact_created,
+        "custody_created": custody_created,
+        "project_created": project_created,
+        "ref_created": ref_created,
+        "missing_objects_packed": len(missing_oids),
+        "final_write_seconds": final_write_seconds,
+    }
+
+
 def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> dict:
-    """Promote a verified intake into its project repository (design 3.2 step 4-5)."""
+    """Promote a verified intake into its project repository (design 3.2 step 4-5).
+
+    Read-only verification, including the whole-closure content verification of
+    a repair re-delivery against an existing present custody row, runs under
+    the shared project repository lock. The exclusive lock is acquired only for
+    the mutation phase: it verifies the repository, re-checks the intake,
+    released, closure and ref preconditions, packs missing objects if any, and
+    commits the final ref plus short SQLite transaction. If missing objects had
+    to be packed before a repair content verification, the exclusive lock is
+    released again for the content verification under the shared lock and then
+    re-acquired with a fresh precondition check before the mutation.
+    """
     _require_enabled("custody intake promotion")
     if not isinstance(intake, CustodyIntake):
         raise StateConflict("custody intake promotion requires a verified intake")
@@ -1603,42 +1954,37 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
     expected_repo_key = custody.repo_key(intake.project_id)
     typed_closure_ref = custody.closure_ref(intake.closure_sha256)
     expected_ref_name = custody.custody_ref(intake.commit_sha)
+    qrepo = intake.quarantine_path / QUARANTINE_REPO_DIRNAME
 
     committed = False
     result = None
     missing_oids: list[str] = []
-    existing_present_custody = False
     try:
+        content_verified = False
+        closure: dict[str, tuple[str, int]] = {}
+        # Phase 1: read-only verification under the shared project lock.
+        with custody.shared_repo_lock(repo_path):
+            repo = custody.verified_project_repo(intake.project_id, intake.root)
+            _assert_intake_live(intake)
+            existing_present_custody = _read_promotion_preconditions(intake, repo)
+            closure = custody.closure_objects(qrepo, intake.commit_sha)
+            missing_oids = _missing_project_objects(repo, sorted(closure))
+            if not missing_oids:
+                _verify_promoted_closure(repo, intake)
+                if existing_present_custody:
+                    # Repair re-delivery of a present custody commit must verify
+                    # actual contents/hashes of every closure object, refusing
+                    # a corrupt pack instead of reporting successful repair.
+                    # This read-only verification stays under the shared lock.
+                    _verify_closure_contents(repo, closure)
+                    content_verified = True
+
+        needs_content_verify_after_exclusive = False
+        # Phase 2: exclusive lock for re-checks and mutations.
         with custody.exclusive_repo_lock(repo_path):
             repo = custody.verified_project_repo(intake.project_id, intake.root)
             _assert_intake_live(intake)
-            with intake.store.transaction() as conn:
-                row = conn.execute(
-                    "SELECT * FROM state_git_custody_intake WHERE intake_id=?",
-                    (intake.intake_id,)).fetchone()
-                if (row is None or row["state"] not in ("verified", "promoting")
-                        or row["project_id"] != intake.project_id
-                        or row["commit_sha"] != intake.commit_sha
-                        or row["kind"] != intake.kind
-                        or row["base_commit_sha"] != intake.base_commit_sha
-                        or row["quarantine_path"] != str(intake.quarantine_path)):
-                    raise StateConflict("custody intake is no longer active")
-                if _commit_released(conn, intake.project_id, intake.commit_sha):
-                    raise StateConflict(_released_message(intake.commit_sha))
-                if intake.kind == "delta":
-                    if intake.base_commit_sha is None:
-                        raise StateConflict("a delta intake requires a declared base")
-                    base_row = conn.execute(
-                        "SELECT 1 FROM state_git_custody WHERE project_id=? AND "
-                        "commit_sha=? AND state='present'",
-                        (intake.project_id, intake.base_commit_sha)).fetchone()
-                    if base_row is None:
-                        raise StateConflict(
-                            "delta base is no longer a present same-project commit")
-                existing_present_custody = conn.execute(
-                    "SELECT 1 FROM state_git_custody WHERE project_id=? AND "
-                    "commit_sha=? AND state='present'",
-                    (intake.project_id, intake.commit_sha)).fetchone() is not None
+            existing_present_custody = _read_promotion_preconditions(intake, repo)
             # State transition is a tiny write tx under the repo lock; no payload.
             with intake.store.transaction(write=True) as conn:
                 updated = conn.execute(
@@ -1647,161 +1993,43 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
                     (now(), intake.intake_id))
                 if updated.rowcount != 1:
                     raise StateConflict("custody intake is no longer active")
-
-            qrepo = intake.quarantine_path / QUARANTINE_REPO_DIRNAME
-            closure = custody.closure_objects(qrepo, intake.commit_sha)
-            oids = sorted(closure)
-            missing_oids = _missing_project_objects(repo, oids)
+            missing_oids = _missing_project_objects(repo, sorted(closure))
             if missing_oids:
                 _require_free_space(intake.root, intake.source_size,
                                     floor_override=free_floor)
                 _pack_missing_objects(qrepo, repo, missing_oids,
                                       free_floor=free_floor)
-            _verify_commit_tree(repo, intake.commit_sha, intake.tree_sha)
-            _closure_missing(repo, intake.commit_sha)
-            project_digest = custody.closure_digest(repo, intake.commit_sha)
-            if project_digest != intake.closure_sha256:
-                raise StateConflict(
-                    "promoted project closure digest differs from the verified closure")
-            if existing_present_custody:
-                # Repair re-delivery of a present custody commit must verify the
-                # actual contents/hashes of every closure object, refusing a
-                # corrupt pack instead of reporting successful repair.
-                _verify_closure_contents(repo, closure)
-            ref_name = expected_ref_name
-            ref_created = custody.ensure_ref(repo, ref_name, intake.commit_sha)
+                content_verified = False
+            _verify_promoted_closure(repo, intake)
+            if existing_present_custody and not content_verified:
+                needs_content_verify_after_exclusive = True
+            else:
+                result = _commit_promotion_locked(
+                    intake, repo,
+                    expected_ref_name=expected_ref_name,
+                    typed_closure_ref=typed_closure_ref,
+                    expected_repo_key=expected_repo_key,
+                    missing_oids=missing_oids, finalize=finalize)
+                committed = True
 
-            write_start = time.monotonic()
-            try:
-                with intake.store.transaction(write=True) as conn:
-                    row = conn.execute(
-                        "SELECT * FROM state_git_custody_intake WHERE intake_id=?",
-                        (intake.intake_id,)).fetchone()
-                    if (row is None or row["state"] != "promoting"
-                            or row["project_id"] != intake.project_id
-                            or row["commit_sha"] != intake.commit_sha
-                            or row["kind"] != intake.kind
-                            or row["base_commit_sha"] != intake.base_commit_sha
-                            or row["quarantine_path"] != str(intake.quarantine_path)):
-                        raise StateConflict("custody intake is no longer active")
-                    if _commit_released(conn, intake.project_id, intake.commit_sha):
-                        raise StateConflict(_released_message(intake.commit_sha))
-                    if intake.kind == "delta":
-                        base_row = conn.execute(
-                            "SELECT 1 FROM state_git_custody WHERE project_id=? AND "
-                            "commit_sha=? AND state='present'",
-                            (intake.project_id, intake.base_commit_sha)).fetchone()
-                        if base_row is None:
-                            raise StateConflict(
-                                "delta base is no longer a present same-project commit")
-                    digest = intake.closure_sha256
-                    artifact = conn.execute(
-                        "SELECT tree_sha, bundle_sha256 FROM state_git_artifacts "
-                        "WHERE commit_sha=?", (intake.commit_sha,)).fetchone()
-                    artifact_created = False
-                    if artifact is not None:
-                        if artifact["tree_sha"] != intake.tree_sha:
-                            raise StateConflict(
-                                "retained artifact tree conflicts with the delivered commit")
-                        # Preserve a legacy/migrated row's recorded historical
-                        # bundle digest; never rewrite the immutable artifact row.
-                        artifact_bundle_digest = artifact["bundle_sha256"]
-                        if (not isinstance(artifact_bundle_digest, str)
-                                or not _DIGEST_RE.fullmatch(artifact_bundle_digest)):
-                            raise StateConflict(
-                                "retained artifact bundle digest is malformed")
-                    else:
-                        artifact_bundle_digest = digest
-                        # Plain INSERT only; insert-once rows carry empty inline
-                        # bytes, the typed closure ref and the closure digest.
-                        conn.execute(
-                            "INSERT INTO state_git_artifacts(commit_sha,tree_sha,"
-                            "bundle_sha256,retained_ref,bundle_bytes,created_at) "
-                            "VALUES(?,?,?,?,?,?)",
-                            (intake.commit_sha, intake.tree_sha, digest,
-                             typed_closure_ref, b"", now()))
-                        artifact_created = True
-                    existing = conn.execute(
-                        "SELECT * FROM state_git_custody WHERE project_id=? AND "
-                        "commit_sha=?", (intake.project_id, intake.commit_sha)).fetchone()
-                    custody_created = False
-                    if existing is not None:
-                        if existing["state"] == "released":
-                            raise StateConflict(_released_message(intake.commit_sha))
-                        if existing["tree_sha"] != intake.tree_sha:
-                            raise StateConflict(
-                                "existing custody row has a conflicting tree")
-                        if existing["closure_sha256"] != digest:
-                            raise StateConflict(
-                                "existing custody row has a conflicting closure digest")
-                        stored_bundle_digest = existing["bundle_sha256"]
-                    else:
-                        base_value = intake.base_commit_sha if intake.kind == "delta" else None
-                        stored_bundle_digest = artifact_bundle_digest
-                        conn.execute(
-                            "INSERT INTO state_git_custody(project_id,commit_sha,"
-                            "tree_sha,bundle_sha256,closure_sha256,intake_kind,"
-                            "base_commit_sha,ref_name,state,created_at,released_at) "
-                            "VALUES(?,?,?,?,?,?,?,?,'present',?,NULL)",
-                            (intake.project_id, intake.commit_sha, intake.tree_sha,
-                             stored_bundle_digest, digest, intake.kind, base_value,
-                             ref_name, now()))
-                        custody_created = True
-                    project = conn.execute(
-                        "SELECT repo_key FROM state_git_projects WHERE project_id=?",
-                        (intake.project_id,)).fetchone()
-                    expected_key = expected_repo_key
-                    project_created = False
-                    if project is None:
-                        conn.execute(
-                            "INSERT INTO state_git_projects(project_id,repo_key,created_at) "
-                            "VALUES(?,?,?)", (intake.project_id, expected_key, now()))
-                        project_created = True
-                    elif project["repo_key"] != expected_key:
-                        raise StateConflict(
-                            "project custody repository mapping conflicts")
-                    updated = conn.execute(
-                        "UPDATE state_git_custody_intake SET state='committed', "
-                        "updated_at=? WHERE intake_id=? AND state='promoting'",
-                        (now(), intake.intake_id))
-                    if updated.rowcount != 1:
-                        raise StateConflict("custody intake is no longer active")
-                    if finalize is not None:
-                        finalize(conn, {
-                            "intake_id": intake.intake_id,
-                            "project_id": intake.project_id,
-                            "commit_sha": intake.commit_sha,
-                            "tree_sha": intake.tree_sha,
-                            "bundle_sha256": stored_bundle_digest,
-                            "closure_sha256": digest,
-                            "closure_ref": typed_closure_ref,
-                            "ref_name": ref_name,
-                            "artifact_created": artifact_created,
-                            "custody_created": custody_created,
-                            "project_created": project_created,
-                            "ref_created": ref_created,
-                        })
-            finally:
-                final_write_seconds = time.monotonic() - write_start
-            committed = True
-            result = {
-                "intake_id": intake.intake_id,
-                "project_id": intake.project_id,
-                "commit_sha": intake.commit_sha,
-                "tree_sha": intake.tree_sha,
-                "closure_sha256": digest,
-                "bundle_sha256": stored_bundle_digest,
-                "retained_ref": typed_closure_ref,
-                "ref_name": ref_name,
-                "kind": intake.kind,
-                "base_commit_sha": intake.base_commit_sha,
-                "artifact_created": artifact_created,
-                "custody_created": custody_created,
-                "project_created": project_created,
-                "ref_created": ref_created,
-                "missing_objects_packed": len(missing_oids),
-                "final_write_seconds": final_write_seconds,
-            }
+        if needs_content_verify_after_exclusive:
+            # Whole-closure content verification outside the exclusive lock.
+            with custody.shared_repo_lock(repo_path):
+                repo = custody.verified_project_repo(intake.project_id, intake.root)
+                _verify_closure_contents(repo, closure)
+            with custody.exclusive_repo_lock(repo_path):
+                repo = custody.verified_project_repo(intake.project_id, intake.root)
+                _assert_intake_live(intake)
+                _read_promotion_preconditions(intake, repo)
+                _verify_promoted_closure(repo, intake)
+                result = _commit_promotion_locked(
+                    intake, repo,
+                    expected_ref_name=expected_ref_name,
+                    typed_closure_ref=typed_closure_ref,
+                    expected_repo_key=expected_repo_key,
+                    missing_oids=missing_oids, finalize=finalize)
+                committed = True
+
         cleanup_errors: list[str] = []
         try:
             cleanup_errors = list(_cleanup_committed_intake(intake) or [])
@@ -2025,7 +2253,7 @@ def _delete_pin_refs_locked(repo: Path, pin_rows: list[dict]) -> list[str]:
     return removed
 
 
-def recover_intake(store, intake_id: str, *, root=None, free_floor=None) -> dict:
+def recover_intake(store, intake_id: str, *, root=None) -> dict:
     """Recover one dead intake under its quarantine flock and repo exclusive lock."""
     _require_enabled("custody intake recovery")
     qdir = quarantine_dir(intake_id, root)
@@ -2177,15 +2405,34 @@ def _sweep_error_outcome(intake_id: str, exc: BaseException) -> dict:
     }
 
 
-def sweep_intakes(store, *, project_id: str | None = None, root=None,
-                  free_floor=None) -> list[dict]:
+def _orphan_skipped_outcome(name: str) -> dict:
+    return {
+        "intake_id": name, "action": "live_skipped_orphan",
+        "lock_acquired": False, "quarantine_removed": False,
+        "pin_refs_removed": [], "ref": "untouched", "intake_state": None,
+    }
+
+
+def _orphan_removed_outcome(name: str, removed: bool, lock_fd) -> dict:
+    return {
+        "intake_id": name, "action": "orphan_removed",
+        "lock_acquired": lock_fd is not None,
+        "quarantine_removed": removed,
+        "pin_refs_removed": [], "ref": "untouched", "intake_state": None,
+    }
+
+
+def sweep_intakes(store, *, project_id: str | None = None, root=None) -> list[dict]:
     """Recover every dead intake and clean dead orphan quarantine directories.
 
     A live intake whose quarantine flock is held by another process is left
     untouched (quarantine, pin and row all intact). Missing lock/dir is dead
-    and its cleanup is retried idempotently. Per-intake and per-orphan-entry
-    exceptions are isolated into error outcomes and never block remaining
-    intakes or projects.
+    and its cleanup is retried idempotently. Temp-named staging directories are
+    only cleaned while holding the root staging lock exclusively, so a live
+    admission between temp-directory creation and publishing is never touched;
+    a temp directory that cannot be locked is skipped. Per-intake and
+    per-orphan-entry exceptions are isolated into error outcomes and never
+    block remaining intakes or projects.
     """
     _require_enabled("custody intake sweep")
     if project_id is not None:
@@ -2204,8 +2451,7 @@ def sweep_intakes(store, *, project_id: str | None = None, root=None,
     for row in rows:
         intake_id = row["intake_id"]
         try:
-            outcomes.append(recover_intake(
-                store, intake_id, root=root, free_floor=free_floor))
+            outcomes.append(recover_intake(store, intake_id, root=root))
         except Exception as exc:
             outcomes.append(_sweep_error_outcome(intake_id, exc))
     if project_id is None:
@@ -2224,26 +2470,43 @@ def sweep_intakes(store, *, project_id: str | None = None, root=None,
                     st = os.lstat(entry)
                     if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
                         continue
+                    if _is_temp_quarantine_name(name):
+                        with _quarantine_staging_lock(
+                                qroot.parent, exclusive=True, blocking=False) as stage_fd:
+                            if stage_fd is None:
+                                outcomes.append(_orphan_skipped_outcome(name))
+                                continue
+                            try:
+                                st2 = os.lstat(entry)
+                            except FileNotFoundError:
+                                continue
+                            if (not stat.S_ISDIR(st2.st_mode)
+                                    or stat.S_ISLNK(st2.st_mode)):
+                                continue
+                            lock_path = entry / INTAKE_LOCK_FILENAME
+                            if os.path.lexists(lock_path):
+                                lock_fd, acquired = _lock_existing_lock_file(entry)
+                            else:
+                                acquired = True
+                            if not acquired:
+                                outcomes.append(_orphan_skipped_outcome(name))
+                                continue
+                            removed = _remove_quarantine_dir(entry)
+                            outcomes.append(_orphan_removed_outcome(
+                                name, removed, lock_fd))
+                            continue
                     if _is_tombstone_name(name):
                         lock_fd, acquired = _lock_existing_lock_file(entry)
                     else:
                         qdir = quarantine_dir(name, root)
                         lock_fd, acquired = _lock_existing_lock_file(qdir)
                     if not acquired:
-                        outcomes.append({
-                            "intake_id": name, "action": "live_skipped_orphan",
-                            "lock_acquired": False, "quarantine_removed": False,
-                            "pin_refs_removed": [], "ref": "untouched",
-                            "intake_state": None})
+                        outcomes.append(_orphan_skipped_outcome(name))
                         continue
                     if _is_tombstone_name(name):
                         removed = _remove_quarantine_dir(entry)
-                        outcomes.append({
-                            "intake_id": name, "action": "orphan_removed",
-                            "lock_acquired": lock_fd is not None,
-                            "quarantine_removed": removed,
-                            "pin_refs_removed": [], "ref": "untouched",
-                            "intake_state": None})
+                        outcomes.append(_orphan_removed_outcome(
+                            name, removed, lock_fd))
                         continue
                     with store.transaction() as conn:
                         exists = conn.execute(
@@ -2258,12 +2521,8 @@ def sweep_intakes(store, *, project_id: str | None = None, root=None,
                             "intake_state": None})
                         continue
                     removed = _remove_quarantine_dir(qdir)
-                    outcomes.append({
-                        "intake_id": name, "action": "orphan_removed",
-                        "lock_acquired": lock_fd is not None,
-                        "quarantine_removed": removed,
-                        "pin_refs_removed": [], "ref": "untouched",
-                        "intake_state": None})
+                    outcomes.append(_orphan_removed_outcome(
+                        name, removed, lock_fd))
                 except FileNotFoundError:
                     continue
                 except Exception as exc:
@@ -2279,5 +2538,3 @@ def sweep_intakes(store, *, project_id: str | None = None, root=None,
                         except OSError:
                             pass
     return outcomes
-
-sweep_dead_intakes = sweep_intakes

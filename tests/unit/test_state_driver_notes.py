@@ -178,6 +178,15 @@ def test_search_compares_time_instants_and_unicode_casefold(services, monkeypatc
         "aitelier", "", created_before="2026-09-12T12:00:00.000001Z")["entries"]] == [1]
 
 
+def test_redact_masks_dashed_provider_keys_and_leaves_prose():
+    from core.state_driver_notes import _redact
+    for key in ("sk-" + "a1B2" * 8, "sk-proj-" + "a1_B2-" * 6, "sk-ant-api03-" + "Zz9" * 10 + "-"):
+        assert _redact(f"Incorrect API key provided: {key}, see docs") == (
+            "Incorrect API key provided: [REDACTED], see docs")
+    prose = "the risk-assessment-of-the-long-task and a task-with-a-long-name-here"
+    assert _redact(prose) == prose
+
+
 def test_search_redacts_slack_tokens_and_identity_metadata(services):
     service, _ = services
     secret_actor = "sk_abcdefghijklmnop1234"

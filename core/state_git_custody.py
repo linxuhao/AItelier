@@ -48,8 +48,10 @@ __all__ = [
     "repo_lock_path", "repo_lock",
     "shared_repo_lock", "exclusive_repo_lock",
     "CUSTODY_REF_PREFIX", "PIN_REF_PREFIX", "custody_ref", "pin_ref",
+    "ZERO_SHA", "ref_value", "ensure_ref", "delete_ref_if_present",
     "CLOSURE_MANIFEST_PREFIX", "CLOSURE_REF_PREFIX",
-    "closure_manifest", "closure_digest", "closure_ref", "parse_closure_ref",
+    "closure_manifest", "closure_objects", "closure_digest", "closure_ref",
+    "parse_closure_ref",
 ]
 
 FEATURE_ENV = "AITELIER_STATE_GIT_CUSTODY"
@@ -72,6 +74,7 @@ _COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _REPO_KEY_RE = re.compile(r"p-[0-9a-f]{64}\Z")
 _PIN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+ZERO_SHA = "0" * 40
 
 # Exact repository configuration required by design section 2.1. core.hooksPath
 # is added per repository (it names that repository's own empty directory).
@@ -260,13 +263,24 @@ def _verify_project_repo(repo: Path, hooks: Path | None = None,
         raise StateConflict("platform Git custody repository must not contain replace refs")
     # A replace ref can also live packed in packed-refs; show-ref lists loose
     # and packed refs alike and the closed profile ignores replace refs anyway.
+    # A present commit whose objects were lost/corrupted may still have its
+    # custody ref (dangling): show-ref fails on that, so fall back to
+    # for-each-ref (closed env) which enumerates ref names without resolving
+    # their objects. A genuinely damaged repository fails both.
     refs = _closed(root, "show-ref")
-    if refs.returncode != 0 and not (refs.returncode == 1 and not refs.stdout.strip()
-                                     and not refs.stderr.strip()):
-        raise StateConflict("platform Git custody repository ref listing failed: "
-                            + (refs.stderr or refs.stdout or "").strip()[:300])
-    for line in refs.stdout.splitlines():
-        name = line.partition(" ")[2].strip()
+    ref_names = []
+    if refs.returncode == 0:
+        ref_names = [line.partition(" ")[2].strip()
+                     for line in refs.stdout.splitlines()]
+    elif refs.returncode == 1 and not refs.stdout.strip() and not refs.stderr.strip():
+        ref_names = []
+    else:
+        fallback = _raw_git([*_git_repo(root, "for-each-ref", "--format=%(refname)")])
+        if fallback.returncode != 0:
+            raise StateConflict("platform Git custody repository ref listing failed: "
+                                + (fallback.stderr or fallback.stdout or "").strip()[:300])
+        ref_names = [line.strip() for line in fallback.stdout.splitlines() if line.strip()]
+    for name in ref_names:
         if name.startswith("refs/replace/"):
             raise StateConflict("platform Git custody repository must not contain replace refs")
     if _checked(_closed(root, "rev-parse", "--is-bare-repository"),
@@ -291,6 +305,39 @@ def _verify_project_repo(repo: Path, hooks: Path | None = None,
         raise StateConflict("platform Git custody repository core.bare is not true")
     if _config_values(root, "core.repositoryformatversion") not in (["0"], ["1"]):
         raise StateConflict("platform Git custody repository format version is not supported")
+
+
+def _fsync_fd(path: Path, *, directory: bool) -> None:
+    """fsync one private file or directory without following its final name."""
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if directory:
+        flags |= getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise StateConflict(
+            f"platform Git custody durability target is unavailable: {type(exc).__name__}") from exc
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        raise StateConflict(
+            f"platform Git custody durability sync failed: {type(exc).__name__}") from exc
+    finally:
+        os.close(fd)
+
+
+def _fsync_tree(root: Path) -> None:
+    """Persist every regular file and directory in a freshly built repository."""
+    for current, _dirs, files in os.walk(root, topdown=False, followlinks=False):
+        directory = Path(current)
+        for name in files:
+            entry = directory / name
+            st = os.lstat(entry)
+            if stat.S_ISREG(st.st_mode):
+                _fsync_fd(entry, directory=False)
+            elif stat.S_ISLNK(st.st_mode):
+                continue
+        _fsync_fd(directory, directory=True)
 
 
 def _init_bare_repo(repo: Path) -> None:
@@ -388,8 +435,15 @@ def init_project_repo(project_id: str, root=None) -> Path:
         try:
             _private_directory(temp_repo, label="temporary project repository")
             _build_project_repo(temp_repo, repo)
+            # Power-loss ordering: every file and directory of the built
+            # repository is durable BEFORE its name appears in the custody root,
+            # and the custody root directory entry is durable after the rename.
+            # A crash can then never leave a formal path with an empty config or
+            # HEAD that verification would permanently refuse as corrupt.
+            _fsync_tree(temp_repo)
             try:
                 os.rename(temp_repo, repo)
+                _fsync_fd(base, directory=True)
             except OSError as exc:
                 if not os.path.lexists(repo):
                     raise StateConflict(
@@ -491,6 +545,81 @@ def pin_ref(pin_id: str, base_commit_sha: str) -> str:
             or ".." in pin_id):
         raise StateConflict("pin id must be one safe ref path component")
     return PIN_REF_PREFIX + pin_id + "/" + _commit_sha(base_commit_sha, "pin base commit")
+
+
+def ref_value(repo, ref: str) -> str | None:
+    """Resolve one ref to its exact object id, or None when the ref is absent.
+
+    Reads the ref namespace with ``for-each-ref`` under the closed environment
+    so a ref whose target object was lost (a present commit awaiting repair)
+    can still be resolved to its recorded object id. An unreadable repository
+    or malformed ref fails closed.
+    """
+    if not isinstance(ref, str) or not ref.startswith("refs/"):
+        raise StateConflict("platform Git custody ref name is malformed")
+    result = _raw_git([*_git_repo(repo, "for-each-ref", "--format=%(objectname) %(refname)")])
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        tail = detail[-1][:300] if detail else f"exit {result.returncode}"
+        raise StateConflict(f"platform Git custody ref lookup failed: {tail}")
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        target, sep, name = line.partition(" ")
+        if not sep:
+            raise StateConflict("platform Git custody ref listing is malformed")
+        if name.strip() != ref:
+            continue
+        target = target.strip()
+        if not _COMMIT_RE.fullmatch(target):
+            raise StateConflict("platform Git custody ref target is malformed")
+        return target
+    return None
+
+
+def ensure_ref(repo, ref: str, target: str) -> bool:
+    """Create ``ref`` at ``target`` idempotently; refuse a different target.
+
+    Returns True when the ref was created by this call and False when it already
+    pointed at exactly ``target``. A ref pointing anywhere else is a conflict and
+    is never overwritten.
+    """
+    target = _commit_sha(target, "ref target")
+    current = ref_value(repo, ref)
+    if current == target:
+        return False
+    if current is not None:
+        raise StateConflict(
+            f"platform Git custody ref {ref} already points to a different commit")
+    result = _closed(repo, "update-ref", ref, target, ZERO_SHA)
+    if result.returncode != 0:
+        raise StateConflict(
+            "platform Git custody ref creation failed: "
+            + (result.stderr or result.stdout or "").strip()[:300])
+    return True
+
+
+def delete_ref_if_present(repo, ref: str, *, expected_target: str | None = None) -> bool:
+    """Delete ``ref`` when absent-safe; refuse to delete an unexpected target.
+
+    With ``expected_target`` the delete is a compare-and-swap against that exact
+    object id: a ref pointing elsewhere is left untouched and False is returned.
+    """
+    if expected_target is not None:
+        expected_target = _commit_sha(expected_target, "expected ref target")
+    current = ref_value(repo, ref)
+    if current is None:
+        return False
+    if expected_target is not None and current != expected_target:
+        return False
+    result = _closed(repo, "update-ref", "-d", ref, current)
+    if result.returncode != 0:
+        if ref_value(repo, ref) is None:
+            return False
+        raise StateConflict(
+            "platform Git custody ref deletion failed: "
+            + (result.stderr or result.stdout or "").strip()[:300])
+    return True
 
 
 # ----------------------------------------------------------- closure digest
@@ -624,6 +753,11 @@ def _closure_objects(repo, commit: str) -> dict[str, tuple[str, int]]:
         if not entries:
             raise StateConflict("platform Git custody closure has no objects")
         return entries
+
+
+def closure_objects(repo, commit: str) -> dict[str, tuple[str, int]]:
+    """The reachable commit/tree/blob closure of ``commit`` in ``repo``."""
+    return _closure_objects(repo, _commit_sha(commit, "closure commit"))
 
 
 def closure_digest(repo, commit: str) -> str:

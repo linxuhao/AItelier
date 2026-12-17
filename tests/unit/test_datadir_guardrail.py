@@ -17,10 +17,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # Server-side code that must resolve paths via core.datadir only.
 SCANNED_DIRS = ["core", "api", "aitelier", "models", "web_api"]
 
-# The one module allowed to know where the data dir lives — plus
-# asset_registry, whose ~/.local/share/aitelier_tools is the SYSTEM tools
-# registry, deliberately outside the per-deployment data dir.
-ALLOWED = {"core/datadir.py", "core/asset_registry.py"}
+# The one module allowed to know where the data dir lives.
+ALLOWED = {"core/datadir.py"}
 
 # Dangerous primitives: reaching for the user's home from server code.
 _HOME_PATTERN = re.compile(r"Path\.home\(\)|expanduser\(\s*['\"]~")

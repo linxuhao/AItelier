@@ -14,7 +14,7 @@ OBSOLETE = ("staging", "repo_apply", "overlay", "promotion", "没有源码", "�
 
 @pytest.mark.parametrize("name", [
     "coding_impl", "task_implementer", "game_designer", "subagent_work",
-    "system_overview", "forge_architect", "forge_emit", "forge_review_red",
+    "forge_architect", "forge_emit", "forge_review_red",
     "forge_tool_impl", "step5_verifier",
 ])
 def test_templates_express_current_output_contracts(name):

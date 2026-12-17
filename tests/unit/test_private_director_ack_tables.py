@@ -71,6 +71,12 @@ CONNECTION_PRIVATE={'state_steward_connections','state_steward_connection_tools'
 # Step 24.2b: the dashboard's conversation uploads (which user uploaded which file into which
 # project, and where the hosts stored it) are PRIVATE, with their own canary.
 UPLOAD_PRIVATE={'state_conversation_uploads'}
+# Per-project platform Git custody (design/state_platform_git_custody.md section 2.2):
+# the project-to-repo mapping, custody/intake/pin/migration rows, the append-only
+# release ledger and GC/fsck accounting are PRIVATE, each with its own canary.
+CUSTODY_PRIVATE={'state_git_projects','state_git_custody','state_git_custody_intake',
+                 'state_git_custody_pins','state_git_custody_migration',
+                 'state_git_custody_releases','state_git_gc_runs','state_git_fsck_runs'}
 BASE='f367c46f2cd29d4d3306aa6ca540bf8c54ebbeb9'
 # Both history rows replay a pre-policy source out of the git object store, so
 # they need a checkout WITH history, not a docker daemon.
@@ -104,11 +110,11 @@ def old_sets():
            "worktree mounted without the shared repository has no objects)")
 def test_policy_adds_only_two_private_ack_tables_and_preserves_public_set():
     old=old_sets()
-    assert set(PRIVATE_STATE_TABLES)-old['PRIVATE_STATE_TABLES']==TABLES|P3_PRIVATE|BUNDLE_STORE_PRIVATE|CONTEXT_PROTECTION_PRIVATE|STEWARD_PRIVATE|STEWARD_SCHEDULE_PRIVATE|CHANNEL_PRIVATE|GROUP_PRIVATE|LIST_PRIVATE|CONNECTION_PRIVATE|UPLOAD_PRIVATE
+    assert set(PRIVATE_STATE_TABLES)-old['PRIVATE_STATE_TABLES']==TABLES|P3_PRIVATE|BUNDLE_STORE_PRIVATE|CONTEXT_PROTECTION_PRIVATE|STEWARD_PRIVATE|STEWARD_SCHEDULE_PRIVATE|CHANNEL_PRIVATE|GROUP_PRIVATE|LIST_PRIVATE|CONNECTION_PRIVATE|UPLOAD_PRIVATE|CUSTODY_PRIVATE
     assert not old['PRIVATE_STATE_TABLES']-set(PRIVATE_STATE_TABLES)
     assert set(PUBLIC_STATE_TABLES)-old['PUBLIC_STATE_TABLES']==P3_PUBLIC|ARCHIVE_PUBLIC
     assert not old['PUBLIC_STATE_TABLES']-set(PUBLIC_STATE_TABLES)
-    assert not (TABLES|P3_PRIVATE|BUNDLE_STORE_PRIVATE|CONTEXT_PROTECTION_PRIVATE|STEWARD_PRIVATE|STEWARD_SCHEDULE_PRIVATE|CHANNEL_PRIVATE|GROUP_PRIVATE|LIST_PRIVATE|CONNECTION_PRIVATE|UPLOAD_PRIVATE) & set(PUBLIC_STATE_TABLES)
+    assert not (TABLES|P3_PRIVATE|BUNDLE_STORE_PRIVATE|CONTEXT_PROTECTION_PRIVATE|STEWARD_PRIVATE|STEWARD_SCHEDULE_PRIVATE|CHANNEL_PRIVATE|GROUP_PRIVATE|LIST_PRIVATE|CONNECTION_PRIVATE|UPLOAD_PRIVATE|CUSTODY_PRIVATE) & set(PUBLIC_STATE_TABLES)
 
 def stored_director_event(service,project_id,event_type,delivery_id):
     """The one stored state_events row of this type for this delivery, payload decoded."""

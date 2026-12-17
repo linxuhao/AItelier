@@ -45,6 +45,10 @@ CREATE TABLE IF NOT EXISTS state_history_links (
     FOREIGN KEY(project_id,node_key) REFERENCES state_nodes(project_id,node_key)
 );
 CREATE INDEX IF NOT EXISTS state_history_by_run ON state_history_links(kind,ref);
+-- The release rule asks per artifact whether a protected link names its commit,
+-- either through artifact_ref or through (kind='commit', ref); state_history_by_run
+-- covers the latter and this index covers the former without scanning the table.
+CREATE INDEX IF NOT EXISTS state_history_links_artifact_ref ON state_history_links(artifact_ref,protection);
 -- A correction changes only scheduling protection, never the original history.
 CREATE TABLE IF NOT EXISTS state_context_run_protection_retirements (
     project_id TEXT NOT NULL, reference_id TEXT NOT NULL, node_key TEXT NOT NULL,

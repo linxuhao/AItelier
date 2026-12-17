@@ -47,9 +47,12 @@ unbounded selection; the summary's ``rule`` carries the window the pass actually
 ran under (``no-live-consumer@2/retention=30d``, or ``...=unbounded`` for 0).
 
 Space: a delete moves bytes into free pages; SQLite cannot return them to the
-filesystem while ``PRAGMA auto_vacuum`` is 0, and ``secure_delete`` is 0, so a
-released payload is NOT zeroed. The file only shrinks after an offline
-compaction, exactly as ``tools/migrate_bundle_store.py`` documents:
+filesystem while ``PRAGMA auto_vacuum`` is 0, and the release forces
+``PRAGMA secure_delete=OFF`` for its DELETE on the connection it uses (some
+SQLite builds compile with ``SQLITE_SECURE_DELETE`` and default it to 1), so a
+released payload is NOT zeroed. The caller's pragma value is restored when the
+release returns. The file only shrinks after an offline compaction, exactly as
+``tools/migrate_bundle_store.py`` documents:
 
     1. python tools/release_bundle_store.py DB            (projection; writes nothing)
     2. stop the server and everything else that opens DB
@@ -84,6 +87,18 @@ one batch instead of the whole pass. That is why the daily unit runs
 not a throttle - re-measure the batch hold against the 10 s budget before
 removing it or raising ``--batch-size``.
 
+Two terms that made that hold scale with the database were fixed on 2026-12-17:
+each correlated consumer lookup of the release rule is now an index search
+(created by normal State/host schema initialization, including on existing
+databases), and ``release_bundles`` forces ``PRAGMA secure_delete=OFF`` for its
+DELETE even on SQLite builds whose default is 1. Measured in the throwaway
+container on the 4,000-artifact fixture in
+``tests/integration/test_bundle_release_hold_bounds.py``: ``release_plan``
+0.0086 s cold / 0.0080 s warm (was 0.405 / 0.407 s before the indexes), and a
+384 MiB release transaction 0.33 s (was 5.22 s with ``secure_delete=1``).
+``--pause-seconds`` and ``--batch-size`` still bound a live database; re-measure
+against the live store before removing the pause or raising the batch size.
+
 Cost, measured on this host 2026-11-26 (2,109 rows, an 18.4 GB database): one
 batch's ``release_plan`` is the expensive term at a few seconds warm (3.1 s,
 measured twice), the whole two-batch projection measured 24.46 s at 13:26Z and
@@ -93,9 +108,11 @@ record header, not the payload). Counts and times both grow with the store, so
 re-project before quoting any of these. Re-measured 2026-12-09 (2,700 rows, an
 86.6 GB database, ``--retention-days 30``): the ten-batch projection of 1,215
 rows / 10,012,470,260 payload bytes ran 81.8 s end to end, i.e. ~8 s per batch,
-and the rule's own selection alone 4.7-6.7 s. ``--batch-size`` and
-``--max-payload-mib`` bound one transaction's work; the WAL is truncated after
-each batch.
+and the rule's own selection alone 4.7-6.7 s. Re-measured 2026-12-17 after the
+release-rule indexes and forced ``secure_delete=OFF`` on a scratch 4,000-row
+fixture: selection ~8 ms, 384 MiB release transaction 0.33 s. ``--batch-size``
+and ``--max-payload-mib`` bound one transaction's work; the WAL is truncated
+after each batch.
 """
 from __future__ import annotations
 
@@ -123,6 +140,9 @@ def _connect(path, readonly):
                                isolation_level=None)
     else:
         conn = sqlite3.connect(path, isolation_level=None)
+        # Match the documented contract on every SQLite build; release_bundles
+        # also forces this for its own DELETE and restores the caller's value.
+        conn.execute("PRAGMA secure_delete=OFF")
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys=ON")

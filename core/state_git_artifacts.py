@@ -243,6 +243,9 @@ def git_custody(retained_ref):
         if match is None:
             raise StateConflict("malformed state-db custody reference")
         return "state_db_fullpack", None, match.group(1)
+    if isinstance(retained_ref, str) and retained_ref.startswith("state-git:"):
+        from core import state_git_custody as custody
+        return "platform_git_repo", None, custody.parse_closure_ref(retained_ref)
     if isinstance(retained_ref, str) and os.path.isabs(retained_ref):
         return "legacy_db_plus_cas_path", retained_ref, None
     return "unrecognized", None, None
@@ -817,6 +820,9 @@ RELEASE_RULE = "no-live-consumer@2"
 # somebody forgot must fall back to keeping them rather than to the ruling.
 RETENTION_DAYS = 30
 RELEASE_TABLE = "state_git_bundle_releases"
+CUSTODY_RELEASE_TABLE = "state_git_custody_releases"
+CUSTODY_RELEASE_COLUMNS = ("bundle_sha256", "commit_sha", "tree_sha", "released_at", "actor", "rule")
+CUSTODY_RELEASE_PUBLIC_COLUMNS = ("bundle_sha256", "commit_sha", "released_at", "rule")
 CUSTODY_VIEW = "state_git_bundle_custody"
 
 
@@ -950,29 +956,53 @@ def _prepare_release_connection(conn) -> None:
             conn.execute(f"CREATE TEMP VIEW {table} AS SELECT {empty} WHERE 0")
 
 
+def _release_from(conn, table, columns, digest):
+    """Read one ledger row; returns (row_or_None, table_was_readable)."""
+    try:
+        row = conn.execute(
+            f"SELECT {','.join(columns)} FROM {table} WHERE bundle_sha256=?",
+            (digest,)).fetchone()
+    except sqlite3.Error:
+        return None, False
+    if row is None:
+        return None, True
+    if isinstance(row, sqlite3.Row):
+        return dict(row), True
+    return dict(zip(columns, tuple(row), strict=True)), True
+
+
 def bundle_release(conn, digest, *, disclose_actor=True):
     """The append-only release record for ``digest``, or None. Never reads a byte.
 
-    A database that predates the release ledger has no such table; that is "no
-    release was ever recorded", which is what None means here.
+    Reads BOTH release ledgers (the old ``state_git_bundle_releases`` and the
+    per-project platform custody ``state_git_custody_releases``) through one
+    lookup. A database that predates a ledger has no such table; that is "no
+    release was ever recorded there", which is what None means here.
 
-    ``disclose_actor=False`` reads only the columns a public read of an opened
-    project's attempt may answer (``RELEASE_PUBLIC_COLUMNS``): the ledger stays
-    private, and ``core.state_privacy`` projects exactly those columns. The
-    remaining columns - the actor, the codec and the size/counter accounting -
-    are refused on such a connection, so this is the one reader both trust
+    ``disclose_actor=False`` reads only the four public columns
+    (``bundle_sha256``, ``commit_sha``, ``released_at``, ``rule``): the ledger
+    stays private, and ``core.state_privacy`` projects exactly those columns.
+    The remaining columns - the actor, tree id and size/counter accounting - are
+    refused on untrusted connections, so this is the one reader both trust
     levels use instead of a second, quietly different query."""
-    columns = RELEASE_COLUMNS if disclose_actor else RELEASE_PUBLIC_COLUMNS
-    try:
-        row = conn.execute(f"SELECT {','.join(columns)} FROM {RELEASE_TABLE} WHERE bundle_sha256=?",
-                           (digest,)).fetchone()
-    except sqlite3.Error:
-        return None
-    if row is None:
-        return None
-    if isinstance(row, sqlite3.Row):
-        return dict(row)
-    return dict(zip(columns, tuple(row), strict=True))
+    old_columns = RELEASE_COLUMNS if disclose_actor else RELEASE_PUBLIC_COLUMNS
+    old_row, _ = _release_from(conn, RELEASE_TABLE, old_columns, digest)
+    if old_row is not None:
+        return old_row
+    if disclose_actor:
+        new_row, _ = _release_from(conn, CUSTODY_RELEASE_TABLE, CUSTODY_RELEASE_COLUMNS, digest)
+        return new_row
+    # A public read of the new ledger uses the four-column projection, which
+    # core.state_privacy exposes on its own temp name so the ledger table stays
+    # refused by its own name on untrusted connections. An unarmed/trusted
+    # connection has no such temp table and reads the public columns directly.
+    from core.state_privacy import CUSTODY_RELEASE_PUBLIC_PROJECTION
+    projected, available = _release_from(conn, CUSTODY_RELEASE_PUBLIC_PROJECTION,
+                                         CUSTODY_RELEASE_PUBLIC_COLUMNS, digest)
+    if projected is not None or available:
+        return projected
+    new_row, _ = _release_from(conn, CUSTODY_RELEASE_TABLE, CUSTODY_RELEASE_PUBLIC_COLUMNS, digest)
+    return new_row
 
 
 def _released_refusal(digest, release):

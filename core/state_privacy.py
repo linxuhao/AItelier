@@ -403,6 +403,19 @@ PROJECTIONS = {
 NOTEBOOK_TABLES = ("state_driver_notes", "state_driver_note_revisions",
                    "state_driver_note_entries")
 
+# The per-project platform custody release ledger stays a private table refused
+# by its own name on untrusted connections (all new custody/intake/pin/
+# maintenance tables have no public projection there). Artifact release lookup
+# nevertheless has to read BOTH ledgers for an opened project's attempt, and
+# design section 2.2/5.1 exposes exactly four public release columns
+# (bundle_sha256, commit_sha, released_at, rule) - never the actor or tree id.
+# That four-column projection lives on its own temp name, so
+# `state_git_custody_releases` itself remains refused by direct name.
+CUSTODY_RELEASE_PUBLIC_PROJECTION = "state_git_custody_releases_public"
+CUSTODY_RELEASE_PUBLIC_COLUMNS = frozenset({
+    "bundle_sha256", "commit_sha", "released_at", "rule",
+})
+
 # sqlite's own schema tables and the pure JSON table-valued functions.
 _SCHEMA_TABLES = frozenset({"sqlite_master", "sqlite_schema"})
 _PURE_FUNCTIONS = frozenset({"json_each", "json_tree"})
@@ -425,6 +438,14 @@ def _arm(connection, notebook):
         if table in present:
             connection.execute(f"CREATE TEMP TABLE {table} AS {select}")
             readable[table] = columns
+    if "state_git_custody_releases" in present:
+        connection.execute(
+            f"CREATE TEMP TABLE {CUSTODY_RELEASE_PUBLIC_PROJECTION} AS "
+            "SELECT bundle_sha256, commit_sha, released_at, rule "
+            "FROM main.state_git_custody_releases "
+            "WHERE commit_sha IN (SELECT artifact_ref FROM main.state_attempts "
+            f"WHERE project_id IN ({_OPENED}))")
+        readable[CUSTODY_RELEASE_PUBLIC_PROJECTION] = CUSTODY_RELEASE_PUBLIC_COLUMNS
     if notebook is not None:
         opened = connection.execute(
             "SELECT 1 FROM main.state_project_access WHERE project_id=? "

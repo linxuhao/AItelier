@@ -680,13 +680,25 @@ class StateService:
                                    candidate_only=False):
         """Refuse an unavailable exact candidate before ownership or launch writes."""
         from core.state_git_artifacts import materialize_candidate
+        from core.state_git_custody_reads import materialize_project_base
         from core.run_isolation import validate_base_sha
         validate_base_sha(base_sha)
         try:
             source = self._source(project_id)
-            identity = materialize_candidate(self.store, base_sha, source)
+            # Reader 2: the project's present platform custody row wins; a
+            # foreign/unassigned custody commit is refused uniformly, and only
+            # a commit with no custody row anywhere falls back to the legacy
+            # old-store/source path.
+            identity = materialize_project_base(self.store, project_id, base_sha, source)
+            if identity is None:
+                identity = materialize_candidate(self.store, base_sha, source)
             if identity is None and not candidate_only:
-                actual = self._git(source, "rev-parse", "--verify", base_sha + "^{commit}") if source else None
+                actual = None
+                if source:
+                    try:
+                        actual = self._git(source, "rev-parse", "--verify", base_sha + "^{commit}")
+                    except StateConflict:
+                        actual = None
                 if actual != base_sha:
                     raise StateConflict(f"expected Git artifact {base_sha}; actual {actual}")
             return identity
@@ -1351,7 +1363,7 @@ class StateService:
             return self._with_refusals({**attempt, "relay_inventory": self._relay_inventory(attempt)})
         if attempt["execution_kind"] == "external" and attempt["artifact_kind"] == "git-sha1":
             from core import state_privacy
-            from core.state_git_artifacts import bundle_release, custody_metadata
+            from core.state_git_custody_reads import git_artifact_metadata
             # One answer for both trust levels. ``trusted`` is the declared
             # verdict (core.state_privacy.trust_of), and it decides exactly one
             # thing: whether the release record's ACTOR - who retired the bytes -
@@ -1359,20 +1371,28 @@ class StateService:
             # who may read the attempt, so a candidate whose bytes State
             # deliberately released is never reported as one still held (the
             # pre-fix answer) nor as a missing/legacy bundle. Metadata only: no
-            # payload is read, and the ledger stays private (the untrusted
-            # connection reads the projected columns through the same
-            # ``bundle_release`` call).
+            # Git command, no payload read; old and new custody/release ledgers
+            # are read through one lookup with C1 present-custody precedence.
             trusted = state_privacy.trust_of(self) is True
             with self.store.transaction() as conn:
-                artifact = conn.execute("SELECT commit_sha,tree_sha,bundle_sha256,retained_ref "
-                    "FROM state_git_artifacts WHERE commit_sha=?", (attempt["artifact_ref"],)).fetchone()
-                release = (bundle_release(conn, artifact["bundle_sha256"], disclose_actor=trusted)
-                           if artifact else None)
+                metadata = git_artifact_metadata(
+                    conn, attempt["project_id"], attempt["artifact_ref"], trusted=trusted)
             # Derived from the already-visible columns only (no bytes); a
-            # malformed reserved state-db: reference fails closed.
-            attempt["git_artifact"] = (custody_metadata(artifact, release, disclose_actor=trusted)
-                                       if artifact else None)
+            # malformed reserved reference fails closed.
+            attempt["git_artifact"] = metadata
         return self._with_refusals(attempt)
+
+    @writer_only_read("bundle_bases")
+    def bundle_bases(self, project_id, limit=40):
+        """Project-scoped base discovery for platform Git custody deliveries.
+
+        Returns ONLY the requesting project's present custody commits, newest
+        first, bounded to 40 entries, with commit_sha, tree_sha, created_at and
+        parent edges (empty when none exist). It never lists another project's
+        commits and is a private authenticated State read.
+        """
+        from core.state_git_custody_reads import project_bases
+        return project_bases(self.store, project_id, limit)
 
     def _with_refusals(self, envelope):
         """Carry the run's refused-call count into a TERMINAL attempt envelope.

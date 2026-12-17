@@ -207,8 +207,29 @@ class StateAttempts:
                 if (not report or report["status"] != "candidate" or not report["quiescent"]
                         or report["artifact_ref"] != retained):
                     raise StateConflict("review input producer lacks a quiescent terminal observation")
-            return {k: row[k] for k in ("attempt_id", "project_id", "node_key", "node_revision",
-                                        "contract_hash", "artifact_ref")}
+            result = {k: row[k] for k in ("attempt_id", "project_id", "node_key", "node_revision",
+                                          "contract_hash", "artifact_ref")}
+            # Reference integrity only: a 40-hex Git artifact resolves its
+            # metadata/closure identity from the project's present platform
+            # custody row first, then the legacy artifact row, reading no
+            # bundle or object bytes. A 64-hex output digest has no Git
+            # custody identity. Artifact identity stays the commit SHA.
+            result["tree_sha"] = result["closure_sha256"] = None
+            result["retained_ref"] = result["custody"] = None
+            if len(retained) == 40:
+                from core.state_git_custody_reads import producer_artifact_identity
+                trusted = getattr(self.store, "project_read_trusted", False) is True
+                external_git = (row.get("execution_kind") == "external"
+                                and row.get("artifact_kind") == "git-sha1")
+                identity = producer_artifact_identity(
+                    conn, project_id, retained, trusted=trusted,
+                    require_reference=external_git)
+                if identity is not None:
+                    result["tree_sha"] = identity["tree_sha"]
+                    result["closure_sha256"] = identity["closure_sha256"]
+                    result["retained_ref"] = identity["retained_ref"]
+                    result["custody"] = identity["custody"]
+            return result
 
     def acceptance_row(self, receipt_id: str) -> dict | None:
         with self.store.transaction() as conn:

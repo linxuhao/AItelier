@@ -476,6 +476,7 @@ class TestAbandonedAndReclaim:
             write(codex, "abandon_external_attempt", attempt_id="attempt-sf", expected_owner_fence=1,
                   abandon_kind="unknown", reason="r")
         assert caught.value.code == "not_external"
+        assert "stop_pipeline(run_id='run-1')" in str(caught.value)
 
 
 def _insert_skillflow_attempt(db, owner, run_id="run-1", node="b"):

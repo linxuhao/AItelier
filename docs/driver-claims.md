@@ -152,7 +152,10 @@ Available in any project once an attempt's `lease_state` is
   `workspace` differs from the abandoned attempt's (`workspace_in_use` otherwise)
   — two possibly live workers never share a checkout. Only external attempts
   can be abandoned (`not_external`); a SkillFlow attempt's run is alive or not
-  by the engine's account, so its controller is taken over instead.
+  by the engine's account, so its controller is taken over instead. To close one
+  whose run will never move again (e.g. `paused` with a dead session), end the run
+  with `stop_pipeline(run_id)`, then `reconcile_attempt`: the attempt becomes
+  `failed` (`superseded` when its inputs moved) and the node can take a new one.
 - Both reclaim actions are for project MEMBERS (`project_drivers.status=member`, judged
   inside the ownership transaction; `not_project_member` otherwise; an admin passes as `break_glass`; with
   driver identity off there is no membership to check).

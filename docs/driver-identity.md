@@ -68,11 +68,14 @@ command that issue one:
 | Owner CLI off-tunnel | legacy `X-AItelier-Admin-Token` | owner's `.env` admin token |
 | Owner browser via Cloudflare Access | allowlisted email (`AITELIER_WRITERS`) | owner's Access login |
 
-The denial text is the same generic guidance for every denied call on a route
-(missing, malformed or unknown credential alike) and never states whether any
-token exists, is configured, or matched. It points at this document
-(`docs/driver-identity.md`) and `scripts/driver_token.py self-register <id>`
-so a new agent can find the onboarding path from the error itself.
+The appended credential guidance is identical for every denied call on a route
+(missing, malformed or unknown credential alike); only an authz detail/code
+prefix on a call that reached the write gate can vary. It never states whether
+any token exists, is configured, or matched, and on a Cloudflare request it
+names the allowlisted Access login because driver/admin token headers are
+accepted off-tunnel only. It points at this document (`docs/driver-identity.md`)
+and `scripts/driver_token.py self-register <id>` so a new agent can find the
+onboarding path from the error itself.
 
 `driver_whoami` is the onboarding probe: an unauthenticated caller (including
 one reaching the public tunnel without the external token) receives

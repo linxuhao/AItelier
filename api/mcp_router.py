@@ -145,13 +145,26 @@ def _tunnel_denial_message(name: str) -> str:
         f"`{DRIVER_SELF_REGISTER_COMMAND}`.")
 
 
-def _credential_guidance() -> str:
-    """Credential kinds accepted on the non-tunnel routes, with the doc/command."""
+def _credential_guidance(request=None) -> str:
+    """Credential kinds accepted on the caller's route, with the doc/command.
+
+    A Cloudflare request (`Cf-Ray` or an Access JWT) rejects driver/admin token
+    headers outright, so name the one credential that can pass there instead
+    of suggesting a header accepted off-tunnel only.
+    """
+    if authz.is_via_cloudflare(request):
+        kinds = (
+            f"an allowlisted Cloudflare Access login on this Cloudflare route "
+            f"(registered driver tokens in {authz.DRIVER_TOKEN_HEADER} and the "
+            f"owner CLI admin token in {authz.ADMIN_TOKEN_HEADER} are accepted "
+            f"off-tunnel only)")
+    else:
+        kinds = (
+            f"a registered driver token in {authz.DRIVER_TOKEN_HEADER}, the "
+            f"owner CLI admin token in {authz.ADMIN_TOKEN_HEADER} (off-tunnel "
+            f"only), or an allowlisted Cloudflare Access login")
     return (
-        f"Expected credential: a registered driver token in "
-        f"{authz.DRIVER_TOKEN_HEADER}, the owner CLI admin token in "
-        f"{authz.ADMIN_TOKEN_HEADER} (off-tunnel only), or an allowlisted "
-        f"Cloudflare Access login. Driver setup: {DRIVER_IDENTITY_DOC} and "
+        f"Expected credential: {kinds}. Driver setup: {DRIVER_IDENTITY_DOC} and "
         f"`{DRIVER_SELF_REGISTER_COMMAND}`.")
 
 
@@ -293,7 +306,8 @@ def _authorize(name: str, ctx: Context | None) -> None:
         # the accepted credential kinds and the onboarding doc/command.
         body = authz.denial_body(code)
         raise ToolDenied(
-            f"{body.get('detail', code)} ({code}); {_credential_guidance()}")
+            f"{body.get('detail', code)} ({code}); "
+            f"{_credential_guidance(request)}")
 
 
 def _wrap(mcp: FastMCP, fn: Callable, name: str) -> Callable:
@@ -318,7 +332,10 @@ def _wrap(mcp: FastMCP, fn: Callable, name: str) -> Callable:
                 # usefully (kind=anonymous plus how to self-register), without
                 # running the tool body or weakening the gate for every other
                 # tool. The credential-guidance text is in the payload too.
-                return anonymous_driver_whoami(_driver_identity_enabled())
+                # Read the feature flag off the loop like `_authorize`: the
+                # registry lookup touches the secret file and SQLite.
+                enabled = await anyio.to_thread.run_sync(_driver_identity_enabled)
+                return anonymous_driver_whoami(enabled)
             action = kwargs.get("action")
             if action is None and args:
                 action = args[0]

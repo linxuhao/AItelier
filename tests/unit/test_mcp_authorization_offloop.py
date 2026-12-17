@@ -147,6 +147,43 @@ async def test_invalid_identity_refuses_before_registered_body_or_nested_validat
 
 
 @pytest.mark.asyncio
+async def test_anonymous_tunnel_onboarding_flag_is_read_off_the_event_loop(owned_auth, monkeypatch):
+    """The anonymous driver_whoami answer reads the driver-identity feature flag
+    off the loop: that lookup reads a secret file and may seed SQLite."""
+    server=FastMCP('owned-tunnel-onboarding');body=[]
+    def probe():body.append('ran');return {'unexpected':True}
+    tool=register(server,'driver_whoami',probe,'read')
+    entered=threading.Event();release=threading.Event();seen=[]
+    def slow_registry():
+        seen.append(threading.get_ident());entered.set()
+        release.wait(3)
+        return None
+    monkeypatch.setattr(mcp_router,'_EXTERNAL_TOKEN','tunnel-token')
+    monkeypatch.setattr(authz,'driver_registry',slow_registry)
+    req=Request({'type':'http','method':'POST','path':'/mcp/','headers':[(b'cf-ray',b'abc123')]})
+    marker=bind_request(req)
+    async def invoke():
+        return await tool.run({},context=server.get_context())
+    task=asyncio.create_task(invoke())
+    sibling={}
+    try:
+        for _ in range(200):
+            if entered.is_set():break
+            await asyncio.sleep(.01)
+        assert entered.is_set(),'driver registry feature-flag read never started'
+        await asyncio.sleep(.05)
+        sibling['progressed_while_blocked']=not task.done() and not release.is_set()
+        release.set()
+        result=await task
+    finally:
+        request_ctx.reset(marker);release.set();mcp_router._TOOL_KIND.pop('driver_whoami',None)
+    assert sibling['progressed_while_blocked'],'event loop was blocked by the feature-flag read'
+    assert result['kind']=='anonymous' and result['enabled'] is False,result
+    assert seen and all(t!=threading.get_ident() for t in seen),(seen,threading.get_ident())
+    assert body==[]
+
+
+@pytest.mark.asyncio
 async def test_parallel_request_context_identity_and_async_body_are_preserved(owned_auth):
     server=FastMCP('owned-context');other=owned_auth.registry.register('other-driver','Other',actor='owned-fixture')['token'];seen=[]
     async def probe():

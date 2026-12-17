@@ -317,6 +317,26 @@ def test_authenticated_but_unprivileged_write_denial_keeps_code_and_adds_guidanc
     assert "scripts/driver_token.py self-register" in msg
 
 
+def test_cloudflare_write_denial_guidance_names_access_login(monkeypatch):
+    """On a Cloudflare route driver/admin token headers are rejected, so the
+    guidance names the allowlisted Access login and marks those headers
+    off-tunnel only instead of presenting them as expected here."""
+    monkeypatch.setitem(_TOOL_KIND, "_probe_write", "write")
+    monkeypatch.setattr(mcp_router, "_EXTERNAL_TOKEN", "")
+    monkeypatch.setattr(mcp_router, "_request_from", lambda ctx: _Req(cf_ray=True))
+    monkeypatch.setattr(mcp_router.authz, "gate_enabled", lambda: True)
+    monkeypatch.setattr(mcp_router.authz, "request_can_write", lambda r: False)
+    monkeypatch.setattr(mcp_router.authz, "write_denial_reason",
+                        lambda r: mcp_router.authz.WRITE_DENIED_NOT_AUTHENTICATED)
+    with pytest.raises(ToolDenied) as exc:
+        mcp_router._authorize("_probe_write", object())
+    msg = str(exc.value)
+    assert "allowlisted Cloudflare Access login on this Cloudflare route" in msg
+    assert "off-tunnel only" in msg
+    assert mcp_router.authz.WRITE_DENIED_NOT_AUTHENTICATED in msg
+    assert "docs/driver-identity.md" in msg
+
+
 def test_driver_whoami_tunnel_authorization_denial_is_informative(monkeypatch):
     """`_authorize` still refuses the tunnel caller (the gate decision is
     unchanged); its denial also names the credential and doc/command."""

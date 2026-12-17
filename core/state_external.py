@@ -7,13 +7,16 @@ certify the honesty of a report. Acceptance itself is shared with SkillFlow.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+from pathlib import Path
 import re
 import time
+from urllib.parse import unquote, urlparse
 
 from core.state_graph import StateConflict, StateGraphError, digest, integer, key, now, text
-from core import driver_presence
+from core import driver_presence, state_report_integrity
 from core.drivers import actor_continues
 from core.state_attempts import _public, release_bound_claims
 from core.state_claims import ClaimError
@@ -32,6 +35,27 @@ logger = logging.getLogger(__name__)
 # code's own work; the warning therefore sits at half a waiting writer's
 # budget - where one retention starts spending somebody else's retries.
 BUNDLE_HOLD_WARN_SEC = 5.0
+
+
+def _read_terminal_report_bytes(report_ref: str, report_sha256: str) -> bytes:
+    """Read, hash-verify and validate terminal report bytes without retaining."""
+    parsed = urlparse(report_ref)
+    if parsed.scheme:
+        if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}:
+            raise StateConflict(
+                "report bytes must be locally inspectable; remote references need a local completed report")
+        report_path = Path(unquote(parsed.path))
+    else:
+        report_path = Path(report_ref)
+    if not report_path.is_absolute():
+        raise StateConflict("report must use an absolute locally inspectable path")
+    report_bytes = state_report_integrity._read_regular_nofollow(report_path)
+    if not report_bytes:
+        raise StateConflict("local report is empty/interrupted and cannot become evidence")
+    if hashlib.sha256(report_bytes).hexdigest() != report_sha256:
+        raise StateConflict("local report bytes do not match report SHA-256")
+    state_report_integrity._structured_terminal(report_bytes)
+    return report_bytes
 
 
 class ExternalAttempts:
@@ -234,7 +258,8 @@ class ExternalAttempts:
     def _observe_custody_candidate(self, *, attempt_id, observation_id,
                                    expected_version, context_hash, status, report_ref,
                                    report_sha256, quiescent, artifact, artifact_kind,
-                                   detail, fence, fingerprint, report_bytes, project_id):
+                                   detail, fence, fingerprint, report_bytes, project_id,
+                                   prepared_descriptor=None):
         """Deliver a git-sha1 candidate through platform Git custody (flag on).
 
         All payload copy/verification/hash/pack work runs in the intake outside
@@ -243,8 +268,13 @@ class ExternalAttempts:
         through ``finalize``; a failure there rolls the final transaction back
         and leaves dead-intake sweep to remove the orphan final ref.
         """
-        from core.state_git_custody_writer import deliver_candidate, report_git_bundle
-        descriptor = report_git_bundle(report_bytes)
+        from core.state_git_custody_writer import (
+            deliver_candidate, prepare_descriptor, report_git_bundle)
+        if prepared_descriptor is None:
+            descriptor = report_git_bundle(report_bytes)
+            prepared_descriptor = prepare_descriptor(
+                self.store, project_id=project_id, commit_sha=artifact,
+                descriptor=descriptor)
         captured = {}
 
         def finalize(conn, _info):
@@ -258,7 +288,8 @@ class ExternalAttempts:
 
         promotion = deliver_candidate(
             self.store, project_id=project_id, commit_sha=artifact,
-            descriptor=descriptor, finalize=finalize)
+            descriptor=prepared_descriptor, finalize=finalize,
+            prepared_descriptor=prepared_descriptor)
         result = captured.get('result')
         if result is None:  # pragma: no cover - promote_intake invokes finalize before commit
             raise StateConflict('platform Git custody delivery did not finalize the observation')
@@ -352,6 +383,8 @@ class ExternalAttempts:
                 raise StateConflict('external observation version changed; reload before appending')
             if owner['status'] in {'failed','superseded'}:
                 raise StateConflict('this external attempt is terminal; use a new attempt')
+            if owner['status'] == 'candidate' and status != 'failed':
+                raise StateConflict('candidate completion is immutable; record evidence or start a new attempt')
             if status == 'candidate':
                 used = conn.execute(
                     'SELECT attempt_id,observation_id FROM state_external_observations '
@@ -361,8 +394,30 @@ class ExternalAttempts:
                     raise StateConflict(
                         'candidate report digest was already bound to an earlier observation; '
                         'produce a fresh report for this candidate')
+        custody_candidate = False
+        if status == 'candidate' and artifact_kind == 'git-sha1':
+            from core import state_git_custody
+            custody_candidate = state_git_custody.enabled()
         report_bytes = None
-        if terminal:
+        prepared_descriptor = None
+        if custody_candidate:
+            # Platform custody preflight: read/hash-validate report bytes,
+            # parse and authorize the descriptor and run base/released/
+            # immutability checks BEFORE the report is retained or any intake
+            # runs, so a refused call leaves zero filesystem side effects.
+            size = {'git-sha1': 40, 'sha256': 64}.get(artifact_kind) if isinstance(artifact_kind,str) else None
+            if size is None or not isinstance(artifact,str) or not re.fullmatch('[0-9a-f]{'+str(size)+'}', artifact):
+                raise StateGraphError('candidate requires an exact artifact digest and explicit git-sha1 or sha256 kind')
+            report_bytes = _read_terminal_report_bytes(report_ref, report_sha256)
+            validate_external_semantics(report_bytes, status, artifact)
+            from core.state_git_custody_writer import (
+                prepare_descriptor, report_git_bundle)
+            descriptor = report_git_bundle(report_bytes)
+            prepared_descriptor = prepare_descriptor(
+                self.store, project_id=owner['project_id'],
+                commit_sha=artifact, descriptor=descriptor)
+            report_ref, report_bytes = self._terminal_report(report_ref, report_sha256)
+        elif terminal:
             report_ref, report_bytes = self._terminal_report(report_ref, report_sha256)
             validate_external_semantics(report_bytes, status, artifact)
         elif quiescent and late_candidate:
@@ -372,14 +427,11 @@ class ExternalAttempts:
             report_ref, report_bytes = retain_report(report_ref, report_sha256, completed=False)
         git_artifact = None
         bundle_plan = None
-        custody_candidate = False
         if status == 'candidate':
             size = {'git-sha1': 40, 'sha256': 64}.get(artifact_kind) if isinstance(artifact_kind,str) else None
             if size is None or not isinstance(artifact,str) or not re.fullmatch('[0-9a-f]{'+str(size)+'}', artifact):
                 raise StateGraphError('candidate requires an exact artifact digest and explicit git-sha1 or sha256 kind')
             if artifact_kind == 'git-sha1':
-                from core import state_git_custody
-                custody_candidate = state_git_custody.enabled()
                 if not custody_candidate:
                     from core.state_git_artifacts import plan_candidate, retain_candidate
                     git_artifact = retain_candidate(report_bytes, artifact)
@@ -404,7 +456,8 @@ class ExternalAttempts:
                 status=status, report_ref=report_ref, report_sha256=report_sha256,
                 quiescent=quiescent, artifact=artifact, artifact_kind=artifact_kind,
                 detail=detail, fence=fence, fingerprint=fingerprint,
-                report_bytes=report_bytes, project_id=owner['project_id'])
+                report_bytes=report_bytes, project_id=owner['project_id'],
+                prepared_descriptor=prepared_descriptor)
         # Hold of the single State write lock, NOT the planning time above: the
         # clock starts on the line before the transaction and stops in finally,
         # after its context manager has committed (or rolled back).

@@ -11,11 +11,13 @@ this module is never called and the existing State DB bundle path is unchanged.
 
 Report descriptors use the existing ``git_bundle`` object: a full bundle carries
 ``{"path", "sha256"}``; a delta descriptor adds the declared ``base_commit``.
-A delta descriptor's base is resolved within the requesting State project before
-any file or Git work, with the same uniform refusal as intake admission.  A
-bundle whose header has no prerequisite line is treated as a full bundle (its
-optional declared base has already been authorized as a present same-project
-commit), so the writer never mislabels it as a delta.
+A delta descriptor's base is resolved within the requesting State project and a
+released candidate commit is refused before any report retention, file or Git
+work, with the same uniform refusal as intake admission.  Delta-versus-full
+classification is made from the authenticated quarantine copy that admission
+copied and hashed, never from the unauthenticated producer source path: a
+bundle whose copied header has no prerequisite line is admitted as a full
+bundle after the declared base preflight has passed.
 """
 from __future__ import annotations
 
@@ -75,39 +77,32 @@ def _present_base(conn, project_id: str, raw_base) -> bool:
 
 def prepare_descriptor(store, *, project_id: str, commit_sha: str,
                        descriptor: dict) -> dict:
-    """Validate descriptor shape and normalize a no-prerequisite delta to full.
+    """Validate descriptor shape and run read-only base/release preflight.
 
-    The read-only base/release preflight runs before reading the source bundle
-    header so unknown/foreign/released/malformed bases and released commits keep
-    their uniform refusal with no file or Git side effect.  A delta descriptor
-    whose bundle carries no prerequisite lines is delivered as a full descriptor
-    after its declared base has been authorized as a present same-project commit.
+    The preflight touches only State rows, never the source bundle or Git, so
+    unknown/foreign/released/malformed bases and released commits keep their
+    uniform refusal with zero filesystem side effects.  Delta-versus-full
+    classification happens later against the authenticated quarantine copy.
     """
     shaped = intake._descriptor_shape(descriptor)
-    if shaped["kind"] != "delta":
-        return {"path": shaped["path"], "sha256": shaped["sha256"]}
-    base = shaped["base_commit"]
     with store.transaction() as conn:
-        if not _present_base(conn, project_id, base):
+        if shaped["kind"] == "delta" and not _present_base(
+                conn, project_id, shaped["base_commit"]):
             raise StateConflict(intake.BASE_REFUSAL_MESSAGE)
         if intake._commit_released(conn, project_id, commit_sha):
             raise StateConflict(intake._released_message(commit_sha))
-    try:
-        header = intake.parse_bundle_header(shaped["path"])
-    except StateConflict:
-        # Let intake admission report its own source/header refusal after the
-        # base and released checks above have already passed.
-        header = None
-    if header is not None and not header["prereqs"]:
-        return {"path": shaped["path"], "sha256": shaped["sha256"]}
-    return {"path": shaped["path"], "sha256": shaped["sha256"], "base_commit": base}
+    prepared = {"path": shaped["path"], "sha256": shaped["sha256"]}
+    if shaped["kind"] == "delta":
+        prepared["base_commit"] = shaped["base_commit"]
+    return prepared
 
 
 def deliver_candidate(store, *, project_id: str, commit_sha: str, descriptor: dict,
-                      finalize=None) -> dict:
+                      finalize=None, prepared_descriptor: dict | None = None) -> dict:
     """Deliver one report candidate through quarantine intake and promotion."""
-    prepared = prepare_descriptor(
-        store, project_id=project_id, commit_sha=commit_sha, descriptor=descriptor)
+    prepared = (prepared_descriptor if prepared_descriptor is not None else
+                prepare_descriptor(store, project_id=project_id,
+                                   commit_sha=commit_sha, descriptor=descriptor))
     return intake.deliver_intake(
         store, project_id=project_id, commit_sha=commit_sha,
-        descriptor=prepared, finalize=finalize)
+        descriptor=prepared, finalize=finalize, normalize_no_prereq_delta=True)

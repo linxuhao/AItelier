@@ -33,12 +33,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import time
 
 import pytest
 
-from core import closed_git, state_external
+from core import closed_git, datadir, state_external
 from core import state_git_custody as custody
 from core import state_git_custody_intake as intake
 from core import state_git_custody_writer as writer
@@ -265,6 +266,34 @@ def _quarantine_child_dirs():
     if not root.exists():
         return []
     return sorted(root.iterdir())
+
+
+def _tree_snapshot(root: Path):
+    if not root.exists():
+        return None
+    entries = []
+    for path in sorted(root.rglob("*")):
+        relative = str(path.relative_to(root))
+        if path.is_dir():
+            entries.append((relative, "dir", None))
+        else:
+            entries.append((relative, "file", path.read_bytes()))
+    return entries
+
+
+def _call_with_timeout(seconds, func, *args):
+    def expired(signum, frame):
+        raise TimeoutError("operation blocked on a non-regular file")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    previous_timer = signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        return func(*args)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if previous_timer[0] > 0:
+            signal.setitimer(signal.ITIMER_REAL, *previous_timer)
 
 
 @pytest.fixture
@@ -687,10 +716,12 @@ class WriterLockTracker:
         self.write_durations = []
         self.write_exclusive_depths = []
         self.exclusive_depth = 0
+        self.shared_depth = 0
         self.lock_acquire_while_write = []
         self.payload_during_write = []
         self.payload_calls = []
         self.intake_live_checks = []
+        self.finalize_observations = []
         real_transaction = service.store.transaction
         real_excl = custody.exclusive_repo_lock
         real_shared = custody.shared_repo_lock
@@ -733,8 +764,11 @@ class WriterLockTracker:
             if tracker.write_active:
                 tracker.lock_acquire_while_write.append(("shared", str(repo_arg)))
             with real_shared(repo_arg, blocking=blocking) as path:
-                tracker.exclusive_depth += 0  # shared depth is not wall depth
-                yield path
+                tracker.shared_depth += 1
+                try:
+                    yield path
+                finally:
+                    tracker.shared_depth -= 1
 
         def guard(name, original):
             def wrapped(*args, **kwargs):
@@ -760,10 +794,25 @@ class WriterLockTracker:
         real_assert_live = intake._assert_intake_live
 
         def watched_assert_live(intake_obj):
-            tracker.intake_live_checks.append(tracker.exclusive_depth)
+            tracker.intake_live_checks.append(
+                (tracker.shared_depth, tracker.exclusive_depth))
             return real_assert_live(intake_obj)
 
         monkeypatch.setattr(intake, "_assert_intake_live", watched_assert_live)
+        real_deliver = writer.deliver_candidate
+
+        def watched_deliver(store, **kwargs):
+            original_finalize = kwargs.get("finalize")
+            if original_finalize is not None:
+                def watched_finalize(conn, info):
+                    tracker.finalize_observations.append(
+                        (tracker.shared_depth, tracker.exclusive_depth,
+                         tracker.write_active))
+                    return original_finalize(conn, info)
+                kwargs["finalize"] = watched_finalize
+            return real_deliver(store, **kwargs)
+
+        monkeypatch.setattr(writer, "deliver_candidate", watched_deliver)
 
 
 def test_writer_lock_ordering_and_final_hold_on_near_real_size_fixture(
@@ -796,7 +845,22 @@ def test_writer_lock_ordering_and_final_hold_on_near_real_size_fixture(
     # lock was acquired before any SQLite write lock.
     assert any(depth > 0 for depth in tracker.write_exclusive_depths)
     assert tracker.intake_live_checks
-    assert all(depth > 0 for depth in tracker.intake_live_checks)
+    shared_live_checks = [check for check in tracker.intake_live_checks
+                          if check[0] > 0]
+    exclusive_live_checks = [check for check in tracker.intake_live_checks
+                             if check[1] > 0]
+    assert shared_live_checks
+    assert all(shared > 0 and exclusive == 0
+               for shared, exclusive in shared_live_checks)
+    assert exclusive_live_checks
+    assert all(shared == 0 and exclusive > 0
+               for shared, exclusive in exclusive_live_checks)
+    # Witness the actual final observation transaction through the finalize
+    # callback: it runs under the exclusive project repo lock inside the write
+    # transaction that commits the artifact/custody/observation rows.
+    assert tracker.finalize_observations
+    assert all(shared == 0 and exclusive > 0 and write_active > 0
+               for shared, exclusive, write_active in tracker.finalize_observations)
     # Quarantine flock is live while promotion holds the repo lock and final
     # transaction; the final write hold stays far below the 10 s writer budget.
     assert tracker.write_durations
@@ -1083,6 +1147,279 @@ def test_stale_inputs_and_late_after_abandon_keep_custody_coupled(
                for payload in late_events)
     assert service.store.get_node("project-a", "node-b")["status"] != "CANDIDATE"
     _assert_atomic_present_row(service, "project-a", late_commit)
+
+
+# --------------------------------------------------- review finding tests
+def test_refused_custody_preflight_leaves_report_evidence_unchanged(
+        flag_on, tmp_path, monkeypatch):
+    service = _service(flag_on)
+    repo = _init_repo(tmp_path / "source-preflight")
+    first = _commit(repo, "base", {"base.txt": "base\n"})
+    second = _commit(repo, "second", {"second.txt": "second\n"})
+    third = _commit(repo, "third", {"third.txt": "third\n"})
+    first_bundle = _bundle(repo, tmp_path / "base.bundle", first)
+    _report(service, _start(service, node="node-a"), tmp_path, first,
+            _descriptor(first_bundle), name="base.json")
+    report_store = datadir.state_report_store_dir()
+    before = _tree_snapshot(report_store)
+    assert before  # the successful baseline retained its report evidence
+    git_calls = []
+
+    def no_git(*args, **kwargs):
+        git_calls.append(args)
+        raise AssertionError("refused custody preflight must not run Git")
+
+    monkeypatch.setattr(closed_git, "run", no_git)
+    monkeypatch.setattr(custody, "_raw_git", no_git)
+    # Invalid delta base refuses before report retention or bundle open.
+    delta_bundle = _bundle(repo, tmp_path / "delta.bundle", second, f"^{first}")
+    with pytest.raises(StateConflict) as raised:
+        _report(service, _start(service, node="node-b"), tmp_path, second,
+                {"path": delta_bundle["path"], "sha256": delta_bundle["sha256"],
+                 "base_commit": "0" * 40}, name="bad-base.json")
+    assert str(raised.value) == intake.BASE_REFUSAL_MESSAGE
+    assert _tree_snapshot(report_store) == before
+    # Released candidate commit refuses before report retention or bundle open.
+    with service.store.transaction(write=True) as conn:
+        conn.execute(
+            "INSERT INTO state_git_custody(project_id,commit_sha,tree_sha,"
+            "bundle_sha256,closure_sha256,intake_kind,base_commit_sha,ref_name,"
+            "state,created_at,released_at) VALUES('project-a',?,?,?,?,"
+            "'bootstrap',NULL,?,'released',?,?)",
+            (third, _tree(repo, third), "a" * 64, "b" * 64,
+             custody.custody_ref(third), now(), now()))
+    missing_bundle = tmp_path / "never-read-released.bundle"
+    with pytest.raises(StateConflict) as raised:
+        _report(service, _start(service, node="node-c"), tmp_path, third,
+                {"path": str(missing_bundle), "sha256": "e" * 64},
+                name="released.json")
+    assert intake.RELEASED_TOKEN in str(raised.value)
+    assert not missing_bundle.exists()
+    assert git_calls == []
+    assert _tree_snapshot(report_store) == before
+
+
+def test_second_candidate_on_completed_candidate_refuses_preflight_without_side_effects(
+        flag_on, tmp_path, monkeypatch):
+    service = _service(flag_on)
+    repo = _init_repo(tmp_path / "source-immutable")
+    first = _commit(repo, "first", {"a.txt": "a\n"})
+    second = _commit(repo, "second", {"b.txt": "b\n"})
+    first_bundle = _bundle(repo, tmp_path / "first.bundle", first)
+    second_bundle = _bundle(repo, tmp_path / "second.bundle", second)
+    attempt = _start(service, node="node-a")
+    first_result = _report(service, attempt, tmp_path, first,
+                           _descriptor(first_bundle), name="first.json")
+    assert first_result["status"] == "candidate"
+    project_repo = _project_repo("project-a")
+    refs_before = _git(project_repo, "show-ref").stdout
+    pack_calls = []
+    real_pack = intake._pack_missing_objects
+
+    def tracked_pack(qrepo, project_repo_arg, missing_oids, free_floor=None):
+        pack_calls.append(list(missing_oids))
+        return real_pack(qrepo, project_repo_arg, missing_oids,
+                         free_floor=free_floor)
+
+    monkeypatch.setattr(intake, "_pack_missing_objects", tracked_pack)
+    with pytest.raises(StateConflict, match="candidate completion is immutable"):
+        _report(service, attempt, tmp_path, second, _descriptor(second_bundle),
+                obs="second-observation", name="second.json", expected_version=1)
+    assert pack_calls == []
+    assert _quarantine_child_dirs() == []
+    assert _rows(service, "state_git_custody_intake") == []
+    assert _rows(service, "state_git_custody_pins") == []
+    assert custody.ref_value(project_repo, custody.custody_ref(second)) is None
+    assert _git(project_repo, "show-ref").stdout == refs_before
+    observations = _rows(service, "state_external_observations",
+                         "attempt_id=?", (attempt["attempt_id"],))
+    assert len(observations) == 1
+    assert _present_rows(service, "project-a", second) == []
+
+
+@pytest.mark.parametrize("direction,expected_kind", [
+    ("delta_to_full", "bootstrap"),
+    ("full_to_delta", "delta"),
+])
+def test_delta_classification_uses_authenticated_quarantine_copy_after_source_swap(
+        flag_on, tmp_path, monkeypatch, direction, expected_kind):
+    service = _service(flag_on)
+    repo = _init_repo(tmp_path / f"source-swap-{direction}")
+    first = _commit(repo, "base", {"base.txt": "base\n"})
+    second = _commit(repo, "tip", {"tip.txt": "tip\n"})
+    first_bundle = _bundle(repo, tmp_path / f"base-{direction}.bundle", first)
+    _report(service, _start(service, node="node-a"), tmp_path, first,
+            _descriptor(first_bundle), name=f"base-{direction}.json")
+    delta_path = tmp_path / f"delta-{direction}.bundle"
+    full_path = tmp_path / f"full-{direction}.bundle"
+    _bundle(repo, delta_path, second, f"^{first}")
+    _bundle(repo, full_path, second)
+    delta_sha = hashlib.sha256(delta_path.read_bytes()).hexdigest()
+    full_sha = hashlib.sha256(full_path.read_bytes()).hexdigest()
+    source_path = tmp_path / f"source-{direction}.bundle"
+    if direction == "delta_to_full":
+        source_path.write_bytes(delta_path.read_bytes())
+        target_sha = full_sha
+        swap_source = full_path
+    else:
+        source_path.write_bytes(full_path.read_bytes())
+        target_sha = delta_sha
+        swap_source = delta_path
+    real_open = intake._open_source_bundle
+    swapped = {"done": False}
+
+    def swapping_open(path_str):
+        if not swapped["done"]:
+            os.replace(swap_source, source_path)
+            swapped["done"] = True
+        return real_open(path_str)
+
+    monkeypatch.setattr(intake, "_open_source_bundle", swapping_open)
+    descriptor = {"path": str(source_path), "sha256": target_sha,
+                  "base_commit": first}
+    result = _report(service, _start(service, node="node-b"), tmp_path, second,
+                     descriptor, name=f"swap-{direction}.json")
+    assert swapped["done"] is True
+    assert result["status"] == "candidate"
+    rows = _present_rows(service, "project-a", second)
+    assert len(rows) == 1
+    assert rows[0]["intake_kind"] == expected_kind
+    assert rows[0]["base_commit_sha"] == (
+        first if expected_kind == "delta" else None)
+    _assert_atomic_present_row(service, "project-a", second)
+
+
+def test_bundle_header_accepts_non_ascii_prerequisite_subject(
+        flag_on, tmp_path):
+    service = _service(flag_on)
+    repo = _init_repo(tmp_path / "source-nonascii")
+    base = _commit(repo, "基础提交：中文主题", {"base.txt": "base\n"})
+    tip = _commit(repo, "tip", {"tip.txt": "tip\n"})
+    base_bundle = _bundle(repo, tmp_path / "base-nonascii.bundle", base)
+    _report(service, _start(service, node="node-a"), tmp_path, base,
+            _descriptor(base_bundle), name="base-nonascii.json")
+    delta_path = tmp_path / "nonascii-delta.bundle"
+    ref = f"refs/test-bundle/{tip}"
+    _git(repo, "update-ref", ref, tip)
+    try:
+        _git(repo, "bundle", "create", "--version=2", str(delta_path),
+             ref, f"^{base}")
+    finally:
+        _git(repo, "update-ref", "-d", ref, check=False)
+    raw = delta_path.read_bytes()
+    header = raw.split(b"\n\n", 1)[0]
+    prereq_lines = [line for line in header.split(b"\n")
+                    if line.startswith(b"-")]
+    assert prereq_lines
+    assert any(any(byte >= 128 for byte in line) for line in prereq_lines)
+    parsed = intake.parse_bundle_header(delta_path)
+    assert parsed["prereqs"] == (base,)
+    bundle = {"path": str(delta_path), "sha256": hashlib.sha256(raw).hexdigest(),
+              "size": len(raw)}
+    result = _report(service, _start(service, node="node-b"), tmp_path, tip,
+                     _descriptor(bundle, base=base), name="nonascii-delta.json")
+    assert result["status"] == "candidate"
+    row = _present_rows(service, "project-a", tip)[0]
+    assert row["intake_kind"] == "delta"
+    assert row["base_commit_sha"] == base
+
+
+def test_fifo_source_and_fifo_header_refused_promptly(flag_on, tmp_path):
+    fifo = tmp_path / "fifo.bundle"
+    os.mkfifo(fifo)
+    with pytest.raises(StateConflict, match="must be a regular file"):
+        _call_with_timeout(2.0, intake._open_source_bundle, str(fifo))
+    with pytest.raises(StateConflict, match="must be a regular file"):
+        _call_with_timeout(2.0, intake.parse_bundle_header, fifo)
+    service = _service(flag_on)
+    attempt = _start(service)
+    descriptor = {"path": str(fifo), "sha256": "f" * 64}
+    with pytest.raises(StateConflict, match="must be a regular file"):
+        _call_with_timeout(2.0, _report, service, attempt, tmp_path,
+                           "a" * 40, descriptor)
+
+
+def test_released_redelivery_refuses_new_custody_ledger_and_digest_only_cases(
+        flag_on, tmp_path, monkeypatch):
+    service = _service(flag_on)
+    repo = _init_repo(tmp_path / "source-release-new")
+    one = _commit(repo, "one", {"one.txt": "one\n"})
+    two = _commit(repo, "two", {"two.txt": "two\n"})
+    three = _commit(repo, "three", {"three.txt": "three\n"})
+    ledger_commit = "f" * 40
+    with service.store.transaction(write=True) as conn:
+        # Case 1: new custody release ledger row by commit.
+        conn.execute(
+            "INSERT INTO state_git_custody_releases(bundle_sha256,commit_sha,"
+            "tree_sha,released_at,actor,rule) VALUES(?,?,?,?,?,'test')",
+            ("a" * 64, one, _tree(repo, one), now(), "tester"))
+        # Case 2: legacy bundle-release ledger row matching only the retained
+        # artifact digest for commit two (its commit_sha names another commit).
+        conn.execute(
+            "INSERT INTO state_git_artifacts(commit_sha,tree_sha,bundle_sha256,"
+            "retained_ref,bundle_bytes,created_at) VALUES(?,?,?,?,?,?)",
+            (two, _tree(repo, two), "b" * 64, artifacts.typed_ref("b" * 64),
+             b"", now()))
+        conn.execute(
+            "INSERT INTO state_git_bundle_releases(bundle_sha256,commit_sha,codec,"
+            "base_sha256,raw_size,payload_bytes,released_at,actor,rule,rows_before,"
+            "payload_before,rows_after,payload_after) VALUES(?,?,'raw',NULL,1,1,"
+            "?,'tester','test',1,1,0,0)",
+            ("b" * 64, ledger_commit, now()))
+        # Case 3: new custody release ledger row matching only the retained
+        # artifact digest for commit three.
+        conn.execute(
+            "INSERT INTO state_git_artifacts(commit_sha,tree_sha,bundle_sha256,"
+            "retained_ref,bundle_bytes,created_at) VALUES(?,?,?,?,?,?)",
+            (three, _tree(repo, three), "c" * 64, artifacts.typed_ref("c" * 64),
+             b"", now()))
+        conn.execute(
+            "INSERT INTO state_git_custody_releases(bundle_sha256,commit_sha,"
+            "tree_sha,released_at,actor,rule) VALUES(?,?,?,?,?,'test')",
+            ("c" * 64, ledger_commit, _tree(repo, one), now(), "tester"))
+    attempts = [_start(service, node=node)
+                for node in ("node-a", "node-b", "node-c")]
+    before = {
+        table: _rows(service, table)
+        for table in ("state_git_custody", "state_git_artifacts",
+                      "state_git_custody_intake", "state_git_custody_pins",
+                      "state_external_observations", "state_events")
+    }
+    git_calls = []
+
+    def no_git(*args, **kwargs):
+        git_calls.append(args)
+        raise AssertionError("released re-delivery must not run Git")
+
+    def no_open(*args, **kwargs):
+        raise AssertionError("released re-delivery must not open the bundle file")
+
+    monkeypatch.setattr(closed_git, "run", no_git)
+    monkeypatch.setattr(custody, "_raw_git", no_git)
+    monkeypatch.setattr(intake, "_open_source_bundle", no_open)
+    monkeypatch.setattr(intake, "parse_bundle_header", no_open)
+    cases = [
+        (one, attempts[0], "missing-one.bundle", "d" * 64, "new-ledger.json"),
+        (two, attempts[1], "missing-two.bundle", "e" * 64, "legacy-digest.json"),
+        (three, attempts[2], "missing-three.bundle", "1" * 64, "custody-digest.json"),
+    ]
+    for commit, attempt, filename, digest, report_name in cases:
+        missing_bundle = tmp_path / filename
+        with pytest.raises(StateConflict) as raised:
+            _report(service, attempt, tmp_path, commit,
+                    {"path": str(missing_bundle), "sha256": digest},
+                    name=report_name)
+        assert intake.RELEASED_TOKEN in str(raised.value)
+        assert "released" in str(raised.value).lower()
+        assert not missing_bundle.exists()
+        assert _rows(service, "state_attempts",
+                     "attempt_id=?", (attempt["attempt_id"],))[0]["status"] == "running"
+        assert _rows(service, "state_attempts",
+                     "attempt_id=?", (attempt["attempt_id"],))[0]["observation_version"] == 0
+    assert git_calls == []
+    for table, rows_before in before.items():
+        assert _rows(service, table) == rows_before
+    assert _quarantine_child_dirs() == []
 
 
 # -------------------------------------------------------------- c5 tests

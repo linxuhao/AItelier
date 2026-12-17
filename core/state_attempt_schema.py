@@ -108,6 +108,14 @@ WHEN NEW.project_id IS NOT OLD.project_id
   OR NEW.repo_key IS NOT OLD.repo_key
   OR NEW.created_at IS NOT OLD.created_at
 BEGIN SELECT RAISE(ABORT,'project custody mappings are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS state_git_projects_insert_once
+BEFORE INSERT ON state_git_projects
+WHEN EXISTS (
+    SELECT 1 FROM state_git_projects p
+    WHERE (p.project_id IS NEW.project_id
+           AND (p.repo_key IS NOT NEW.repo_key OR p.created_at IS NOT NEW.created_at))
+       OR (p.repo_key IS NEW.repo_key AND p.project_id IS NOT NEW.project_id))
+BEGIN SELECT RAISE(ABORT,'project custody mappings are insert-once'); END;
 CREATE TRIGGER IF NOT EXISTS state_git_projects_no_delete
 BEFORE DELETE ON state_git_projects
 BEGIN SELECT RAISE(ABORT,'project custody mappings are never deleted'); END;
@@ -167,6 +175,21 @@ WHEN NEW.project_id IS NOT OLD.project_id
   OR NOT (OLD.state='present' AND NEW.state='released'
           AND OLD.released_at IS NULL AND NEW.released_at IS NOT NULL)
 BEGIN SELECT RAISE(ABORT,'custody rows are immutable except present-to-released'); END;
+CREATE TRIGGER IF NOT EXISTS state_git_custody_insert_once
+BEFORE INSERT ON state_git_custody
+WHEN EXISTS (
+    SELECT 1 FROM state_git_custody c
+    WHERE c.project_id IS NEW.project_id AND c.commit_sha IS NEW.commit_sha
+      AND (c.tree_sha IS NOT NEW.tree_sha
+           OR c.bundle_sha256 IS NOT NEW.bundle_sha256
+           OR c.closure_sha256 IS NOT NEW.closure_sha256
+           OR c.intake_kind IS NOT NEW.intake_kind
+           OR c.base_commit_sha IS NOT NEW.base_commit_sha
+           OR c.ref_name IS NOT NEW.ref_name
+           OR c.state IS NOT NEW.state
+           OR c.created_at IS NOT NEW.created_at
+           OR c.released_at IS NOT NEW.released_at))
+BEGIN SELECT RAISE(ABORT,'custody rows are insert-once and immutable'); END;
 CREATE TRIGGER IF NOT EXISTS state_git_custody_no_delete
 BEFORE DELETE ON state_git_custody
 BEGIN SELECT RAISE(ABORT,'custody rows are never deleted'); END;

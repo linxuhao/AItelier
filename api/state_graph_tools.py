@@ -146,9 +146,9 @@ def register_state_tools(tool, mcp, service_factory=None):
                 "driver_guide_full_chars": len(STATE_DRIVER_GUIDE),
                 "driver_prompt": "state_graph_driver", "driver_resource": "aitelier://state/driver-guide"}
 
-    @tool("driver_whoami", "read", "Who this MCP credential is to AItelier: kind (driver/owner/legacy), actor, driver_id, is_admin and, when driver identity is enabled, the driver's project memberships and capabilities. Call once at startup before waiting or dispatching (design/multi-driver-coop.md section 3.4). Reveals no token.")
+    @tool("driver_whoami", "read", "Who this MCP credential is to AItelier: kind (driver/owner/legacy/anonymous), actor, driver_id, is_admin and, when driver identity is enabled, the driver's project memberships and capabilities. Call once at startup before waiting or dispatching (design/multi-driver-coop.md section 3.4). An unauthenticated caller gets kind=anonymous plus the onboarding doc and self-register command instead of a bare denial. Reveals no token.")
     def driver_whoami() -> dict:
-        from api.mcp_router import _request_from
+        from api.mcp_router import _request_from, anonymous_driver_whoami
         request = _request_from(mcp.get_context())
         if service_factory is not None:
             # The State-only service authenticates per request itself.
@@ -157,12 +157,14 @@ def register_state_tools(tool, mcp, service_factory=None):
         from api import authz
         identity = authz.request_identity(request) if request is not None else None
         registry = authz.driver_registry()
+        if identity is None:
+            return anonymous_driver_whoami(registry is not None)
         out = {"enabled": registry is not None,
-               "kind": identity.kind if identity else None,
-               "actor": identity.actor if identity else None,
-               "driver_id": identity.driver_id if identity else None,
-               "is_admin": bool(identity and identity.is_admin)}
-        if registry is not None and identity is not None and identity.driver_id:
+               "kind": identity.kind,
+               "actor": identity.actor,
+               "driver_id": identity.driver_id,
+               "is_admin": bool(identity.is_admin)}
+        if registry is not None and identity.driver_id:
             out["driver"] = registry.get(identity.driver_id)
         return out
 

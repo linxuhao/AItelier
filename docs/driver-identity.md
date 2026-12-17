@@ -63,6 +63,38 @@ Identity is derived from the raw credential only, never from tool arguments.
 A registered driver's `director_identity` (director messaging) must be its id
 or `<id>/<label>`; a mismatch is refused (`invalid_request`).
 
+## Unauthorized MCP denials and onboarding
+
+Every MCP tool call (`/mcp`) is authorized per tool, not by HTTP method. A
+refusal names the credential kind expected on that route and the document and
+command that issue one:
+
+| Route | Expected credential | How to get it |
+|---|---|---|
+| Public Cloudflare tunnel (`Cf-Ray` present) | external token `X-AItelier-MCP-External-Token` (public driver `public`) | operator sets `AITELIER_MCP_EXTERNAL_TOKEN`; for a LAN driver credential use the row below |
+| LAN / loopback | registered driver token in `X-AItelier-Driver-Token` (State-only service: `Authorization: Bearer`) | `python3 scripts/driver_token.py self-register <id> --display-name "<name>"` |
+| Owner CLI off-tunnel | legacy `X-AItelier-Admin-Token` | owner's `.env` admin token |
+| Owner browser via Cloudflare Access | allowlisted email (`AITELIER_WRITERS`) | owner's Access login |
+
+The appended credential guidance is identical for every denied call on a route
+(missing, malformed or unknown credential alike); only an authz detail/code
+prefix on a call that reached the write gate can vary. It never states whether
+any token exists, is configured, or matched, and on a Cloudflare request it
+names the allowlisted Access login because driver/admin token headers are
+accepted off-tunnel only. It points at this document (`docs/driver-identity.md`)
+and `scripts/driver_token.py self-register <id>` so a new agent can find the
+onboarding path from the error itself.
+
+`driver_whoami` is the onboarding probe: an unauthenticated caller (including
+one reaching the public tunnel without the external token) receives
+`kind: "anonymous"`, `actor: null`, `driver_id: null`, `is_admin: false` and an
+`onboarding` object with the expected credential headers, this document and the
+self-register command, instead of a bare `unauthorized` error. Authorization is
+otherwise unchanged: every tool that was previously refused is still refused
+for the anonymous caller — private State reads, traces, novel data and all
+writes remain closed — and the public tunnel still requires
+`X-AItelier-MCP-External-Token` for every tool other than `driver_whoami`.
+
 Feature off (the default) keeps every verdict and every recorded actor
 byte-identical to the pre-P0 behavior and creates no tables.
 

@@ -245,6 +245,191 @@ def test_an_access_jwt_without_cf_ray_does_not_demand_the_external_token(monkeyp
     mcp_router._authorize("_probe_read", object())   # must not raise
 
 
+def test_tunnel_denial_names_credential_kind_and_onboarding_without_existence_leak(monkeypatch):
+    """A tunnel refusal tells a new agent which credential the route expects
+    and where to get one, and the text is identical whether the header is
+    missing, wrong or a prefix — it says nothing about token existence."""
+    monkeypatch.setitem(_TOOL_KIND, "_probe_read", "read")
+    monkeypatch.setattr(mcp_router, "_EXTERNAL_TOKEN", "tok-123")
+    messages = []
+    for req in (_Req(token=None), _Req(token="wrong"), _Req(token="tok-12")):
+        monkeypatch.setattr(mcp_router, "_request_from", lambda ctx, r=req: r)
+        with pytest.raises(ToolDenied) as exc:
+            mcp_router._authorize("_probe_read", object())
+        messages.append(str(exc.value))
+    monkeypatch.setattr(mcp_router, "_EXTERNAL_TOKEN", "another-secret-456")
+    req = _Req(token="wrong")
+    monkeypatch.setattr(mcp_router, "_request_from", lambda ctx, r=req: r)
+    with pytest.raises(ToolDenied) as exc:
+        mcp_router._authorize("_probe_read", object())
+    messages.append(str(exc.value))
+    assert len(set(messages)) == 1, messages
+    msg = messages[0]
+    assert msg.startswith("unauthorized")
+    assert "X-AItelier-MCP-External-Token" in msg
+    assert "docs/driver-identity.md" in msg
+    assert "scripts/driver_token.py self-register" in msg
+    lowered = msg.lower()
+    for forbidden in ("tok-123", "another-secret-456", "configured", "exists",
+                      "valid", "invalid", "present"):
+        assert forbidden not in lowered, (forbidden, msg)
+
+
+def test_unauthorized_state_tool_denial_names_credential_and_doc(monkeypatch):
+    """The same guidance reaches private State tools on both denial paths:
+    tunnel refusal and the off-loopback no-identity verdict."""
+    monkeypatch.setitem(_TOOL_KIND, "state_graph_read", "read")
+    monkeypatch.setattr(mcp_router, "_EXTERNAL_TOKEN", "tok-123")
+    monkeypatch.setattr(mcp_router, "_request_from", lambda ctx: _Req(token=None))
+    with pytest.raises(ToolDenied) as exc:
+        mcp_router._authorize("state_graph_read", object())
+    tunnel_msg = str(exc.value)
+    assert "X-AItelier-MCP-External-Token" in tunnel_msg
+    assert "docs/driver-identity.md" in tunnel_msg
+    assert "scripts/driver_token.py self-register" in tunnel_msg
+
+    monkeypatch.setattr(mcp_router, "_EXTERNAL_TOKEN", "")
+    monkeypatch.setattr(mcp_router, "_request_from", lambda ctx: None)
+    monkeypatch.setattr(mcp_router.authz, "gate_enabled", lambda: True)
+    with pytest.raises(ToolDenied) as exc:
+        mcp_router._authorize("state_graph_read", object())
+    local_msg = str(exc.value)
+    assert "no verifiable identity" in local_msg
+    assert "X-AItelier-Driver-Token" in local_msg
+    assert "docs/driver-identity.md" in local_msg
+    assert "scripts/driver_token.py self-register" in local_msg
+
+
+def test_authenticated_but_unprivileged_write_denial_keeps_code_and_adds_guidance(monkeypatch):
+    monkeypatch.setitem(_TOOL_KIND, "_probe_write", "write")
+    monkeypatch.setattr(mcp_router, "_EXTERNAL_TOKEN", "")
+    monkeypatch.setattr(mcp_router, "_request_from", lambda ctx: _Req(cf_ray=False))
+    monkeypatch.setattr(mcp_router.authz, "gate_enabled", lambda: True)
+    monkeypatch.setattr(mcp_router.authz, "request_can_write", lambda r: False)
+    monkeypatch.setattr(mcp_router.authz, "write_denial_reason",
+                        lambda r: mcp_router.authz.WRITE_DENIED_NOT_AUTHENTICATED)
+    with pytest.raises(ToolDenied) as exc:
+        mcp_router._authorize("_probe_write", object())
+    msg = str(exc.value)
+    assert mcp_router.authz.WRITE_DENIED_NOT_AUTHENTICATED in msg
+    assert "X-AItelier-Driver-Token" in msg
+    assert "docs/driver-identity.md" in msg
+    assert "scripts/driver_token.py self-register" in msg
+
+
+def test_cloudflare_write_denial_guidance_names_access_login(monkeypatch):
+    """On a Cloudflare route driver/admin token headers are rejected, so the
+    guidance names the allowlisted Access login and marks those headers
+    off-tunnel only instead of presenting them as expected here."""
+    monkeypatch.setitem(_TOOL_KIND, "_probe_write", "write")
+    monkeypatch.setattr(mcp_router, "_EXTERNAL_TOKEN", "")
+    monkeypatch.setattr(mcp_router, "_request_from", lambda ctx: _Req(cf_ray=True))
+    monkeypatch.setattr(mcp_router.authz, "gate_enabled", lambda: True)
+    monkeypatch.setattr(mcp_router.authz, "request_can_write", lambda r: False)
+    monkeypatch.setattr(mcp_router.authz, "write_denial_reason",
+                        lambda r: mcp_router.authz.WRITE_DENIED_NOT_AUTHENTICATED)
+    with pytest.raises(ToolDenied) as exc:
+        mcp_router._authorize("_probe_write", object())
+    msg = str(exc.value)
+    assert "allowlisted Cloudflare Access login on this Cloudflare route" in msg
+    assert "off-tunnel only" in msg
+    assert mcp_router.authz.WRITE_DENIED_NOT_AUTHENTICATED in msg
+    assert "docs/driver-identity.md" in msg
+
+
+def test_driver_whoami_tunnel_authorization_denial_is_informative(monkeypatch):
+    """`_authorize` still refuses the tunnel caller (the gate decision is
+    unchanged); its denial also names the credential and doc/command."""
+    monkeypatch.setitem(_TOOL_KIND, "driver_whoami", "read")
+    monkeypatch.setattr(mcp_router, "_EXTERNAL_TOKEN", "tok-123")
+    monkeypatch.setattr(mcp_router, "_request_from", lambda ctx: _Req(token=None))
+    with pytest.raises(ToolDenied) as exc:
+        mcp_router._authorize("driver_whoami", object())
+    msg = str(exc.value)
+    assert "X-AItelier-MCP-External-Token" in msg
+    assert "docs/driver-identity.md" in msg
+    assert "scripts/driver_token.py self-register" in msg
+
+
+def _tunnel_call(client, name, arguments=None, extra_headers=None):
+    headers = {**MCP_HEADERS, "Cf-Ray": "abc123", **(extra_headers or {})}
+    return client.post("/mcp", json={
+        "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments or {}},
+    }, headers=headers)
+
+
+def test_driver_whoami_answers_anonymous_over_tunnel_with_onboarding(client, monkeypatch):
+    """An unauthenticated tunnel caller gets a useful anonymous answer instead
+    of the old bare `denied: unauthorized`, with the same non-leaking payload
+    for a missing or wrong external token."""
+    monkeypatch.setattr(mcp_router, "_EXTERNAL_TOKEN", "tok-123")
+    monkeypatch.setattr(mcp_router.authz, "driver_registry", lambda: None)
+    _initialized(client)
+    payloads = []
+    for extra in ({}, {"X-AItelier-MCP-External-Token": "wrong"}):
+        r = _tunnel_call(client, "driver_whoami", {}, extra)
+        assert r.status_code == 200, r.text
+        result = r.json()["result"]
+        assert result.get("isError") is not True, result
+        payload = json.loads(result["content"][0]["text"])
+        payloads.append(payload)
+        assert payload["kind"] == "anonymous"
+        assert payload["actor"] is None and payload["driver_id"] is None
+        assert payload["is_admin"] is False
+        assert payload["enabled"] is False
+        onboarding = payload["onboarding"]
+        assert onboarding["doc"] == "docs/driver-identity.md"
+        assert "scripts/driver_token.py self-register" in onboarding["command"]
+        assert onboarding["expected_credentials"]["public_tunnel"] == (
+            "X-AItelier-MCP-External-Token")
+        serialized = json.dumps(payload)
+        assert "tok-123" not in serialized and "wrong" not in serialized
+    assert payloads[0] == payloads[1]
+
+
+def test_driver_whoami_answers_anonymous_without_credentials_on_loopback(
+        client, tmp_path, monkeypatch):
+    from core.drivers import DriverRegistry
+    from core.state_database import StateDatabase
+    registry = DriverRegistry(StateDatabase(str(tmp_path / "drivers.sqlite")),
+                              "pepper-" * 8)
+    monkeypatch.setattr(mcp_router, "_EXTERNAL_TOKEN", "")
+    monkeypatch.setattr(mcp_router.authz, "driver_registry", lambda: registry)
+    monkeypatch.setattr(mcp_router.authz, "gate_enabled", lambda: True)
+    monkeypatch.setattr(mcp_router.authz.cf_access,
+                        "email_from_request_headers", lambda *a, **k: None)
+    _initialized(client)
+    r = _rpc(client, "tools/call", {"name": "driver_whoami", "arguments": {}}, rpc_id=42)
+    assert r.status_code == 200, r.text
+    result = r.json()["result"]
+    assert result.get("isError") is not True, result
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["kind"] == "anonymous"
+    assert payload["enabled"] is True
+    assert payload["onboarding"]["doc"] == "docs/driver-identity.md"
+    assert "scripts/driver_token.py self-register" in payload["onboarding"]["command"]
+    assert "X-AItelier-Driver-Token" in json.dumps(payload)
+
+
+def test_private_state_tools_still_denied_anonymously_over_tunnel(client, monkeypatch):
+    monkeypatch.setattr(mcp_router, "_EXTERNAL_TOKEN", "tok-123")
+    monkeypatch.setattr(mcp_router.authz, "driver_registry", lambda: None)
+    monkeypatch.setattr(mcp_router.authz, "gate_enabled", lambda: True)
+    _initialized(client)
+    r = _tunnel_call(client, "state_graph_read",
+                     {"action": "list_projects", "arguments": {}})
+    assert r.status_code == 200, r.text
+    result = r.json()["result"]
+    assert result.get("isError") is True, result
+    body = result["content"][0]["text"]
+    assert "denied:" in body
+    assert "X-AItelier-MCP-External-Token" in body
+    assert "docs/driver-identity.md" in body
+    assert "scripts/driver_token.py self-register" in body
+    assert "tok-123" not in body
+
+
 # ── The whole surface, over the wire ─────────────────────────────────────────
 
 @pytest.fixture

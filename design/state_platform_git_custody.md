@@ -1,6 +1,6 @@
 # Per-project platform Git custody for delivered candidates (design only)
 
-Status: design proposal (revision 2, round-1 review findings incorporated), source
+Status: design proposal (revision 3, round-1 and round-2 review findings incorporated), source
 baseline `5b34e550b78cbdd1a21bb8e41bafe3df669964e3` (main after the interim 640 MiB
 cap). This document changes no code and authorizes no migration, deletion, GC,
 fsck enablement or offline compaction. Implementation starts only after reviewer
@@ -11,12 +11,14 @@ GO; migration, deletion and compaction each need separate owner approval.
 Replace the per-row SQLite payload store (`state_git_bundle_store`, raw keyframes
 plus zstd-prefix deltas) with **one private bare Git repository per State
 project**, owned by the State service. State keeps only identity, checksum,
-custody and maintenance state in SQLite. A delivery may be a full bundle (still
-accepted up to the current 640 MiB `MAX_BUNDLE_BYTES`) or a thin delta against an
-authorized commit of the **same project** (delta file bounded to
-`MAX_DELTA_BUNDLE_BYTES`); State stores only objects the project repository does
-not already have. A delta is optional and becomes mandatory only when a full
-bundle is too large or the producer chooses it.
+custody and maintenance state in SQLite. A delivery may be a full bundle or a
+thin delta against an authorized commit of the **same project**. Both descriptors
+are bounded by the same file-size limit, the current 640 MiB `MAX_BUNDLE_BYTES`,
+because both take the same quarantine intake path. State stores only objects the
+project repository does not already have. A delta is optional and becomes
+mandatory only when a full bundle is too large or the producer chooses it; if a
+single change's bundle exceeds the cap, the refusal tells the producer to split
+it into several commits delivered in sequence.
 
 The owner-approved direction has four properties this design preserves:
 
@@ -34,7 +36,8 @@ The owner-approved direction has four properties this design preserves:
 Out of scope and unchanged: `artifact_ref` remains the 40-hex commit SHA;
 `state_git_artifacts` rows remain immutable; historical release rows and evidence
 remain valid; the 30-day acceptance-receipt retention rule (owner ruling
-2026-12-09) remains the release rule.
+2026-12-09) remains the release rule, with the reviewer's S6 proposal to defer
+new-store release/GC at first launch pending an owner ruling (section 5.2).
 
 Two inherited constraints this design must account for:
 
@@ -54,16 +57,19 @@ Two inherited constraints this design must account for:
   serialization to this design). This trigger belongs to the interim cap, not to
   platform Git storage itself.
 
-Measured state on 2026-12-17 (read-only queries on the live State DB):
-`state_git_artifacts` has 4,143 rows = **1,389 present** + **2,754 released**
-(matching the 2,754 release-ledger rows); 2,924 typed `state-db:` refs and 1,219
-legacy absolute-path refs; every inline `bundle_bytes` length 0; 16 projects have
-external `git-sha1` attempts; database file 133,067,546,624 B; `/home` free about
-137 GiB after the interim measurement scratch was removed. The owner task brief
-names 62 commits reported absent from one checked project repository; the
-round-1 review did not prove no other copy exists anywhere, so they are the
-first-priority export batch and every one is verified before its old row is
-deleted. Migration and acceptance count **1,389 present** rows, not 4,143.
+Measured state on 2026-12-17 (read-only queries on the live State DB; a point in
+time, not a constant): `state_git_artifacts` had 4,143 rows = 1,389 present +
+2,754 released (matching the 2,754 release-ledger rows); the reviewer read 1,390
+present later the same day as deliveries arrived. Present rows change daily, so
+migration and acceptance use **the actual present-row count read at migration
+start**, not a fixed number; released artifacts need no bytes. At that baseline:
+2,924 typed `state-db:` refs and 1,219 legacy absolute-path refs; every inline
+`bundle_bytes` length 0; 16 projects have external `git-sha1` attempts; database
+file 133,067,546,624 B; host filesystem free about 137 GiB after the interim
+measurement scratch was removed. The owner task brief names 62 commits reported absent from
+one checked project repository; the round-1 review did not prove no other copy
+exists anywhere, so they are the first-priority export batch and every one is
+verified before its old row is deleted.
 
 ## 2. Storage and identity model
 
@@ -83,7 +89,8 @@ Each repository has mode 0700 and:
 - no shallow file, no grafts, no hooks (`core.hooksPath` points at an empty
   directory), `gc.auto=0`, `receive.autogc=false`, `core.logAllRefUpdates=false`,
   `transfer.fsckObjects=true`, `fetch.fsckObjects=true`,
-  `pack.threads=1`, `core.fsync=committed`;
+  `pack.threads=1`, `core.fsync=all` (`committed` covers objects but not refs; a
+  power loss must not leave a committed DB row without its ref);
 - never served over network or filesystem to any process except the State backend
   and the owner-run migration/release/maintenance/backup tools (same host path
   under the existing bind mount).
@@ -135,11 +142,15 @@ add:
   for a migrated old row `bundle_sha256` remains the historical recorded value and
   `closure_sha256` is computed once during export.
 - Private `state_git_custody_intake(intake_id PK, project_id, commit_sha,
-  base_commit_sha, kind, state, owner_pid, owner_pid_start, owner_boot_id,
-  created_at, updated_at)`. `state` is
-  `fetching`/`verified`/`promoting`/`committed`/`abandoned`. Process identity
-  (`pid` + `/proc/<pid>/stat` starttime + kernel boot id) decides whether an intake
-  is alive; `expires_at` alone is not used.
+  base_commit_sha, kind, state, quarantine_path, created_at, updated_at)`.
+  `state` is `fetching`/`verified`/`promoting`/`committed`/`abandoned`. Liveness
+  is a kernel `flock` on the intake's own lock file inside its quarantine
+  directory (`quarantine/<intake_id>/intake.lock`), held exclusively by the
+  intake process from before its row is inserted until cleanup. The kernel
+  releases it on process exit; any other process that can acquire it
+  (non-blocking) knows the intake is dead. This works across containers/PID
+  namespaces and host maintenance tasks because it is the same host kernel and
+  filesystem. No pid, starttime, boot id or `expires_at` is used for liveness.
 - Private `state_git_custody_pins(pin_id PK, project_id, base_commit_sha, ref_name,
   intake_id, created_at)`. Release planning excludes pinned commits; pins are also
   refs in the project repository so GC marks their closure.
@@ -207,13 +218,16 @@ Descriptors (exact JSON field names fixed in the implementation contract):
 - Full bundle: existing `git_bundle: {"path", "sha256"}` — absolute State-host
   path + SHA-256, regular no-follow file, bounded by `MAX_BUNDLE_BYTES` (640 MiB
   now). Accepted for any project, **also when the project already has present
-  commits**; State stores only the objects the project repository lacks. A full
-  bundle over 640 MiB is refused when a present base exists, with an error naming
-  available bases and the delta requirement.
+  commits**; State stores only the objects the project repository lacks.
 - Delta bundle: `path`, `sha256`, and declared `base_commit` — regular no-follow
-  file bounded by `MAX_DELTA_BUNDLE_BYTES` (128 MiB initial value; freeze after
-  implementation measurement). Delta is optional whenever a full bundle is within
-  cap, and mandatory for a change whose full bundle exceeds cap.
+  file bounded by the **same `MAX_BUNDLE_BYTES` (640 MiB)** as a full bundle; a
+  delta bundle must carry at least one prerequisite line (a bundle with none is
+  treated as a full bundle). Delta is optional whenever a full bundle is within
+  cap, and mandatory for a change whose full bundle exceeds cap. If a single
+  change's bundle still exceeds `MAX_BUNDLE_BYTES`, State refuses before Git with
+  an error telling the producer to split the change into several commits and
+  deliver them in sequence (each within the cap). There is no separate delta cap
+  or two-cap gap.
 - **Base discovery**: a project-scoped authenticated State read (for example
   `bundle_bases`; final action name in the implementation contract) returns the
   requesting project's present custody commits, newest first, bounded (the most
@@ -222,34 +236,36 @@ Descriptors (exact JSON field names fixed in the implementation contract):
   chooses a returned commit that is an ancestor of its candidate (or shares the
   most content, measured locally with a dry `pack-objects`) and declares it as
   `base_commit`; the driver guide tells producers to use this read. State validates
-  the declared base is a present same-project custody commit. If the candidate's
-  full bundle exceeds 640 MiB and all bases are released/absent (base listing
-  empty), State accepts a **large bootstrap** through the same quarantine streaming
-  path with no fixed bundle-size ceiling, bounded only by the configured disk-free
-  floor and fixed Git timeout; it is stored as `intake_kind=bootstrap`. A project
-  repository whose refs are all released is reclaimed by GC (section 5.2), so its
-  disk footprint does not block the bootstrap. If a candidate is delivered again
-  after its commit was released, see 3.2 (refused).
+  the declared base is a present same-project custody commit. A project repository
+  whose refs are all released is reclaimed by GC (section 5.2). If no present base
+  exists, the only entry is a full bootstrap bundle, which must itself fit
+  `MAX_BUNDLE_BYTES`; if its full history exceeds the cap, State refuses before
+  Git with an explicit error naming the cap and the absence of a present base
+  (splitting commits cannot fix that case because there is no base to delta
+  against; resolving it needs a present base, an owner-approved cap change, or
+  another policy ruling). If a candidate is delivered again after its commit was
+  released, see 3.2 (refused).
 
 Bundle header validation before any promotion:
 
 - Standard v2 bundle, exactly one head, which must be the candidate commit matching
   the reported artifact. No shallow/graft/alternates markers, no second head.
-- One **or more** prerequisite lines (`-<oid>`). Every prerequisite must exist in
-  the project repository and must be the declared base itself or an ancestor of
-  the declared base (`git merge-base --is-ancestor <prereq> <base>`); merge commits
-  with multiple prerequisites are therefore accepted, while any prerequisite
-  outside the authorized base's ancestry is refused before promotion. No
+- A delta bundle has **one or more** prerequisite lines (`-<oid>`). Every
+  prerequisite must exist in the project repository and must be the declared base
+  itself or an ancestor of the declared base (`git merge-base --is-ancestor
+  <prereq> <base>`); merge commits with multiple prerequisites are therefore
+  accepted, while any prerequisite outside the authorized base's ancestry is
+  refused before promotion. No
   requirement that a delivered pack contain no object already reachable from the
   base: reverting a file legitimately resends an old blob; promotion removes
   duplicates by object id.
-- For a delta, a prerequisite list may be empty only if the candidate closure is
-  fully contained in the base closure except for new objects? (A thin bundle
-  against an unrelated base may still carry all needed objects.) State never
-  requires the producer to resend base objects; objects already in the project
-  repository are skipped at promotion.
-- Reconstructed snapshot size is not capped in SQLite or Python memory (cap on the
-  delivered delta file only); verification streams through Git commands with the
+- A bundle with no prerequisite lines is always handled as a **full bundle**
+  (bootstrap rules), never as a delta; a bundle delivered with a delta descriptor
+  must carry at least one prerequisite line. State never requires the producer to
+  resend base objects; objects already in the project repository are skipped at
+  promotion.
+- Reconstructed snapshot size is not capped in SQLite or Python memory (the cap is
+  on the delivered bundle file, shared by both descriptors); verification streams through Git commands with the
   existing fixed timeouts, and a disk-free preflight checks the project custody
   filesystem has room for quarantine objects plus the configured free-space floor
   before fetching.
@@ -257,39 +273,53 @@ Bundle header validation before any promotion:
 ### 3.2 Quarantine intake, promotion and crash-safe ordering
 
 Per-project lock: `<project-repo>/aitelier.lock`, an `fcntl.flock`. Read-only
-verification holds a shared lock (so GC/repack cannot delete packs under it);
-ref/promotion/repair/GC mutate under an exclusive lock. Lock ordering rule: repo
+verification **and materialization** hold a shared lock (so GC/repack cannot
+replace packs under a running fetch or check); ref/promotion/repair/GC mutate
+under an exclusive lock. Lock ordering rule: repo
 lock is acquired **before** any SQLite write transaction that inserts a present
 row or deletes a ref; no path holds the SQLite write lock while acquiring the repo
 lock, so the two cannot deadlock. SQLite write locks are never held across Git,
 hashing, normalization or quarantine work.
 
-1. **Admission (short DB tx, no Git)**: validate descriptor shape/digest/size;
-   resolve declared base within the requester's project (uniform refusal for
-   unknown/foreign/released/malformed base — no Git command, no side effect, same
-   text and timing class as an absent id); insert `state_git_custody_intake`
-   (`fetching`, owner pid+starttime+boot id, kind) and, if a base is used, a pin
-   row; commit. If any pin cannot be inserted because the base is released,
-   refuse. Release planning skips pinned commits, so the base cannot be released
-   while the pin row exists.
+1. **Admission (short DB tx, no Git)**: validate descriptor shape and stat size
+   against `MAX_BUNDLE_BYTES` (regular no-follow); create the private quarantine
+   directory and its lock file and acquire the exclusive `flock` (held until
+   cleanup); resolve declared base within the requester's project (uniform refusal
+   for unknown/foreign/released/malformed base — no Git command, no side effect,
+   same text and timing class as an absent id); insert `state_git_custody_intake`
+   (`fetching`, quarantine path, kind) and, if a base is used, a pin row; commit.
+   If admission fails or the DB transaction rolls back, release the lock and
+   remove the quarantine directory. If any pin cannot be inserted because the
+   base is released, refuse. Release planning skips pinned commits, so the base
+   cannot be released while the pin row exists.
 2. **Pin ref**: under the project repo exclusive lock, create
    `refs/aitelier/pins/<pin_id>/<base>` (if absent) and release the lock; on any
    subsequent failure remove it in cleanup. This ref keeps base objects marked
    during GC.
-3. **Quarantine (outside the project repo, shared project repo lock)**: create a
-   temporary private bare quarantine directory
+3. **Quarantine (outside the project repo, shared project repo lock)**: use the
+   private bare quarantine directory
    `~/.AItelier/state-git-custody/quarantine/<intake_id>/` on the same filesystem,
    with the **own project repository's objects as a read-only alternate** (no other
-   project is reachable). Fetch/index the bundle into quarantine with
-   `transfer.fsckObjects=true` and `fetch.fsckObjects=true` (new objects are checked
-   on entry); parse the bundle header and validate prerequisites (3.1). Verify:
+   project is reachable). **Stream-copy the source file once** into a private file
+   inside quarantine (bounded chunks, bounded memory, never read the whole file),
+   computing SHA-256 while copying; compare the completed SHA-256 and copied size
+   to the descriptor and refuse on mismatch. Fetch/index **only that copied file**
+   (never the original path, so a file swapped after admission cannot be read) into
+   quarantine with `transfer.fsckObjects=true` and `fetch.fsckObjects=true` (new
+   objects are checked on entry); parse the bundle header and validate prerequisites
+   (3.1). Verify:
    - `git rev-parse <commit>^{commit}` equals the reported artifact and
      `<commit>^{tree}` equals the verified tree;
    - `git rev-list --objects --missing=print <commit>` lists no missing object
      (closure complete through quarantine + own project alternate); only
      commit/tree/blob objects; submodule gitlinks are not fetched;
-   - compute the canonical closure digest (2.3) and compare with the tree/closure
-     of any existing artifact or custody row (conflict refuses and rolls back);
+   - compute the canonical closure digest (2.3). If a `state_git_custody` row
+     exists, compare against its `closure_sha256` (mismatch refuses and rolls
+     back). **Never compare the new closure digest to an artifact row's
+     `bundle_sha256` when that row predates custody/migration** (old meaning). If
+     no custody row exists, compare the verified tree against the existing artifact
+     row (if any) and add the custody row after promotion with the computed closure
+     digest, leaving the artifact `bundle_sha256` untouched;
    - **no per-delivery full-repository `git fsck`**: `git fsck <commit>` scans
      unrelated objects and would make every delivery cost grow with repository
      size (an unrelated corrupt loose object makes it fail); incoming-object
@@ -298,7 +328,8 @@ hashing, normalization or quarantine work.
    Any failure deletes the quarantine directory, marks the intake failed, clears
    the pin, and leaves the project repository and its objects untouched.
 4. **Promote only missing objects (exclusive project repo lock)**: re-check the
-   intake row is still live/owned and the project/commit is not released. Compute
+   intake row is still active and owned by this live process (the quarantine lock
+   is still held) and the project/commit is not released. Compute
    the closure's objects not already present in the project repository (object-id
    set difference against the project repository's object store); pack and index
    **only those missing objects** from quarantine into the project repository
@@ -319,9 +350,13 @@ hashing, normalization or quarantine work.
    today's `report_external_attempt`), reject if the artifact/custody row is
    released (`commit_released`, below), insert-once the `state_git_artifacts` row
    (empty `bundle_bytes`, new typed closure ref, closure digest in `bundle_sha256`)
-   if absent, verify an existing artifact's tree and closure digest and do not
-   rewrite it, insert/verify `state_git_custody` (present) and `state_git_projects`,
-   insert the external observation and event, mark intake `committed`; commit.
+   if absent; verify an existing artifact's tree and, when `state_git_custody`
+   already has a row, its `closure_sha256`; never compare the new closure digest
+   with an old artifact row's historical `bundle_sha256`. If the artifact predates
+   custody (migrated/old row), add the custody row with the computed closure digest
+   and leave the artifact row untouched. Insert/verify `state_git_custody`
+   (present) and `state_git_projects`, insert the external observation and event,
+   mark intake `committed`; commit.
    Because every writer that creates a present row or deletes a ref does so under
    this same exclusive repo lock, a recovery sweep cannot delete a ref between
    another writer's ref acceptance and DB commit (M8 race). Release the repo lock,
@@ -332,16 +367,24 @@ hashing, normalization or quarantine work.
    sample).
 
 6. **Crash recovery and races**:
-   - **Process liveness**: an intake is live only if its recorded
-     `owner_pid`, `/proc/<pid>/stat` starttime and kernel boot id still match a
-     running process (startup after a backend restart marks all old-process intakes
-     dead immediately). A timeout/`expires_at` alone never declares an intake dead.
-   - **Dead intake recovery** runs under the project repo exclusive lock. Fresh DB
-     read: if a present custody row exists for (project, commit), keep the final
-     ref and clean only quarantine/pin/intake rows. If another live intake (by
-     process identity) exists for (project, commit), leave the final ref for it.
-     Only if neither a present row nor another live intake exists, and after
-     re-reading DB while holding the exclusive lock, delete the final ref (a tiny
+   - **Process liveness = quarantine flock**: an intake is live while its
+     exclusive `flock` on `quarantine/<intake_id>/intake.lock` is held. A sweeper
+     (backend or host maintenance task) tries a non-blocking exclusive lock on that
+     file: `EWOULDBLOCK`/`EAGAIN` means live, leave it alone; success means the
+     owner process has exited and the kernel released the lock, so the sweeper now
+     owns recovery of that intake. This is identical across container PID
+     namespaces and host systemd tasks (same kernel/filesystem). Pid, starttime,
+     boot id and timeouts never declare an intake dead, and the sweeper must not
+     clean quarantine or pin refs of a live intake. A missing lock file or
+     quarantine directory is treated as a dead intake whose cleanup is retried
+     idempotently.
+   - **Dead intake recovery** runs under the project repo exclusive lock and only
+     after acquiring the dead intake's quarantine flock. Fresh DB read: if a
+     present custody row exists for (project, commit), keep the final ref and clean
+     only quarantine/pin/intake rows. If another live intake (its lock is held)
+     exists for (project, commit), leave the final ref for it. Only if neither a
+     present row nor another live intake exists, and after re-reading DB while
+     holding the exclusive lock, delete the final ref (a tiny
      `update-ref`; the lock prevents a concurrent present-row commit), remove
      quarantine/pin, mark intake `abandoned`. If the process dies after final ref
      before DB commit, this removes the orphan ref; if it dies after DB commit
@@ -396,7 +439,10 @@ again in State:
   project's platform repository into the destination project repository through
   its ref (`git fetch --no-tags --no-recurse-submodules <project-platform-repo>
   refs/aitelier/custody/<commit>:refs/aitelier/artifacts/<commit>`), so Git sends
-  only objects the destination lacks. Verify commit/tree and closure connectivity
+  only objects the destination lacks. Materialization holds the project
+  repository shared lock for the whole fetch and verification, so GC/repack cannot
+  replace packs under it; other shared readers and intakes still run concurrently.
+  Verify commit/tree and closure connectivity
   (`git rev-list --objects --missing=print <commit>` clean) in the destination,
   preserving the existing destination contract. Do not build a complete temporary
   bundle/repo or repack the whole closure per materialization (two full passes and
@@ -490,13 +536,16 @@ GC must repack and then prune:
 2. Mark reachable closure from all present custody refs and all pin refs; released
    refs are not marked (they were deleted). Shared objects survive while any
    present ref or pin reaches them.
-3. Run `git repack -Ad` (repack reachable objects into one pack and delete
-   redundant packs; unreachable packed objects are dropped to loose) followed by
-   `git prune --expire=now` (delete the loose unreachable objects). Verify with
+3. Run `git repack -a -d` (repack reachable objects into one pack and remove
+   redundant packs; no `-A` loose-object staging of unreachable objects, which
+   would duplicate temporary disk under the exclusive lock) followed by
+   `git prune --expire=now` (delete loose unreachable objects). Verify with
    `git count-objects -v` (`count`, `in-pack`, `size-pack`), `du` and a read
-   check of every present ref (`rev-list --objects --missing=print` clean). The
-   round-1 measurement showed `repack -Ad` + `prune --expire=now` shrinks the
-   repository to zero when no refs remain, while `git prune` alone does not.
+   check of every present ref (`rev-list --objects --missing=print` clean).
+   Round-1 measured `repack -Ad` + `prune --expire=now` shrinking the repository
+   to zero when no refs remain while `git prune` alone does not; per review S3
+   the design uses `repack -a -d` + `prune --expire=now`, whose shrink is
+   re-measured in acceptance 8.5 before enabling.
 4. Schedule: daily per-project maintenance (same retention unit or a separate
    daily unit), running only for projects with deleted refs/since last repack;
    repack is serialized per project and never across projects. Before enabling,
@@ -515,11 +564,26 @@ GC must repack and then prune:
    temporary disk against the free-space floor and lock duration; if any bound
    would be crossed, skip this run (retry next scheduled pass). These are design
    bounds to validate, not measured claims; each run records actuals in
-   `state_git_gc_runs`.
+   `state_git_gc_runs`. Record `result=skipped` on a bound/lock skip; three
+   consecutive skipped GC runs for a project raise an alert (S4), so a bound set
+   too tight cannot silently stop reclamation forever.
 5. Record before/after object counts and bytes, reclaimed bytes, peak RSS, time and
    result in `state_git_gc_runs`; log success/failure and alert on failure. The
    release ledger records logical release only; physical reclamation is reported
    by GC accounting, never claimed by an immutable release row.
+
+**First-launch staging (review S6, pending owner ruling on the 30-day rule)**:
+from an implementation standpoint the recommended first launch enables intake,
+readers, backup, periodic fsck and pack consolidation (`git repack -a -d` only,
+no ref deletion, no `git prune`), while the new-store 30-day release, ref
+deletion and GC path stays behind a disabled flag until a project repository
+exceeds an agreed size or the owner rules otherwise. Dedup makes the new store
+small (the review measured 987 commits at about 755 MiB), so releasing refs saves
+little at first while most deletion risk and complexity sits in that path; the
+old-store 30-day release path keeps running unchanged. This would change the
+owner's 2026-12-09 rule for the new store, so it needs the owner's decision;
+acceptance 8.6 and the destructive half of 8.5 then gate the later enablement,
+not the first launch.
 
 **Periodic full fsck (M9)**: because dedup leaves one stored object shared by many
 versions, one corrupt object can affect many commits. Run `git fsck --strict
@@ -538,17 +602,22 @@ release pass calls both old and new release paths until the old store is empty.
 
 ## 6. Migration (separate owner approval)
 
-Source of truth is the State DB, never a project repository. Only **1,389
-present** artifacts need export (the other 2,754 are released and need no bytes);
-the 62 commits reported absent from one checked project repository are the
-first-priority export batch and are verified individually (they are not assumed
-to exist nowhere else). Project ownership is derived from State project ids on
+Source of truth is the State DB, never a project repository. Exactly the
+artifacts read as present at migration start need export (1,389 at the
+2026-12-17 baseline; the reviewer read 1,390 later that day -- the count is
+measured, not fixed); released artifacts need no bytes. The 62 commits reported
+absent from one checked project repository are the first-priority export batch
+and are verified individually (they are not assumed to exist nowhere else).
+Project ownership is derived from State project ids on
 attempts/evidence/receipts/history links; run_isolation run ids are never used. An
 artifact with no owning State project is not exported to any project repository and
 stays in the old store (not deleted at M5) until mapped.
 
-- **M0 — inventory/dry-run (no writes)**: list each of the 1,389 present artifacts,
-  its owning State projects, legacy vs typed ref shape, the 62 priority list, and
+- **M0 — inventory/dry-run (no writes)**: read and record the actual present-row
+  count and watermark (point-in-time 2026-12-17 baseline: 4,143 total = 1,389
+  present + 2,754 released; 1,390 present was read later that day), and list each
+  present artifact, its owning State projects, legacy vs typed ref shape, the 62
+  priority list, and
   a disk/time projection from a sampled export rehearsal. Verify
   `load_stored_bundle` succeeds and old digest matches for sampled rows; fail
   closed on any digest mismatch (list the row, do not export corrupt bytes). Measure
@@ -671,20 +740,33 @@ performance number is frozen before measurement.
    after final ref before DB, after DB before cleanup, after release ledger before
    ref delete; (c) release vs ref deletion with concurrent intake; (d) GC with a
    live pin keeps pinned base objects; (e) GC with a shared object still reached
-   by another present commit keeps it; (f) process death detected by pid/starttime/
-   boot id (not expiry) cleans dead quarantine/final refs only when no present row
-   and no live intake exists. After every restart: no reader-visible false custody,
+   by another present commit keeps it; (f) lock-file liveness: a host maintenance
+   task attempting recovery while an intake inside the container still holds its
+   quarantine `flock` cannot acquire it and must not clean quarantine, final ref or
+   pin; after the owner exits or is killed (kernel releases flock), recovery
+   acquires the lock and cleans dead quarantine/final refs only when no present row
+   and no live intake exists; (g) missing quarantine path/lock is retried
+   idempotently. After every restart: no reader-visible false custody,
    every present row materializes to its exact tree, released commits refuse with
    `released`, shared objects survive.
 3. **Bundle contract and cap**: full bundle ≤640 MiB accepted even when the
-   project has present commits and stores only missing objects; delta ≤128 MiB
-   accepted; full bundle >640 MiB with a present base refused; merge commit with
-   multiple prerequisites accepted; revert that resends an old blob accepted and
+   project has present commits and stores only missing objects; delta uses the
+   same 640 MiB `MAX_BUNDLE_BYTES` and a delta ≤640 MiB accepted; full or delta
+   bundle >640 MiB refused before Git (with a present base the error tells the
+   producer to split the change into several commits delivered in sequence; with
+   no present base the error names the cap and absence of a base); a bundle with no
+   prerequisite lines is processed as a full bundle; merge commit with multiple
+   prerequisites accepted; revert that resends an old blob accepted and
    deduplicated (blob stored once); extra prerequisite outside declared base's
    ancestry, second head, shallow/graft/alternates refused; real `pack-objects
-   --thin` producer accepted; base from another project refused; large bootstrap
-   (no present base) accepted through streaming quarantine; re-delivery same commit
-   after a Git version change produces the same closure digest and is idempotent;
+   --thin` producer accepted; base from another project refused; streaming copy
+   computes sha256 while copying and fetches the quarantine copy, and swapping the
+   source path after admission has no effect; large bundle peak memory stays
+   bounded (never read whole file); re-delivery same commit after a Git version
+   change produces the same closure digest and is idempotent; re-delivery of a
+   migrated old commit compares closure only against
+   `state_git_custody.closure_sha256` (when that row is absent, verifies tree and
+   adds the custody row without rewriting historical `bundle_sha256`);
    re-delivery of a released commit refuses with `commit_released` and no bytes
    return.
 4. **Per-project isolation (M1 overreach)**: project B's bundle naming a blob/tree
@@ -694,20 +776,25 @@ performance number is frozen before measurement.
    unowned migrated commit cannot be materialized; anonymous/unopened read
    refused; public projection returns no new private column; canary tests cover
    all new private tables; project authorization never uses `run_isolation` ids.
-5. **GC/repack**: after release ref deletion plus `git repack -Ad` and `git prune
-   --expire=now`, `count-objects -v` `size-pack`/`in-pack` and on-disk `du` actually
-   shrink (a packed unreachable object disappears), while a shared object still
-   reached by a present commit survives; pins keep their base closure; maintenance
-   runs and completes while pins are non-empty and makes waiting promotions queue
-   behind it; measure peak RSS, temp disk, wall time and longest delivery lock
-   wait; record before/after bytes in GC accounting.
+5. **GC/repack**: after release ref deletion plus `git repack -a -d` and `git prune
+   --expire=now` (no `-A` loose-object staging), `count-objects -v`
+   `size-pack`/`in-pack` and on-disk `du` actually shrink (a packed unreachable
+   object disappears), while a shared object still reached by a present commit
+   survives; pins keep their base closure; maintenance runs and completes while
+   pins are non-empty and makes waiting promotions queue behind it; materialization
+   in flight holds the shared repo lock and GC/repack waits for it before replacing
+   packs; measure peak RSS, temp disk, wall time and longest delivery lock wait;
+   record before/after bytes in GC accounting; three consecutive skipped GC runs
+   alert.
 6. **Retention/release**: 30-day rule selects only rows with no live consumer;
    pinned/in-flight/receipt-covered rows excluded; release marks custody released
    and refuses materialization with the released message; ledger append is
    immutable and public projection hides actor; refs deleted after ledger; old and
    new ledgers both read; released re-delivery refused.
-7. **Migration**: 1,389 present rows inventoried (4,143 total = 1,389 present +
-   2,754 released); 62 priority commits exported and verified; oldest→newest
+7. **Migration**: the actual present-row count read at migration start is
+   inventoried and recorded (point-in-time 2026-12-17 baseline: 4,143 total =
+   1,389 present + 2,754 released; reviewer read 1,390 present later that day);
+   62 priority commits exported and verified; oldest→newest
    export reuses existing objects and promotes only missing objects; quarantine
    deleted per commit; per-batch quarantine space and whole-migration disk
    high-water measured and checked against the premeasured projection; disk hard
@@ -736,31 +823,55 @@ performance number is frozen before measurement.
 | 2 | M2 export oldest→newest to per-project repos, old path authoritative, no old deletion | flag off; old store untouched; new rows/repos dormant |
 | 3 | dual reads, writer still old | flag off |
 | 4 | writer switch to per-project platform custody + M4 catch-up export + full re-verification of all present rows | flag off (new code reads both); old binary needs reverse export / zero new rows; full bundles stay accepted so producers need not change on switch day |
+| 4b | optional S6 staging: new-store 30-day release/ref deletion/GC enabled once a project repo exceeds an agreed size or owner rules | disable flag; remaining refs untouched |
 | 5 | old-store deletion + offline compaction (separate owner approval) | pre-migration DB backup + per-project repo snapshots |
 
 Each step has its own acceptance measurement above before the next; migration,
 deletion, GC enablement and offline compaction are not started under this design's
-GO alone. Daily GC/repack and full fsck are enabled only after their measurements
-in 8.5/8.8 are recorded.
+GO alone. Periodic full fsck is enabled after 8.8; destructive release/ref deletion/
+GC is enabled only after 8.5/8.6 (and the owner's S6 ruling if first launch defers
+it).
 
-## 10. Decisions recorded from review round 1
+## 10. Decisions recorded from review rounds 1 and 2
 
-- **Delta cap**: 128 MiB initial `MAX_DELTA_BUNDLE_BYTES` (accepted by the
-  reviewer). Full bundles remain accepted up to the current 640 MiB
-  `MAX_BUNDLE_BYTES` even when a project has present commits; a full bundle over
-  cap with a present base requires a delta. State exposes a project-scoped base
-  list (most recent 40 present commits with metadata) so producers can choose a
-  good base instead of guessing; with no present base a larger bootstrap is
-  accepted through streaming quarantine bounded by the disk floor and Git timeout.
-- **`bundle_sha256`**: new rows use the Git-version-independent closure manifest
-  digest and `state-git:closure:sha256:` typed ref; `platform_git_repo` label
-  agreed; old rows and ledgers preserved; legacy normalized-bundle digest verified
-  once at migration, never recomputed.
+- **Bundle caps (round 2 R3/R7)**: full and delta descriptors share the same
+  `MAX_BUNDLE_BYTES` (640 MiB) and quarantine path; the 128 MiB separate delta
+  cap is withdrawn. A single change still over the cap is refused with an error
+  telling the producer to split it into several commits delivered in sequence. A
+  bundle with no prerequisite line is always processed as a full bundle; a delta
+  descriptor requires at least one prerequisite. With no present base, an
+  over-cap bootstrap is explicitly refused (no unbounded bootstrap route).
+- **Liveness and durability (round 2 R1/R2/R4)**: intake liveness is a kernel
+  `flock` on the quarantine lock file held across containers/host tasks, never
+  pid/starttime/boot id/expiry; host maintenance must not clean a live intake;
+  repository config uses `core.fsync=all`; materialization holds the project
+  repository shared lock so GC/repack cannot replace packs under it.
+- **Closure digest and re-delivery (round 2 R5)**: new rows use the
+  Git-version-independent closure manifest digest and
+  `state-git:closure:sha256:` typed ref; `platform_git_repo` label agreed; old
+  rows and ledgers preserved; legacy normalized-bundle digest verified once at
+  migration, never recomputed. Re-delivery of a migrated old commit compares only
+  against `state_git_custody.closure_sha256`; if absent, verify tree and add the
+  custody row without comparing/rewriting historical `bundle_sha256`.
+- **Source copy (round 2 R6)**: stream-copy the bundle once into quarantine while
+  computing SHA-256, bounded memory; fetch only the quarantine copy, never re-read
+  the original path.
+- **GC/repack and launch staging (round 2 S3/S4/S5/S6)**: `git repack -a -d`
+  followed by `git prune --expire=now`; three consecutive skipped GC runs alert;
+  released-commit re-delivery stays refused (S5); optional first-launch split
+  (delivery/readers/backup/fsck/pack-consolidating repack without release, ref
+  deletion or prune; release/GC enabled later after an agreed size or owner
+  ruling) is recommended from the implementation side and awaits the owner's
+  decision because it changes the 2026-12-09 30-day rule for the new store.
 - **Same-project base authorization**: confirmed; keyed on State `project_id`
   (attempts/custody), never on run-level `run_isolation` ids. Unowned migrated
-  artifacts stay in the old store.
+  artifacts stay in the old store. State exposes a project-scoped base list (most
+  recent 40 present commits with metadata) so producers choose a base instead of
+  guessing.
 - **Release/GC/backup**: daily per-project release + GC/repack with pins included
   in the mark set and maintenance priority, periodic full fsck, backup with only
   release/GC paused (backend and deliveries may continue); M0/M5 measured numbers
-  decide the compaction window. Implementation contract still fixes the exact
-  delta JSON field name and base-discovery State read name during code review.
+  decide the compaction window. Present-row counts are measured at migration time
+  (1,389 and 1,390 were both observed on 2026-12-17), never frozen. Implementation
+  contract still fixes the exact delta JSON field name and base-discovery State
+  read name during code review.

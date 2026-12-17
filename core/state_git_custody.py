@@ -21,6 +21,14 @@ that closed command set admits the operation. Repository provisioning writes
 local configuration and ``git init`` runs with the same closed environment,
 because the closed profile deliberately refuses configuration writes and only
 admits ``git init`` with an explicit ``--template=`` argument.
+
+The per-project lock file ``<project-repo>/aitelier.lock`` and the custody-root
+lock file ``<custody-root>/.init.lock`` are intentionally persistent empty
+files, not delivery residue. ``fcntl.flock`` attaches the lock to the open file
+description and inode: unlinking a released lock file would let a later process
+create and lock a fresh inode while another process still holds the old one,
+breaking mutual exclusion. They are therefore never removed by delivery
+cleanup or the recovery sweeper and stay mode 0600.
 """
 from __future__ import annotations
 
@@ -60,10 +68,12 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 ROOT_DIRNAME = "state-git-custody"
 LOCK_FILENAME = "aitelier.lock"
 HOOKS_DIRNAME = "aitelier-hooks"
-# Initialization is serialized on a root-level exclusive flock and each
-# repository is assembled in a temporary sibling directory under this prefix
-# before being renamed into place, so interrupted or concurrent first
-# initialization cannot leave a half-configured formal repository.
+# Initialization is serialized on a root-level exclusive flock (also taken
+# shared/exclusive by quarantine staging and its sweeper) and each repository
+# is assembled in a temporary sibling directory under this prefix before being
+# renamed into place, so interrupted or concurrent first initialization cannot
+# leave a half-configured formal repository. The lock file inode is persistent:
+# unlink/recreate would allow two processes to lock different inodes.
 ROOT_LOCK_FILENAME = ".init.lock"
 TEMP_REPO_PREFIX = ".aitelier-init-"
 
@@ -482,7 +492,13 @@ def verified_project_repo(project_id: str, root=None) -> Path:
 
 # ------------------------------------------------------------------- locks
 def repo_lock_path(repo) -> Path:
-    """The per-project lock file ``<project-repo>/aitelier.lock``."""
+    """The per-project lock file ``<project-repo>/aitelier.lock``.
+
+    The empty 0600 lock file intentionally persists inside the bare repository
+    after every delivery (it is lock state, not residue): an ``flock`` belongs
+    to its inode, so removing a released lock file would let a concurrent
+    process lock a fresh inode while another still holds the old one.
+    """
     return Path(os.path.abspath(str(repo))) / LOCK_FILENAME
 
 
@@ -490,10 +506,13 @@ def repo_lock_path(repo) -> Path:
 def repo_lock(repo, *, exclusive: bool, blocking: bool = True):
     """Acquire the project repository's flock, shared or exclusive.
 
-    Shared locks let read-only verification/materialization run concurrently;
-    the exclusive lock serializes ref/promotion/repair/GC mutations. ``blocking``
-    False raises ``BlockingIOError`` when the lock is held. The lock file is a
-    private 0600 regular file inside the 0700 repository directory.
+    Shared locks let read-only verification/materialization run concurrently
+    (including whole-closure content verification of a repair re-delivery); the
+    exclusive lock serializes only short ref/promotion/repair/GC mutations.
+    ``blocking`` False raises ``BlockingIOError`` when the lock is held. The
+    lock file is a private 0600 regular file inside the 0700 repository
+    directory and is deliberately never unlinked between acquisitions, so all
+    holders lock the same persistent inode.
     """
     path = repo_lock_path(repo)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)

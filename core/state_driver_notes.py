@@ -127,6 +127,7 @@ def _redact(value: str) -> str:
          r"auth[_-]?token|client[_-]?secret|secret)\s*[\"']?\s*[:=]\s*)"
          r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;\]}]+)", r"\1[REDACTED]"),
         (r"\b(?:sk|ghp|github_pat)_[A-Za-z0-9_\-]{16,}\b", "[REDACTED]"),
+        (r"\bsk-[A-Za-z0-9_\-]{16,}", "[REDACTED]"),
         (r"(?i)\bxox[baprs]-[A-Za-z0-9-]{8,}\b", "[REDACTED]"),
         (r"\bAKIA[A-Z0-9]{16}\b", "[REDACTED]"),
     )

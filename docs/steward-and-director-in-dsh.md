@@ -30,7 +30,7 @@ code), you run most things from your phone:
   asks you to confirm first;
 - let it answer in bound family group chats, where it is told to answer from public projects,
   family memory and shared shopping and to-do lists only, never from your private conversation,
-  and code checks each reply for codes, private project names and host paths before it is posted.
+  and code checks each reply for live binding codes, private project names and host paths before it is posted.
 
 What stays on the dashboard is setup and the sensitive switches: binding accounts, the WeChat QR,
 connections and their per-tool permissions, and the capabilities panel. Standalone, without a

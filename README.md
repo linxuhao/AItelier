@@ -84,8 +84,7 @@ and keep a per-project notebook of rules. Details, API and MCP tools:
    State project from the dashboard, and create the steward (project `aitelier-home`). Bind Slack
    and/or WeChat to talk to the steward from your phone: it remembers across channels, hands your
    words to the right director, relays their questions, and waits for your approval on proposals
-   (see [Resident DSH drivers](docs/dsh-driver.md#resident-dsh-drivers-install-from-a-clean-checkout-linux) and
-   [docs/dsh-driver.md](docs/dsh-driver.md)).
+   (see [Resident DSH drivers](docs/dsh-driver.md#resident-dsh-drivers-install-from-a-clean-checkout-linux)).
 2. **A director or steward with no backend** — ✅ *works today.* One DSH process and a directory of
    plain files: drop a task in `inbox/`, the director plans, dispatches and checks; or set
    `rootRole: steward` for a long-running assistant with git-backed memory (see
@@ -111,7 +110,7 @@ Honest, current state — so nothing here reads as more finished than it is.
 | --- | --- |
 | **Steward / director / worker agent** for DeepSeek Harness, no backend needed — a resident director that plans, dispatches and checks native DSH workers, or a steward with memory; npm [`aitelier-dsh-director`](docs/steward-and-director-in-dsh.md) | ✅ Available today (0.1.8) |
 | **Resident directors and steward in the backend** — one DSH director per State DAG, the steward as project `aitelier-home`, Slack and WeChat chat channels, proposals approved by the owner | ✅ Available today |
-| **Family care** — family group chats (replies checked by code for codes, private project names and host paths), family memory and lists, reminders, connections whose tools marked outward wait for confirmation | ✅ Available today (backend steward) |
+| **Family care** — family group chats (replies checked by code for live binding codes, private project names and host paths), family memory and lists, reminders, connections whose tools marked outward wait for confirmation | ✅ Available today (backend steward) |
 | Persistent **State DAG** — revisioned goals, dependencies, attempts, evidence, acceptance and driver/API access | ✅ Implemented and tested; private project DAG viewer, no automatic legacy migration |
 | **MCP endpoint + DeepSeek Harness plugin** — State DAG and pipeline tools for any MCP-speaking agent | ✅ Available today |
 | **Deterministic pipelines on [SkillFlow](https://github.com/linxuhao/SkillFlow)** — durable workflow-graph execution, tools, checkpoints, append-only trace; a tool directors can call | ✅ Available today |
@@ -232,8 +231,7 @@ Deterministic pipelines are **SkillFlow graphs** of stateless agent steps. The S
 AItelier's direction is a **project-scoped personal agent with family care**: a steward (管家)
 that looks after a person and their family — conversation, memory, family group chats,
 connections, scheduled and confirmed actions — and a director that runs each of their projects.
-Each item says where it stands: ✅ on `main` today (with its code or doc), 📝 planned or open
-(nothing built yet).
+Each item says where it stands: ✅ on `main` today (with its code or doc), 📝 planned or not finished, 🔭 a long-term bet; unmarked bullets are open questions or known gaps.
 
 **The steward and family care**
 - ✅ **Conversation and memory** on the dashboard, Slack and WeChat, one memory across channels
@@ -241,7 +239,7 @@ Each item says where it stands: ✅ on `main` today (with its code or doc), 📝
   `integrations/dsh-director/lib/memory/`).
 - ✅ **Family group chats** — bound WeChat groups and Slack private channels, where the steward
   is told to answer only from what that group may know (public projects, family memory, that
-  group's lists; `integrations/dsh-director/steward.md`), and code checks every reply for codes,
+  group's lists; `integrations/dsh-director/steward.md`), and code checks every reply for live binding codes,
   private project names and host paths before it is posted (`exit_check` in `core/state_groups.py`).
 - ✅ **Family memory and lists** — per-group family memory (`note_family_memory` /
   `list_family_memory` in `core/state_groups.py`) and each group's shopping and to-do lists

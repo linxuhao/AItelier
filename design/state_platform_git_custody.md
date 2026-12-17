@@ -1,6 +1,6 @@
 # Per-project platform Git custody for delivered candidates (design only)
 
-Status: design proposal (revision 3, round-1 and round-2 review findings incorporated), source
+Status: design proposal (revision 4, round-1/2 review findings and round-3 GO constraints C1-C3 incorporated), source
 baseline `5b34e550b78cbdd1a21bb8e41bafe3df669964e3` (main after the interim 640 MiB
 cap). This document changes no code and authorizes no migration, deletion, GC,
 fsck enablement or offline compaction. Implementation starts only after reviewer
@@ -163,7 +163,12 @@ add:
   in at most one because insert-once preserves an existing old row); public
   projection exposes only `bundle_sha256`, `commit_sha`, `released_at`, `rule`;
   `actor` and all new custody/intake/pin/maintenance tables are private and refused
-  on untrusted connections.
+  on untrusted connections. **Coexistence precedence (C1)**: while both stores
+  coexist (migration start through M5), a present `state_git_custody` row wins over
+  any release ledger row; readers first check for a present custody row and answer
+  present/`platform_git_repo`, and only with no present custody row does a release
+  row in either ledger answer `released`. Old-store release selection skips every
+  commit that has a present custody row (section 5.2).
 - Private maintenance accounting: `state_git_gc_runs(project_id, run_id,
   started_at, finished_at, packs_before, packs_after, object_count_before,
   object_count_after, object_bytes_before, object_bytes_after, reclaimed_bytes,
@@ -176,7 +181,8 @@ add:
 For a migrated commit the historical `retained_ref`/`bundle_sha256` columns stay as
 recorded; `state_git_custody` supplies the project repository, present ref and
 closure digest. `get_attempt` answers `custody: platform_git_repo` for a present
-platform custody row (or `released` from either ledger), with `legacy_cas_path:
+platform custody row (which wins over any release ledger row, C1), or `released`
+from either ledger only when no present custody row exists, with `legacy_cas_path:
 null`, and the new typed `retained_ref` for new rows.
 
 ### 2.3 Meaning of `bundle_sha256` and the closure digest
@@ -240,10 +246,12 @@ Descriptors (exact JSON field names fixed in the implementation contract):
   whose refs are all released is reclaimed by GC (section 5.2). If no present base
   exists, the only entry is a full bootstrap bundle, which must itself fit
   `MAX_BUNDLE_BYTES`; if its full history exceeds the cap, State refuses before
-  Git with an explicit error naming the cap and the absence of a present base
-  (splitting commits cannot fix that case because there is no base to delta
-  against; resolving it needs a present base, an owner-approved cap change, or
-  another policy ruling). If a candidate is delivered again after its commit was
+  Git with an explicit error naming the cap, the absence of a present base, and
+  the workable remedy (C3): first deliver an earlier ancestor commit whose full
+  bundle fits `MAX_BUNDLE_BYTES` through the bootstrap path (it becomes a present
+  base), then deliver the target commit as a delta against that ancestor. Splitting
+  a change into commits works once such a base exists; the owner may instead
+  approve a cap change. If a candidate is delivered again after its commit was
   released, see 3.2 (refused).
 
 Bundle header validation before any promotion:
@@ -513,7 +521,13 @@ custody label and inline/path semantics.
 
 **Release selection** re-uses the exact five classes (acceptance receipt younger
 than 30 days, non-terminal attempt, protected unretired history link, open worktree
-base, take-effect base request) plus the new pins class. In one DB write
+base, take-effect base request) plus the new pins class. When the new-store
+release/GC path (step 4b) is enabled it also applies mandatory retention of the
+**newest present commit per project** (C2): release planning never releases a
+project's newest present custody commit; once a newer present commit exists, the
+older commit becomes eligible under the normal rules. This keeps at least one
+present base so a large or long-idle project is never left unable to deliver.
+In one DB write
 transaction the release appends the new ledger row (`released_at`, `actor`, `rule`)
 and marks the custody row(s) `released`; readers immediately refuse with the
 released refusal. After commit, under each affected project's exclusive repo lock,
@@ -583,7 +597,8 @@ little at first while most deletion risk and complexity sits in that path; the
 old-store 30-day release path keeps running unchanged. This would change the
 owner's 2026-12-09 rule for the new store, so it needs the owner's decision;
 acceptance 8.6 and the destructive half of 8.5 then gate the later enablement,
-not the first launch.
+not the first launch. If enabled, step 4b includes the C2 newest-present-commit
+retention rule.
 
 **Periodic full fsck (M9)**: because dedup leaves one stored object shared by many
 versions, one corrupt object can affect many commits. Run `git fsck --strict
@@ -768,7 +783,10 @@ performance number is frozen before measurement.
    `state_git_custody.closure_sha256` (when that row is absent, verifies tree and
    adds the custody row without rewriting historical `bundle_sha256`);
    re-delivery of a released commit refuses with `commit_released` and no bytes
-   return.
+   return. C3: with no present base and an over-cap full history, the refusal
+   names the ancestor-bootstrap remedy; delivering an earlier ancestor whose full
+   bundle fits the cap succeeds through bootstrap, and delivering the target as a
+   delta against that ancestor then succeeds.
 4. **Per-project isolation (M1 overreach)**: project B's bundle naming a blob/tree
    that exists only in project A's repository is refused in B's quarantine
    (missing object); cross-project base refusal is text/timing/side-effect
@@ -790,7 +808,15 @@ performance number is frozen before measurement.
    pinned/in-flight/receipt-covered rows excluded; release marks custody released
    and refuses materialization with the released message; ledger append is
    immutable and public projection hides actor; refs deleted after ledger; old and
-   new ledgers both read; released re-delivery refused.
+   new ledgers both read; released re-delivery refused. C1: while both stores
+   coexist, old-store release skips a commit with a present custody row even when
+   older than 30 days; all readers (materialization, get_attempt, re-delivery)
+   return present/platform_git_repo when a present custody row exists, even if a
+   release ledger row exists, and answer released only when no present custody row
+   exists. C2: when new-store release is enabled, release planning never releases
+   a project's newest present custody commit; with one present commit it stays,
+   and only after a newer present commit exists does the older one become
+   eligible under the normal rules.
 7. **Migration**: the actual present-row count read at migration start is
    inventoried and recorded (point-in-time 2026-12-17 baseline: 4,143 total =
    1,389 present + 2,754 released; reviewer read 1,390 present later that day);
@@ -875,3 +901,8 @@ it).
   (1,389 and 1,390 were both observed on 2026-12-17), never frozen. Implementation
   contract still fixes the exact delta JSON field name and base-discovery State
   read name during code review.
+- **Round-3 GO constraints (C1-C3)**: C1 present custody row wins over release
+  ledgers during coexistence and old-store release skips commits with present
+  custody rows; C2 new-store release retains each project's newest present commit
+  as a permanent base; C3 no-base over-cap error names the ancestor-bootstrap then
+  delta remedy. Each has a test in acceptance 8.3 and 8.6.

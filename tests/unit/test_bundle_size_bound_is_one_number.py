@@ -20,7 +20,7 @@ from core.state_driver_guide import GUIDE_SECTIONS, STATE_DRIVER_GUIDE
 from core.state_graph import StateConflict
 from core.state_service import StateService
 
-BOUND = 536870912  # 512 MiB
+BOUND = 671088640  # 640 MiB
 
 
 def test_python_constant_and_deployed_sql_literal_are_one_number():
@@ -47,15 +47,15 @@ def test_initialized_schema_deploys_the_derived_check(tmp_path):
         conn.close()
     assert row is not None
     assert f"raw_size <= {BOUND}" in row[0]
-    assert "raw_size <=" in row[0] and "268435456" not in row[0]
+    assert "raw_size <=" in row[0] and "536870912" not in row[0] and "268435456" not in row[0]
 
 
 def test_guide_text_served_to_drivers_advertises_the_new_bound():
-    """The bound a driver reads in the guide is the new 512 MiB figure."""
-    assert "512 MiB" in STATE_DRIVER_GUIDE
+    """The bound a driver reads in the guide is the new 640 MiB figure."""
+    assert "640 MiB" in STATE_DRIVER_GUIDE
     section = GUIDE_SECTIONS["handle-changes-without-inventing-acceptance"]["text"]
-    assert "bounded to 512 MiB" in section
-    assert "256 MiB" not in section
+    assert "bounded to 640 MiB" in section
+    assert "512 MiB" not in section and "256 MiB" not in section
 
 
 def test_producer_read_admits_exact_bound_and_refuses_one_byte_more(tmp_path, monkeypatch):

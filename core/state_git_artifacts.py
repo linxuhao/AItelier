@@ -85,7 +85,7 @@ CANDIDATE_REF = "refs/aitelier/candidate"
 # Measured 2026-11-12 (Git 2.47.3, a core to itself, a 116.8 MiB bundle carrying
 # 1.05 GB of blobs): the normalizing pack-objects needs 109 s of CPU, which at
 # the same cost per MiB (about 0.93 s/MiB) is about 480 s for a bundle at
-# MAX_BUNDLE_BYTES (512 MiB). The 1800 s guard still holds: it stays roughly 4x
+# MAX_BUNDLE_BYTES (640 MiB). The 1800 s guard still holds: it stays roughly 3x
 # above that single-step cost, leaving room for a slower host or a longer blob
 # history before a hung Git is ended. The former fixed 120 s refused that
 # candidate whenever the host was 10% slower.
@@ -374,7 +374,7 @@ KEYFRAME_MAX_DEPENDENTS = 200
 # (within 2x either way). Different repositories' candidates interleave, and a
 # delta against another repository's keyframe is never useful.
 KEYFRAME_CANDIDATES = 2
-# Covers a dictionary of MAX_BUNDLE_BYTES plus a target of MAX_BUNDLE_BYTES (2**30 at 512 MiB).
+# Covers a dictionary of MAX_BUNDLE_BYTES plus a target of MAX_BUNDLE_BYTES (2**31 at 640 MiB).
 # Frames written with a smaller window (28) still decode: the decoder only caps it.
 _WINDOW_LOG = (2 * MAX_BUNDLE_BYTES - 1).bit_length()
 

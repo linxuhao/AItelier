@@ -13,11 +13,12 @@
 
 AItelier is a personal AI agent split into three kinds of session, each with one job and only the
 tools that job needs. A **steward** (one per person, long-lived) talks with you, keeps your memory,
-reads every project and reaches you over Slack or WeChat as well as the dashboard. A **director**
+reads every project and reaches you on the dashboard (backend) or in DSH, and over Slack or WeChat. A **director**
 (one per project or goal) takes work items, freezes a plan with the commands that decide it,
 dispatches a **worker** (one per task) to do it, and re-runs those checks itself before anything
-counts. Goals, versioned acceptance criteria, attempts and per-criterion evidence live in the
-**State DAG**, and a finished run is only a *candidate* until the evidence says otherwise.
+counts. In the backend, goals, versioned acceptance criteria, attempts and per-criterion evidence
+live in the **State DAG**, and a finished run is only a *candidate* until the evidence says
+otherwise.
 
 It runs inside the AItelier backend (one director per State DAG, the steward as project
 `aitelier-home`, chat channels on the dashboard), or with no backend at all as the
@@ -38,7 +39,7 @@ flowchart LR
 
 | level | lives | it may | it may not |
 |---|---|---|---|
-| **Steward** | one per person, for good | talk with you, remember, read every project, propose actions for you to approve, hand your words to a project's director | touch any project's files: no `bash`, `read`, `write`, `edit`, no workers, no plans |
+| **Steward** | one per person, for good | talk with you, remember, read every project, propose actions for you to approve; with the backend, hand your words to a project's director and use the connections you add (an outward action waits for the person who asked to confirm it) | touch any project's files: no `bash`, `read`, `write`, `edit`, no workers, no plans |
 | **Director** | one per project or goal | take work items, pick a reviewed template and freeze a plan, dispatch a worker, re-run the plan's checks, ask you, sleep when idle | — (by protocol it plans and checks rather than doing the task) |
 | **Worker** | one per task, until its plan is finished | edit files in scope, run commands, commit, report each item | start workers, create or finish plans, ask you, go dormant |
 
@@ -50,13 +51,16 @@ diagram, with several projects and the plan's checks, is in
 
 - **Whoever does the work does not grade it.** A worker's plan, with the commands that decide it,
   is frozen before it starts. The worker cannot finish its own plan; the director re-runs the
-  checks itself, and to review a commit it fans it out to fresh workers that did not write it.
+  checks itself, and it can review a commit by fanning it out to fresh workers that did not write
+  it (the `find_verify` template).
   "Done" is a command's exit code, not a sentence.
 - **Separate contexts.** Your conversation, a project's state and one task's details never compete
   for the same context window; each level compacts only what it needs.
-- **Small blast radius.** The steward, which reads your messages, mail and the web, has no file or
-  shell tools on any project; it can only propose actions for you to approve or pass your words to
-  a director. A worker sees one plan and cannot start more workers.
+- **Small blast radius.** The steward, which reads your messages and, through the connections you
+  add in the backend, mail and the web, has no file or shell tools on any project: it reaches a
+  project only through a proposal you approve or a handoff to its director, and any outward action
+  through a connection waits for the person who asked to confirm it. A worker sees one plan and
+  cannot start more workers.
 - **The right model at each level.** Cheap, fast models can run the workers while a stronger one
   directs.
 - **Idle costs nothing, failures stay small.** A director with nothing to do sleeps until a task or
@@ -461,9 +465,10 @@ State lives in host `~/.AItelier` (bind-mounted). The port is published on loopb
 ## The State DAG in detail
 
 AItelier also provides a **State DAG** for long-lived goals, revisioned acceptance
-contracts, dependencies and evidence. SkillFlow continues to own workflow steps,
-loops, retries and checkpoints; the driver chooses a ready goal and a workflow.
-**A completed workflow produces a candidate, not a verified product capability.**
+contracts, dependencies and evidence. The driver (director) chooses a ready goal and
+dispatches a native worker or, when one fits, a SkillFlow workflow, which still owns its own
+steps, loops, retries and checkpoints.
+**A completed worker or workflow attempt produces a candidate, not a verified product capability.**
 
 The MCP/internal-driver tools `state_graph_help`, `state_graph_read` and
 `state_graph_write` expose the same typed contracts as `/api/state`. State data
@@ -552,8 +557,10 @@ It runs the three levels described in
 [Three levels: steward, director, worker](#three-levels-steward-director-worker), each a DSH
 session with one job and only the tools that job needs.
 
-In AItelier itself the backend is the host, and it gives the steward **chat channels**: once your
-Slack and/or WeChat account is bound on the dashboard (Steward card → **Channels**: Slack is a bot
+The steward has **chat channels** on either host. Standalone, `rootRole: steward` with
+`channels: true` lets it talk with you on Slack and WeChat as well as in its DSH
+([Chat channels](integrations/dsh-director/README.md#chat-channels)). In AItelier itself the backend
+is the host and adds more: once your Slack and/or WeChat account is bound on the dashboard (Steward card → **Channels**: Slack is a bot
 you DM, WeChat logs in by a QR code shown only there; either binds by sending the bot a six-digit
 code), you run most things from your phone:
 
@@ -570,8 +577,9 @@ code), you run most things from your phone:
 
 What stays on the dashboard is setup and the sensitive switches: binding accounts, the WeChat QR,
 connections and their per-tool permissions, and the capabilities panel. Standalone, without a
-backend, there are no channels: you talk to the steward in DSH's web app and you are the bridge to
-the directors. The full rationale is in
+backend, you talk to the steward in DSH's web app (and, with `channels: true`, on Slack and
+WeChat), and you are the bridge to the directors: there is no handoff, no connections and no
+dashboard. The full rationale is in
 [Three levels, and why](integrations/dsh-director/README.md#three-levels-and-why).
 
 It is published on npm as [`aitelier-dsh-director`](https://www.npmjs.com/package/aitelier-dsh-director)
@@ -647,9 +655,7 @@ new ones.
 
 A typical run with the DPE software-delivery pipeline:
 
-1. **Describe what you want.** Tell the butler your goal. It picks one of two paths automatically:
-   - **Path A — Pipeline Offload** (fast): for small bug fixes or features (~5 files) on existing projects, offloads directly to a subagent/fix_tests/investigate pipeline — no requirements conversation needed.
-   - **Path B — DPE** (safe default): for new projects and non-trivial changes, asks scoping questions, drafts a project brief, and — once you approve — starts the full research → architect → plan → build pipeline.
+1. **Describe what you want.** Start a run with your goal: from the CLI (`aitelier "build me a todo app"`), or with `run_pipeline` over MCP from your own agent or a director.
 2. **Watch it work, with checkpoints.** Research → Architect → PM → per-task Plan/Implement/Review → Final Verification. It **pauses at review checkpoints** so you can **approve** or **reject with feedback** (e.g. *"the design is missing input validation"*) and watch the agent revise.
 3. **Inspect the trace.** Every prompt, response, and tool call is in an append-only audit log — answer "why did it do that?" for any step, after the fact.
 4. **Run the result.** The generated project (code + tests + README) lands in your workspace, ready to run.
@@ -687,7 +693,7 @@ The DPE pipeline planning, building, and reviewing a real e-commerce app — a c
 
 1. **Describe it.** *"Make a pipeline that researches a topic, drafts a summary, then fact-checks it."* The grounded `pipeline_forge` generator surveys the real tool registry → designs the graph → **builds and registers any missing tools** → emits the config → passes a 3-part gate (lint + registry check + dry-run smoke) → pauses at a review checkpoint.
 2. **It's registered automatically.** On approval the graph lands under a namespaced name like `gen_research_draft_factcheck` (the `gen_` prefix can never clash with a built-in config).
-3. **Run it by name.** *"Run it on 'CRISPR gene editing'."* → the butler launches it, and it shows up in the dashboards — and the trace — like any other run.
+3. **Run it by name.** *"Run it on 'CRISPR gene editing'."* → `run_pipeline` launches it, and it shows up in the dashboards — and the trace — like any other run.
 4. **Iterate in place.** *"Add a citation step and run it again."* → re-describe it under the **same name** and it's **updated in place**; the next run uses the new version.
 
 Every generated run gets the same deterministic execution, human checkpoints, and append-only trace as the DPE pipeline. Generated pipelines are stored as gitignored user data under `~/.AItelier/configs/`, so they survive a restart but never land in the repo. This is the working core of the [no-code workflow platform](#roadmap) — the visual builder on top of it is still to come.

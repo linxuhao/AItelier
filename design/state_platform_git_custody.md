@@ -36,8 +36,9 @@ The owner-approved direction has four properties this design preserves:
 Out of scope and unchanged: `artifact_ref` remains the 40-hex commit SHA;
 `state_git_artifacts` rows remain immutable; historical release rows and evidence
 remain valid; the 30-day acceptance-receipt retention rule (owner ruling
-2026-12-09) remains the release rule, with the reviewer's S6 proposal to defer
-new-store release/GC at first launch pending an owner ruling (section 5.2).
+2026-12-09) remains the release rule for the old store. The owner ruled on
+2026-12-17 (S6 adopted) that the new store's first launch does not delete old
+versions: no new-store 30-day release, ref deletion or prune (section 5.2).
 
 Two inherited constraints this design must account for:
 
@@ -586,19 +587,20 @@ GC must repack and then prune:
    release ledger records logical release only; physical reclamation is reported
    by GC accounting, never claimed by an immutable release row.
 
-**First-launch staging (review S6, pending owner ruling on the 30-day rule)**:
-from an implementation standpoint the recommended first launch enables intake,
-readers, backup, periodic fsck and pack consolidation (`git repack -a -d` only,
-no ref deletion, no `git prune`), while the new-store 30-day release, ref
-deletion and GC path stays behind a disabled flag until a project repository
-exceeds an agreed size or the owner rules otherwise. Dedup makes the new store
-small (the review measured 987 commits at about 755 MiB), so releasing refs saves
-little at first while most deletion risk and complexity sits in that path; the
-old-store 30-day release path keeps running unchanged. This would change the
-owner's 2026-12-09 rule for the new store, so it needs the owner's decision;
-acceptance 8.6 and the destructive half of 8.5 then gate the later enablement,
-not the first launch. If enabled, step 4b includes the C2 newest-present-commit
-retention rule.
+**First-launch staging (review S6, owner ruled 2026-12-17: S6 adopted)**:
+the owner decided that the new store first launch does not delete old versions.
+The first launch enables intake, readers, backup, periodic fsck and pack
+consolidation (`git repack -a -d` only, no ref deletion, no `git prune`). The
+new-store 30-day release, ref deletion and GC path is not enabled at first
+launch and its code is not part of the initial implementation candidates; it may
+only be enabled later after the owner explicitly approves it again. Repository
+size is recorded as usual and notable growth is reported to the owner; crossing
+any size threshold never enables release/GC automatically. The old-store 30-day
+release continues unchanged, including the C1 skip rule for commits with a
+present custody row. Acceptance 8.6 and the destructive half of 8.5 gate any
+later enablement, not the first launch. C2 (keep each project's newest present
+commit when new-store release is enabled) stays in this design for that future
+enablement.
 
 **Periodic full fsck (M9)**: because dedup leaves one stored object shared by many
 versions, one corrupt object can affect many commits. Run `git fsck --strict
@@ -849,14 +851,15 @@ performance number is frozen before measurement.
 | 2 | M2 export oldest→newest to per-project repos, old path authoritative, no old deletion | flag off; old store untouched; new rows/repos dormant |
 | 3 | dual reads, writer still old | flag off |
 | 4 | writer switch to per-project platform custody + M4 catch-up export + full re-verification of all present rows | flag off (new code reads both); old binary needs reverse export / zero new rows; full bundles stay accepted so producers need not change on switch day |
-| 4b | optional S6 staging: new-store 30-day release/ref deletion/GC enabled once a project repo exceeds an agreed size or owner rules | disable flag; remaining refs untouched |
+| 4b | deferred by owner ruling 2026-12-17: new-store 30-day release/ref deletion/GC require a new explicit owner approval (never auto-enabled by repo size); release/GC code is not written in the initial candidates; C2 stays reserved for that step | disable flag; remaining refs untouched |
 | 5 | old-store deletion + offline compaction (separate owner approval) | pre-migration DB backup + per-project repo snapshots |
 
 Each step has its own acceptance measurement above before the next; migration,
 deletion, GC enablement and offline compaction are not started under this design's
 GO alone. Periodic full fsck is enabled after 8.8; destructive release/ref deletion/
-GC is enabled only after 8.5/8.6 (and the owner's S6 ruling if first launch defers
-it).
+GC is deferred under the owner's 2026-12-17 S6 ruling and is enabled only after a
+new explicit owner approval plus 8.5/8.6. First launch's pack consolidation
+(`git repack -a -d`) records repository sizes without deleting refs or pruning.
 
 ## 10. Decisions recorded from review rounds 1 and 2
 
@@ -884,11 +887,14 @@ it).
   the original path.
 - **GC/repack and launch staging (round 2 S3/S4/S5/S6)**: `git repack -a -d`
   followed by `git prune --expire=now`; three consecutive skipped GC runs alert;
-  released-commit re-delivery stays refused (S5); optional first-launch split
-  (delivery/readers/backup/fsck/pack-consolidating repack without release, ref
-  deletion or prune; release/GC enabled later after an agreed size or owner
-  ruling) is recommended from the implementation side and awaits the owner's
-  decision because it changes the 2026-12-09 30-day rule for the new store.
+  released-commit re-delivery stays refused (S5). **Owner ruling 2026-12-17
+  (S6 adopted)**: the new store first launch keeps old versions — it enables
+  delivery/readers/backup/fsck and pack consolidation (`git repack -a -d` only,
+  no ref deletion or prune), while new-store 30-day release, ref deletion and GC
+  are disabled and their code is deferred to a later explicit owner approval
+  (never auto-enabled by repo size; sizes are still recorded and large growth
+  reported). The old-store 30-day release and C1 skip rule continue unchanged;
+  C2 remains reserved for the later enablement.
 - **Same-project base authorization**: confirmed; keyed on State `project_id`
   (attempts/custody), never on run-level `run_isolation` ids. Unowned migrated
   artifacts stay in the old store. State exposes a project-scoped base list (most

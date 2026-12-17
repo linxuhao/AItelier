@@ -235,7 +235,9 @@ class StateRecovery:
             attempt = self._attempt(conn, attempt_id)
             if attempt["execution_kind"] != "external":
                 raise ClaimError("not_external", "only an external attempt can be abandoned; a SkillFlow attempt's "
-                                 "run is alive or not by the engine's account - take_over_attempt its controller")
+                                 "run is alive or not by the engine's account - take_over_attempt its controller, "
+                                 f"or end its run with stop_pipeline(run_id={attempt['run_id']!r}) and then "
+                                 "reconcile_attempt it, which closes the attempt and frees the node")
             break_glass = self._reclaimable(conn, attempt, expected_owner_fence, override_reason, current)
             fence = attempt["owner_fence"] + 1
             if report_bytes is not None:

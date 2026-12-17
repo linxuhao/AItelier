@@ -62,8 +62,9 @@ HEADER_MAX_BYTES = 1 << 20
 HEADER_LINE_MAX = 4096
 SCRATCH_REF = "refs/quarantine/candidate"
 FREE_SPACE_FLOOR_ENV = "AITELIER_STATE_GIT_FREE_SPACE_FLOOR_BYTES"
-DEFAULT_FREE_SPACE_FLOOR_BYTES = 64 * 1024 * 1024
+DEFAULT_FREE_SPACE_FLOOR_BYTES = 5 * 1024 ** 3
 GIT_TIMEOUT_SEC = custody._GIT_TIMEOUT_SEC
+TOMBSTONE_PREFIX = "tombstone-"
 
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -161,6 +162,17 @@ def _require_free_space(path, needed: int, *, floor_override=None) -> None:
             "platform Git custody filesystem has insufficient free space: "
             f"free {free} bytes, need {required} bytes ({needed} bytes plus "
             f"{floor} byte floor)")
+
+
+def _free_space_probe_path(root_path) -> Path:
+    """Nearest existing directory at or above the custody root for disk_usage."""
+    probe = Path(os.path.abspath(str(root_path)))
+    while not os.path.exists(probe):
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    return probe
 
 
 # --------------------------------------------------------------- descriptor
@@ -446,19 +458,87 @@ def _create_quarantine_dir(intake_id: str, root):
                 os.close(fd)
             except OSError:
                 pass
-        shutil.rmtree(qdir, ignore_errors=True)
+        try:
+            _remove_quarantine_dir(qdir)
+        except Exception:
+            pass
         raise
     return base, qdir, fd
 
 
+def _is_tombstone_name(name: str) -> bool:
+    return (isinstance(name, str) and name.startswith(TOMBSTONE_PREFIX)
+            and _SAFE_COMPONENT_RE.fullmatch(name) is not None)
+
+
+def _clear_tombstone(tombstone: Path) -> None:
+    """Delete tombstone contents with the intake lock file unlinked last."""
+    try:
+        with os.scandir(tombstone) as iterator:
+            entries = list(iterator)
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if entry.name == INTAKE_LOCK_FILENAME:
+            continue
+        entry_path = Path(entry.path)
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry_path)
+            else:
+                os.unlink(entry_path)
+        except FileNotFoundError:
+            pass
+    lock_path = tombstone / INTAKE_LOCK_FILENAME
+    try:
+        lock_stat = os.lstat(lock_path)
+        if stat.S_ISDIR(lock_stat.st_mode) and not stat.S_ISLNK(lock_stat.st_mode):
+            shutil.rmtree(lock_path)
+        else:
+            os.unlink(lock_path)
+    except FileNotFoundError:
+        pass
+    try:
+        os.rmdir(tombstone)
+    except FileNotFoundError:
+        pass
+
+
 def _remove_quarantine_dir(path: Path) -> bool:
+    """Race-safe, idempotent quarantine removal via unique tombstone rename.
+
+    The directory is renamed atomically out of the live intake namespace while
+    the caller holds the intake lock fd; its contents are deleted with the lock
+    file last, and the final tombstone directory is removed. A concurrent
+    sweeper either sees the live lock on the tombstone and skips it or cleans a
+    dead tombstone without creating a lock file in it.
+    """
+    path = Path(path)
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return False
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise StateConflict("custody quarantine path is not a private directory")
-    shutil.rmtree(path)
+    parent = path.parent
+    tombstone = None
+    for _ in range(16):
+        candidate = parent / (TOMBSTONE_PREFIX + secrets.token_hex(16))
+        if os.path.lexists(candidate):
+            continue
+        try:
+            os.rename(path, candidate)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                continue
+            raise
+        tombstone = candidate
+        break
+    if tombstone is None:  # pragma: no cover - random collision exhaustion
+        raise StateConflict("custody quarantine tombstone could not be allocated")
+    _clear_tombstone(tombstone)
     return True
 
 
@@ -597,7 +677,8 @@ def _rollback_admission(store, intake: CustodyIntake) -> None:
 
 
 def admit_intake(store, *, project_id: str, commit_sha: str, descriptor: dict,
-                 expected_tree: str | None = None, root=None, kind: str | None = None):
+                 expected_tree: str | None = None, root=None, kind: str | None = None,
+                 free_floor=None):
     """Admission (design 3.2 step 1-2): validate, copy, insert rows, pin base.
 
     No SQLite write lock is held across hashing, quarantine work or Git: the
@@ -641,6 +722,10 @@ def admit_intake(store, *, project_id: str, commit_sha: str, descriptor: dict,
             has_present = True if is_delta else _project_has_present_base(store, project_id)
             raise StateConflict(_overcap_message(
                 has_present_base=has_present, cap=MAX_BUNDLE_BYTES))
+        # Pre-copy disk check (3x source size plus the floor) before creating
+        # quarantine, copying bytes, writing rows or touching Git.
+        probe = _free_space_probe_path(_root_path(root))
+        _require_free_space(probe, 3 * st.st_size, floor_override=free_floor)
         intake_id = "intake-" + secrets.token_hex(16)
         pin_id = intake_id if base is not None else None
         # 3. Create the private quarantine directory and hold its exclusive flock
@@ -1339,22 +1424,166 @@ def _pack_missing_objects(qrepo: Path, repo: Path, missing_oids: list[str],
                 f"platform Git custody missing-object pack failed: {tail}")
 
 
-def _cleanup_committed_intake(intake: CustodyIntake) -> None:
-    """Post-commit cleanup outside the promotion repo lock; intake row last."""
+def _bounded_cleanup_error(stage: str, exc: BaseException) -> str:
+    detail = " ".join(str(exc).split())
+    return f"{stage}: {type(exc).__name__}: {detail}"[:300]
+
+
+def _verify_closure_contents(repo: Path, closure: dict[str, tuple[str, int]]) -> None:
+    """Read and recompute the hash of every closure object in the project repo.
+
+    Streams ``git cat-file --batch`` in bounded chunks under the closed backend
+    environment with replace objects disabled. Any missing, unreadable,
+    malformed, size/type-mismatched or hash-mismatched object refuses with
+    StateConflict instead of reporting a successful repair re-delivery.
+    """
+    if not isinstance(closure, dict) or not closure:
+        raise StateConflict(
+            "platform Git custody closure content verification has no objects")
+    oids = sorted(closure)
+    git = custody._GIT
+    env = closed_git.closed_env()
+    argv = [git, "--no-pager", "--no-replace-objects", "-C", str(repo),
+            "cat-file", "--batch"]
+    with tempfile.TemporaryFile() as listing, \
+            tempfile.TemporaryFile() as err_file:
+        for oid in oids:
+            listing.write(oid.encode("ascii") + b"\n")
+        listing.seek(0)
+        process = subprocess.Popen(
+            argv, stdin=listing, stdout=subprocess.PIPE, stderr=err_file, env=env)
+        timed_out: list[bool] = []
+        lock = threading.Lock()
+
+        def expire():
+            with lock:
+                timed_out.append(True)
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(GIT_TIMEOUT_SEC, expire)
+        timer.daemon = True
+        timer.start()
+        failure = None
+        returncode = None
+        try:
+            for oid in oids:
+                expected_kind, expected_size = closure[oid]
+                header = process.stdout.readline(4097)
+                if not header or len(header) > 4096:
+                    failure = f"object {oid} is missing or corrupt"
+                    break
+                line = header.decode("ascii", "replace").rstrip("\n")
+                fields = line.split(" ")
+                if (len(fields) != 3 or fields[0] != oid
+                        or fields[1] != expected_kind
+                        or fields[2] != str(expected_size)):
+                    failure = f"object {oid} is missing or corrupt"
+                    break
+                digest = hashlib.sha1()
+                digest.update(
+                    f"{expected_kind} {expected_size}\0".encode("ascii"))
+                remaining = expected_size
+                truncated = False
+                while remaining > 0:
+                    chunk = process.stdout.read(min(COPY_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        truncated = True
+                        break
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                if truncated:
+                    failure = f"object {oid} is missing or corrupt (truncated content)"
+                    break
+                if process.stdout.read(1) != b"\n":
+                    failure = f"object {oid} is missing or corrupt (malformed separator)"
+                    break
+                if digest.hexdigest() != oid:
+                    failure = f"object {oid} is corrupt (object hash mismatch)"
+                    break
+            if failure is None and process.stdout.read(1):
+                failure = "unexpected trailing closure object output"
+        except Exception as exc:
+            failure = f"closure object read failed: {type(exc).__name__}"
+        finally:
+            timer.cancel()
+            if failure is not None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+            try:
+                returncode = process.wait(timeout=10)
+            except Exception:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    returncode = process.wait(timeout=5)
+                except Exception:
+                    returncode = -1
+        if timed_out:
+            raise StateConflict(
+                "platform Git custody closure content verification exceeded "
+                f"{GIT_TIMEOUT_SEC}s")
+        if failure is not None:
+            raise StateConflict(
+                f"platform Git custody closure content verification failed: {failure}")
+        if returncode != 0:
+            err_file.seek(0)
+            detail = err_file.read(4096).decode("utf-8", "replace").strip()
+            tail = detail[-300:] if detail else f"exit {returncode}"
+            raise StateConflict(
+                "platform Git custody closure content verification failed: " + tail)
+
+
+def _cleanup_committed_intake(intake: CustodyIntake) -> list[str]:
+    """Post-commit cleanup outside the promotion repo lock; intake row last.
+
+    Every cleanup error is collected and returned (bounded) instead of raised
+    so a committed delivery still reports success; remaining cleanup is left
+    for dead-intake sweep. Quarantine and pin refs must both clear before the
+    committed intake row is deleted.
+    """
+    errors: list[str] = []
+    quarantine_ok = True
     try:
         _remove_quarantine_dir(intake.quarantine_path)
-        if intake.pin_id and intake.base_commit_sha:
+    except Exception as exc:
+        quarantine_ok = False
+        errors.append(_bounded_cleanup_error("quarantine", exc))
+    pin_ok = True
+    if intake.pin_id and intake.base_commit_sha:
+        try:
             _delete_pin_ref(intake.project_id, intake.root, intake.pin_id,
                             intake.base_commit_sha)
-        with intake.store.transaction(write=True) as conn:
-            conn.execute("DELETE FROM state_git_custody_pins WHERE intake_id=?",
-                         (intake.intake_id,))
-            conn.execute(
-                "DELETE FROM state_git_custody_intake WHERE intake_id=? "
-                "AND state='committed'", (intake.intake_id,))
-    finally:
+        except Exception as exc:
+            pin_ok = False
+            errors.append(_bounded_cleanup_error("pin_ref", exc))
+    if quarantine_ok and pin_ok:
+        try:
+            with intake.store.transaction(write=True) as conn:
+                conn.execute(
+                    "DELETE FROM state_git_custody_pins WHERE intake_id=?",
+                    (intake.intake_id,))
+                conn.execute(
+                    "DELETE FROM state_git_custody_intake WHERE intake_id=? "
+                    "AND state='committed'", (intake.intake_id,))
+        except Exception as exc:
+            errors.append(_bounded_cleanup_error("rows", exc))
+    try:
         intake._release_lock_fd()
         intake._closed = True
+    except Exception as exc:  # pragma: no cover - lock release swallows errors
+        errors.append(_bounded_cleanup_error("lock", exc))
+    return errors
 
 
 def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> dict:
@@ -1378,6 +1607,7 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
     committed = False
     result = None
     missing_oids: list[str] = []
+    existing_present_custody = False
     try:
         with custody.exclusive_repo_lock(repo_path):
             repo = custody.verified_project_repo(intake.project_id, intake.root)
@@ -1405,6 +1635,10 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
                     if base_row is None:
                         raise StateConflict(
                             "delta base is no longer a present same-project commit")
+                existing_present_custody = conn.execute(
+                    "SELECT 1 FROM state_git_custody WHERE project_id=? AND "
+                    "commit_sha=? AND state='present'",
+                    (intake.project_id, intake.commit_sha)).fetchone() is not None
             # State transition is a tiny write tx under the repo lock; no payload.
             with intake.store.transaction(write=True) as conn:
                 updated = conn.execute(
@@ -1429,6 +1663,11 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
             if project_digest != intake.closure_sha256:
                 raise StateConflict(
                     "promoted project closure digest differs from the verified closure")
+            if existing_present_custody:
+                # Repair re-delivery of a present custody commit must verify the
+                # actual contents/hashes of every closure object, refusing a
+                # corrupt pack instead of reporting successful repair.
+                _verify_closure_contents(repo, closure)
             ref_name = expected_ref_name
             ref_created = custody.ensure_ref(repo, ref_name, intake.commit_sha)
 
@@ -1457,14 +1696,22 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
                                 "delta base is no longer a present same-project commit")
                     digest = intake.closure_sha256
                     artifact = conn.execute(
-                        "SELECT tree_sha FROM state_git_artifacts WHERE commit_sha=?",
-                        (intake.commit_sha,)).fetchone()
+                        "SELECT tree_sha, bundle_sha256 FROM state_git_artifacts "
+                        "WHERE commit_sha=?", (intake.commit_sha,)).fetchone()
                     artifact_created = False
                     if artifact is not None:
                         if artifact["tree_sha"] != intake.tree_sha:
                             raise StateConflict(
                                 "retained artifact tree conflicts with the delivered commit")
+                        # Preserve a legacy/migrated row's recorded historical
+                        # bundle digest; never rewrite the immutable artifact row.
+                        artifact_bundle_digest = artifact["bundle_sha256"]
+                        if (not isinstance(artifact_bundle_digest, str)
+                                or not _DIGEST_RE.fullmatch(artifact_bundle_digest)):
+                            raise StateConflict(
+                                "retained artifact bundle digest is malformed")
                     else:
+                        artifact_bundle_digest = digest
                         # Plain INSERT only; insert-once rows carry empty inline
                         # bytes, the typed closure ref and the closure digest.
                         conn.execute(
@@ -1487,15 +1734,18 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
                         if existing["closure_sha256"] != digest:
                             raise StateConflict(
                                 "existing custody row has a conflicting closure digest")
+                        stored_bundle_digest = existing["bundle_sha256"]
                     else:
                         base_value = intake.base_commit_sha if intake.kind == "delta" else None
+                        stored_bundle_digest = artifact_bundle_digest
                         conn.execute(
                             "INSERT INTO state_git_custody(project_id,commit_sha,"
                             "tree_sha,bundle_sha256,closure_sha256,intake_kind,"
                             "base_commit_sha,ref_name,state,created_at,released_at) "
                             "VALUES(?,?,?,?,?,?,?,?,'present',?,NULL)",
                             (intake.project_id, intake.commit_sha, intake.tree_sha,
-                             digest, digest, intake.kind, base_value, ref_name, now()))
+                             stored_bundle_digest, digest, intake.kind, base_value,
+                             ref_name, now()))
                         custody_created = True
                     project = conn.execute(
                         "SELECT repo_key FROM state_git_projects WHERE project_id=?",
@@ -1522,6 +1772,7 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
                             "project_id": intake.project_id,
                             "commit_sha": intake.commit_sha,
                             "tree_sha": intake.tree_sha,
+                            "bundle_sha256": stored_bundle_digest,
                             "closure_sha256": digest,
                             "closure_ref": typed_closure_ref,
                             "ref_name": ref_name,
@@ -1539,7 +1790,7 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
                 "commit_sha": intake.commit_sha,
                 "tree_sha": intake.tree_sha,
                 "closure_sha256": digest,
-                "bundle_sha256": digest,
+                "bundle_sha256": stored_bundle_digest,
                 "retained_ref": typed_closure_ref,
                 "ref_name": ref_name,
                 "kind": intake.kind,
@@ -1551,7 +1802,21 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
                 "missing_objects_packed": len(missing_oids),
                 "final_write_seconds": final_write_seconds,
             }
-        _cleanup_committed_intake(intake)
+        cleanup_errors: list[str] = []
+        try:
+            cleanup_errors = list(_cleanup_committed_intake(intake) or [])
+        except Exception as exc:
+            cleanup_errors.append(_bounded_cleanup_error("cleanup", exc))
+        if intake._lock_fd is not None or not intake._closed:
+            try:
+                intake._release_lock_fd()
+            except Exception:  # pragma: no cover - release swallows errors
+                pass
+            intake._closed = True
+        result["cleanup_pending"] = bool(cleanup_errors)
+        result["cleanup_errors"] = cleanup_errors
+        if cleanup_errors:
+            result["cleanup_error"] = cleanup_errors[0]
         return result
     except BaseException:
         if committed:
@@ -1570,7 +1835,8 @@ def deliver_intake(store, *, project_id: str, commit_sha: str, descriptor: dict,
     """Convenience end-to-end admission -> verification -> promotion."""
     intake = admit_intake(
         store, project_id=project_id, commit_sha=commit_sha,
-        descriptor=descriptor, expected_tree=expected_tree, root=root, kind=kind)
+        descriptor=descriptor, expected_tree=expected_tree, root=root, kind=kind,
+        free_floor=free_floor)
     try:
         verify_intake(intake, free_floor=free_floor)
         return promote_intake(intake, finalize=finalize, free_floor=free_floor)
@@ -1617,11 +1883,32 @@ def _acquire_dead_quarantine_lock(qdir: Path) -> tuple[int | None, bool]:
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise StateConflict("custody quarantine path is not a private directory")
     lock_path = qdir / INTAKE_LOCK_FILENAME
-    try:
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-                     | getattr(os, "O_CLOEXEC", 0), 0o600)
-    except OSError as exc:
-        raise StateConflict("custody intake lock is unavailable") from exc
+    fd = None
+    for attempt in range(3):
+        try:
+            fd = os.open(
+                lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0), 0o600)
+            break
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                # The directory may have been atomically renamed to a
+                # tombstone/removed between lstat and open: treat as dead.
+                try:
+                    current = os.lstat(qdir)
+                except FileNotFoundError:
+                    return None, True
+                if (stat.S_ISLNK(current.st_mode)
+                        or not stat.S_ISDIR(current.st_mode)):
+                    raise StateConflict(
+                        "custody quarantine path is not a private directory") from exc
+                if attempt == 2:
+                    raise StateConflict(
+                        "custody intake lock is unavailable") from exc
+                continue
+            raise StateConflict("custody intake lock is unavailable") from exc
+    if fd is None:  # pragma: no cover - loop always returns/raises/breaks
+        return None, True
     try:
         stf = os.fstat(fd)
         if not stat.S_ISREG(stf.st_mode):
@@ -1665,6 +1952,41 @@ def _lock_file_held(path: Path) -> bool:
         return False
     finally:
         os.close(fd)
+
+
+def _lock_existing_lock_file(qdir: Path) -> tuple[int | None, bool]:
+    """Nonblocking flock on an existing lock file without creating one.
+
+    Returns ``(fd, True)`` when the existing lock was acquired (``fd`` may be
+    None when the lock file is already absent), and ``(None, False)`` when a
+    live owner holds it. Missing lock file/directory is dead.
+    """
+    lock_path = qdir / INTAKE_LOCK_FILENAME
+    try:
+        fd = os.open(lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return None, True
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None, True
+        raise StateConflict("custody intake lock is unavailable") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise StateConflict("custody intake lock must be a regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None, False
+        return fd, True
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 def _other_live_intake_exists(store, project_id: str, commit_sha: str,
@@ -1727,13 +2049,13 @@ def recover_intake(store, intake_id: str, *, root=None, free_floor=None) -> dict
         "commit_sha": row_dict["commit_sha"] if row_dict else None,
         "present_row": False, "other_live_intake": False, "intake_row_deleted": False,
     }
+    fresh_row = None
     try:
         if row_dict is not None:
             project_id = _require_project_id(row_dict["project_id"])
             commit_sha = _require_commit(row_dict["commit_sha"], "intake commit")
             repo_path = custody.project_repo_path(project_id, root)
             repo_exists = os.path.lexists(repo_path)
-            fresh_row = None
 
             def decide_and_clean(repo: Path | None):
                 nonlocal fresh_row
@@ -1758,10 +2080,8 @@ def recover_intake(store, intake_id: str, *, root=None, free_floor=None) -> dict
                             "base_commit_sha": base_commit,
                             "ref_name": derived_ref,
                         })
-                other_live = False
-                if not present:
-                    other_live = _other_live_intake_exists(
-                        store, project_id, commit_sha, intake_id, root)
+                other_live = _other_live_intake_exists(
+                    store, project_id, commit_sha, intake_id, root)
                 ref_deleted = False
                 if repo is not None:
                     if not present and not other_live:
@@ -1812,18 +2132,28 @@ def recover_intake(store, intake_id: str, *, root=None, free_floor=None) -> dict
                 outcome["action"] = "recovered"
                 outcome["intake_state"] = "abandoned"
             outcome["intake_row_deleted"] = False
-            if fresh_row is not None and fresh_row["state"] == "committed":
-                # Delete the intake row only after quarantine/pin cleanup.
-                pass
         outcome["quarantine_removed"] = _remove_quarantine_dir(qdir)
-        if outcome["intake_state"] == "committed":
-            with store.transaction(write=True) as conn:
-                deleted = conn.execute(
-                    "DELETE FROM state_git_custody_intake WHERE intake_id=? "
-                    "AND state='committed'", (intake_id,))
+        if fresh_row is not None:
+            # Reap the completed dead-intake row only after pin refs/final ref/
+            # quarantine/pin rows are cleaned and no other live intake exists
+            # for this (project, commit); otherwise retain it for a later sweep.
+            other_live_now = outcome.get("other_live_intake", False)
+            if not other_live_now:
+                try:
+                    other_live_now = _other_live_intake_exists(
+                        store, project_id, commit_sha, intake_id, root)
+                except Exception:
+                    other_live_now = True
+            if other_live_now:
+                outcome["other_live_intake"] = True
+            else:
+                with store.transaction(write=True) as conn:
+                    deleted = conn.execute(
+                        "DELETE FROM state_git_custody_intake WHERE intake_id=?",
+                        (intake_id,))
                 outcome["intake_row_deleted"] = deleted.rowcount == 1
-            if outcome["intake_row_deleted"]:
-                outcome["intake_state"] = "deleted"
+                if outcome["intake_row_deleted"]:
+                    outcome["intake_state"] = "deleted"
         return outcome
     finally:
         if lock_fd is not None:
@@ -1837,13 +2167,25 @@ def recover_intake(store, intake_id: str, *, root=None, free_floor=None) -> dict
                 pass
 
 
+def _sweep_error_outcome(intake_id: str, exc: BaseException) -> dict:
+    detail = " ".join(str(exc).split())
+    return {
+        "intake_id": intake_id, "action": "error",
+        "error": f"{type(exc).__name__}: {detail}"[:300],
+        "lock_acquired": False, "quarantine_removed": False,
+        "pin_refs_removed": [], "ref": "untouched", "intake_state": None,
+    }
+
+
 def sweep_intakes(store, *, project_id: str | None = None, root=None,
                   free_floor=None) -> list[dict]:
     """Recover every dead intake and clean dead orphan quarantine directories.
 
     A live intake whose quarantine flock is held by another process is left
     untouched (quarantine, pin and row all intact). Missing lock/dir is dead
-    and its cleanup is retried idempotently.
+    and its cleanup is retried idempotently. Per-intake and per-orphan-entry
+    exceptions are isolated into error outcomes and never block remaining
+    intakes or projects.
     """
     _require_enabled("custody intake sweep")
     if project_id is not None:
@@ -1860,49 +2202,72 @@ def sweep_intakes(store, *, project_id: str | None = None, root=None,
     known = {row["intake_id"] for row in rows}
     outcomes: list[dict] = []
     for row in rows:
-        outcomes.append(recover_intake(store, row["intake_id"], root=root))
+        intake_id = row["intake_id"]
+        try:
+            outcomes.append(recover_intake(
+                store, intake_id, root=root, free_floor=free_floor))
+        except Exception as exc:
+            outcomes.append(_sweep_error_outcome(intake_id, exc))
     if project_id is None:
         qroot = quarantine_root(root)
         if os.path.isdir(qroot) and not os.path.islink(qroot):
-            for entry in sorted(qroot.iterdir()):
-                if entry.name in known:
+            try:
+                entries = sorted(qroot.iterdir(), key=lambda path: path.name)
+            except FileNotFoundError:
+                entries = []
+            for entry in entries:
+                name = entry.name
+                if name in known:
                     continue
+                lock_fd = None
                 try:
                     st = os.lstat(entry)
-                except FileNotFoundError:
-                    continue
-                if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
-                    continue
-                try:
-                    qdir = quarantine_dir(entry.name, root)
-                except StateConflict:
-                    continue
-                lock_fd, acquired = _acquire_dead_quarantine_lock(qdir)
-                if not acquired:
-                    outcomes.append({
-                        "intake_id": entry.name, "action": "live_skipped_orphan",
-                        "lock_acquired": False, "quarantine_removed": False,
-                        "pin_refs_removed": [], "ref": "untouched",
-                        "intake_state": None})
-                    continue
-                try:
+                    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                        continue
+                    if _is_tombstone_name(name):
+                        lock_fd, acquired = _lock_existing_lock_file(entry)
+                    else:
+                        qdir = quarantine_dir(name, root)
+                        lock_fd, acquired = _lock_existing_lock_file(qdir)
+                    if not acquired:
+                        outcomes.append({
+                            "intake_id": name, "action": "live_skipped_orphan",
+                            "lock_acquired": False, "quarantine_removed": False,
+                            "pin_refs_removed": [], "ref": "untouched",
+                            "intake_state": None})
+                        continue
+                    if _is_tombstone_name(name):
+                        removed = _remove_quarantine_dir(entry)
+                        outcomes.append({
+                            "intake_id": name, "action": "orphan_removed",
+                            "lock_acquired": lock_fd is not None,
+                            "quarantine_removed": removed,
+                            "pin_refs_removed": [], "ref": "untouched",
+                            "intake_state": None})
+                        continue
                     with store.transaction() as conn:
                         exists = conn.execute(
                             "SELECT 1 FROM state_git_custody_intake WHERE intake_id=?",
-                            (entry.name,)).fetchone() is not None
+                            (name,)).fetchone() is not None
                     if exists:
                         outcomes.append({
-                            "intake_id": entry.name, "action": "became_known",
-                            "lock_acquired": True, "quarantine_removed": False,
+                            "intake_id": name, "action": "became_known",
+                            "lock_acquired": lock_fd is not None,
+                            "quarantine_removed": False,
                             "pin_refs_removed": [], "ref": "untouched",
                             "intake_state": None})
                         continue
                     removed = _remove_quarantine_dir(qdir)
                     outcomes.append({
-                        "intake_id": entry.name, "action": "orphan_removed",
-                        "lock_acquired": True, "quarantine_removed": removed,
+                        "intake_id": name, "action": "orphan_removed",
+                        "lock_acquired": lock_fd is not None,
+                        "quarantine_removed": removed,
                         "pin_refs_removed": [], "ref": "untouched",
                         "intake_state": None})
+                except FileNotFoundError:
+                    continue
+                except Exception as exc:
+                    outcomes.append(_sweep_error_outcome(name, exc))
                 finally:
                     if lock_fd is not None:
                         try:
@@ -1914,6 +2279,5 @@ def sweep_intakes(store, *, project_id: str | None = None, root=None,
                         except OSError:
                             pass
     return outcomes
-
 
 sweep_dead_intakes = sweep_intakes

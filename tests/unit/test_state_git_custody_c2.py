@@ -996,6 +996,7 @@ class TestQuarantineVerification:
             service.store, project_id="project-a", commit_sha=second,
             descriptor=wrong_tree_desc, expected_tree=tree_second)
         assert result["closure_sha256"] != "e" * 64
+        assert result["bundle_sha256"] == "e" * 64
         with service.store.transaction() as conn:
             artifact = dict(conn.execute(
                 "SELECT * FROM state_git_artifacts WHERE commit_sha=?",
@@ -1007,7 +1008,7 @@ class TestQuarantineVerification:
         assert artifact["retained_ref"] == "state-db:git-bundle:sha256:" + "e" * 64
         assert artifact["bundle_bytes"] == b""
         assert row["closure_sha256"] == result["closure_sha256"]
-        assert row["bundle_sha256"] == result["closure_sha256"]
+        assert row["bundle_sha256"] == "e" * 64
         assert row["intake_kind"] == "bootstrap"
         # Now a custody row exists: a conflicting closure digest refuses.
         third = _commit_work(repo, "c.txt", "third\n", "third")
@@ -1585,11 +1586,11 @@ class TestCrashRecovery:
         outcomes = intake.sweep_intakes(service.store, project_id="project-a")
         assert [o["action"] for o in outcomes] == ["recovered"]
         assert outcomes[0]["quarantine_removed"] is True
-        assert outcomes[0]["intake_state"] == "abandoned"
+        assert outcomes[0]["intake_state"] == "deleted"
+        assert outcomes[0]["intake_row_deleted"] is True
         assert not qdir.exists()
         rows = _project_rows(service)
-        assert rows["pins"] == []
-        assert rows["intake"][0]["state"] == "abandoned"
+        assert rows == {"intake": [], "pins": []}
         assert custody.ref_value(project_repo, pin_ref_name) is None
 
     def test_missing_lock_or_dir_is_dead_and_cleanup_is_idempotent(
@@ -1605,12 +1606,12 @@ class TestCrashRecovery:
         assert len(out1) == 1
         assert out1[0]["action"] == "recovered"
         assert out1[0]["quarantine_removed"] is False
-        assert out1[0]["intake_state"] == "abandoned"
-        # Repeat is idempotent.
+        assert out1[0]["intake_state"] == "deleted"
+        assert out1[0]["intake_row_deleted"] is True
+        # Repeat does no repeated work once the completed row is reaped.
         out2 = intake.sweep_intakes(service.store, project_id="project-a")
-        assert len(out2) == 1
-        assert out2[0]["action"] == "recovered_abandoned"
-        assert _project_rows(service)["intake"][0]["state"] == "abandoned"
+        assert out2 == []
+        assert _project_rows(service)["intake"] == []
         # Row whose directory exists but intake.lock is missing (plus a pin ref).
         qdir = intake.quarantine_dir("intake-no-lock")
         os.makedirs(qdir, mode=0o700)
@@ -1626,9 +1627,11 @@ class TestCrashRecovery:
         assert by_id["intake-no-lock"]["action"] == "recovered"
         assert by_id["intake-no-lock"]["quarantine_removed"] is True
         assert by_id["intake-no-lock"]["pin_refs_removed"] == [pin_name]
+        assert by_id["intake-no-lock"]["intake_row_deleted"] is True
+        assert by_id["intake-no-lock"]["intake_state"] == "deleted"
         assert not qdir.exists()
         assert custody.ref_value(project_repo, pin_name) is None
-        assert {r["pin_id"] for r in _project_rows(service)["pins"]} == set()
+        assert _project_rows(service) == {"intake": [], "pins": []}
 
     def test_crash_after_quarantine_before_ref_and_after_ref_before_commit(
             self, service, tmp_path, monkeypatch):
@@ -1651,11 +1654,12 @@ class TestCrashRecovery:
         assert len(outcomes) == 1
         assert outcomes[0]["action"] == "recovered"
         assert outcomes[0]["ref"] == "none"
-        assert outcomes[0]["intake_state"] == "abandoned"
+        assert outcomes[0]["intake_state"] == "deleted"
+        assert outcomes[0]["intake_row_deleted"] is True
         assert not qdir.exists()
         assert custody.ref_value(project_repo, pin_name) is None
         assert custody.ref_value(project_repo, custody.custody_ref(second)) is None
-        assert _project_rows(service)["pins"] == []
+        assert _project_rows(service) == {"intake": [], "pins": []}
 
         # Crash after final ref creation but before the DB transaction commits:
         # inject a failure inside the final transaction through the finalize hook.
@@ -1679,15 +1683,16 @@ class TestCrashRecovery:
             assert conn.execute(
                 "SELECT count(*) FROM state_git_artifacts WHERE commit_sha=?",
                 (second,)).fetchone()[0] == 0
-        # Recovery deletes the orphan ref (once, idempotently across the two
-        # abandoned rows for the same commit) and converges.
+        # Recovery deletes the orphan ref and reaps the completed abandoned row.
         outcomes = intake.sweep_intakes(service.store, project_id="project-a")
         mine = [o for o in outcomes if o["intake_id"] == held2.intake_id]
         assert len(mine) == 1
         assert any(o.get("commit_sha") == second and o["ref"] == "deleted"
                    for o in outcomes)
-        assert mine[0]["intake_state"] == "abandoned"
+        assert mine[0]["intake_state"] == "deleted"
+        assert mine[0]["intake_row_deleted"] is True
         assert custody.ref_value(project_repo, custody.custody_ref(second)) is None
+        assert _project_rows(service) == {"intake": [], "pins": []}
 
     def test_crash_after_commit_before_cleanup_converges_and_keeps_ref(
             self, service, tmp_path, monkeypatch):
@@ -1701,9 +1706,14 @@ class TestCrashRecovery:
             raise RuntimeError("simulated crash after commit before cleanup")
 
         monkeypatch.setattr(intake, "_cleanup_committed_intake", crashing_cleanup)
-        with pytest.raises(RuntimeError, match="simulated crash after commit"):
-            _deliver(service, "project-a", second, bundle)
+        result = _deliver(service, "project-a", second, bundle)
         assert calls["n"] == 1
+        assert result["commit_sha"] == second
+        assert result["cleanup_pending"] is True
+        assert result["cleanup_errors"]
+        assert "simulated crash after commit" in result["cleanup_errors"][0]
+        assert result["cleanup_error"] == result["cleanup_errors"][0]
+        assert len(result["cleanup_error"]) <= 300
         project_repo = custody.project_repo_path("project-a")
         with service.store.transaction() as conn:
             present = dict(conn.execute(
@@ -1776,10 +1786,21 @@ class TestCrashRecovery:
         assert dead_out["ref"] == "kept"
         assert custody.ref_value(project_repo, orphan_ref) == second
         assert not dead_dir.exists()
+        assert dead_out["intake_row_deleted"] is False
+        dead_rows = [r for r in _project_rows(service)["intake"]
+                     if r["intake_id"] == dead_id]
+        assert len(dead_rows) == 1 and dead_rows[0]["state"] == "abandoned"
         # The live intake's own row/quarantine/pin remain untouched.
         assert live_holder.quarantine_path.is_dir()
         assert intake.intake_is_live(live_holder.intake_id) is True
         intake._fail_intake_after_admission(live_holder)
+        # Once no live intake remains, a later sweep reaps the retained row and
+        # deletes the still-orphaned final ref.
+        after = intake.sweep_intakes(service.store, project_id="project-a")
+        assert after
+        assert _project_rows(service) == {"intake": [], "pins": []}
+        assert custody.ref_value(project_repo, orphan_ref) is None
+        assert list(intake.quarantine_root().iterdir()) == []
 
     def test_recovery_cannot_delete_ref_accepted_by_concurrent_present_writer(
             self, service, tmp_path):
@@ -1880,8 +1901,11 @@ class TestCrashRecovery:
         # Tamper the repository config: recovery must verify under its exclusive
         # lock before mutating any ref, leaving the pin ref and quarantine intact.
         _git(project_repo, "config", "--local", "gc.auto", "5")
-        with pytest.raises(StateConflict, match="gc.auto is not exact"):
-            intake.sweep_intakes(service.store, project_id="project-a")
+        failed = intake.sweep_intakes(service.store, project_id="project-a")
+        assert len(failed) == 1
+        assert failed[0]["intake_id"] == intake_id
+        assert failed[0]["action"] == "error"
+        assert "gc.auto is not exact" in failed[0]["error"]
         assert custody.ref_value(project_repo, pin_name) == first
         assert qdir.is_dir()
         assert len(_project_rows(service)["pins"]) == 1
@@ -1889,8 +1913,10 @@ class TestCrashRecovery:
         outcomes = intake.sweep_intakes(service.store, project_id="project-a")
         assert [o["action"] for o in outcomes] == ["recovered"]
         assert outcomes[0]["pin_refs_removed"] == [pin_name]
+        assert outcomes[0]["intake_row_deleted"] is True
         assert custody.ref_value(project_repo, pin_name) is None
         assert not qdir.exists()
+        assert _project_rows(service) == {"intake": [], "pins": []}
 
     def test_orphan_quarantine_dir_cleanup_and_sweep_skips_live(
             self, service, tmp_path):
@@ -1962,16 +1988,15 @@ class TestCrashRecovery:
         outcomes = intake.sweep_intakes(service.store, project_id="project-a")
         outcome = next(o for o in outcomes if o["intake_id"] == held.intake_id)
         assert outcome["action"] == "recovered_abandoned"
-        assert outcome["intake_state"] == "abandoned"
+        assert outcome["intake_state"] == "deleted"
+        assert outcome["intake_row_deleted"] is True
         assert outcome["pin_refs_removed"] == [pin_name]
         assert custody.ref_value(project_repo, pin_name) is None
         rows = _project_rows(service)
-        assert rows["pins"] == []
-        assert rows["intake"][0]["state"] == "abandoned"
-        # Repeat sweep is idempotent.
+        assert rows == {"intake": [], "pins": []}
+        # Repeat sweep does no repeated work once the completed row is reaped.
         again = intake.sweep_intakes(service.store, project_id="project-a")
-        assert next(o for o in again if o["intake_id"] == held.intake_id)[
-            "action"] == "recovered_abandoned"
+        assert again == []
         assert custody.ref_value(project_repo, pin_name) is None
 
     def test_rollback_pin_ref_delete_failure_keeps_recoverable_row_and_sweep_finishes(
@@ -2022,7 +2047,7 @@ class TestCrashRecovery:
         assert outcome["action"] == "recovered_abandoned"
         assert outcome["pin_refs_removed"] == [pin_name]
         assert custody.ref_value(project_repo, pin_name) is None
-        assert _project_rows(service)["pins"] == []
+        assert _project_rows(service) == {"intake": [], "pins": []}
         # The base custody ref was never touched.
         assert custody.ref_value(project_repo, custody.custody_ref(first)) == first
 
@@ -2047,11 +2072,12 @@ class TestCrashRecovery:
         outcomes = intake.sweep_intakes(service.store, project_id="project-a")
         outcome = next(o for o in outcomes if o["intake_id"] == intake_id)
         assert outcome["action"] == "recovered_abandoned"
+        assert outcome["intake_state"] == "deleted"
+        assert outcome["intake_row_deleted"] is True
         assert outcome["pin_refs_removed"] == [pin_name]
         assert custody.ref_value(project_repo, pin_name) is None
         assert not qdir.exists()
-        assert _project_rows(service)["pins"] == []
-        assert _project_rows(service)["intake"][0]["state"] == "abandoned"
+        assert _project_rows(service) == {"intake": [], "pins": []}
 
     def test_mid_pack_free_space_floor_breach_refuses_without_present_row(
             self, service, tmp_path, monkeypatch):
@@ -2087,3 +2113,364 @@ class TestCrashRecovery:
         assert len(rows["intake"]) == 1
         assert rows["intake"][0]["state"] == "abandoned"
         assert _quarantine_child_dirs(tmp_path) == []
+
+
+# ------------------------------------------------- independent review fixes
+class TestC2ReviewFixes:
+    def test_post_commit_cleanup_failure_is_nonfatal_and_sweep_completes(
+            self, service, tmp_path, monkeypatch):
+        repo, first, second = _new_source(tmp_path)
+        base_bundle = _bundle(repo, tmp_path / "base.bundle", first)
+        _deliver(service, "project-a", first, base_bundle)
+        delta_bundle = _bundle(repo, tmp_path / "delta.bundle", second, f"^{first}")
+        calls = {"n": 0}
+        real_remove = intake._remove_quarantine_dir
+
+        def failing_remove(path):
+            calls["n"] += 1
+            raise OSError("simulated quarantine cleanup failure")
+
+        monkeypatch.setattr(intake, "_remove_quarantine_dir", failing_remove)
+        result = _deliver(service, "project-a", second, delta_bundle, base=first)
+        assert calls["n"] == 1
+        assert result["commit_sha"] == second
+        assert result["cleanup_pending"] is True
+        assert result["cleanup_errors"]
+        assert result["cleanup_error"] == result["cleanup_errors"][0]
+        assert len(result["cleanup_error"]) <= 300
+        assert "simulated quarantine cleanup failure" in result["cleanup_error"]
+        project_repo = custody.project_repo_path("project-a")
+        assert custody.ref_value(project_repo, custody.custody_ref(second)) == second
+        with service.store.transaction() as conn:
+            row = dict(conn.execute(
+                "SELECT * FROM state_git_custody_intake WHERE commit_sha=?",
+                (second,)).fetchone())
+            present = conn.execute(
+                "SELECT state FROM state_git_custody WHERE project_id='project-a' "
+                "AND commit_sha=?", (second,)).fetchone()
+        assert row["state"] == "committed"
+        assert present["state"] == "present"
+        assert Path(row["quarantine_path"]).is_dir()
+        monkeypatch.setattr(intake, "_remove_quarantine_dir", real_remove)
+        outcomes = intake.sweep_intakes(service.store, project_id="project-a")
+        assert len(outcomes) == 1
+        assert outcomes[0]["present_row"] is True
+        assert outcomes[0]["ref"] == "kept"
+        assert outcomes[0]["quarantine_removed"] is True
+        assert outcomes[0]["intake_row_deleted"] is True
+        assert _project_rows(service) == {"intake": [], "pins": []}
+        assert _quarantine_child_dirs(tmp_path) == []
+        assert intake.sweep_intakes(service.store, project_id="project-a") == []
+
+    def test_concurrent_sweepers_and_deliveries_are_race_safe(
+            self, service, tmp_path):
+        repo = tmp_path / "race-src"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.name", "Custody Test")
+        _git(repo, "config", "user.email", "custody-test@example.invalid")
+        commits = [
+            _commit_work(repo, f"f{i}.txt", f"content {i}\n", f"commit {i}")
+            for i in range(8)
+        ]
+        base = commits[0]
+        base_bundle = _bundle(repo, tmp_path / "race-base.bundle", base)
+        _deliver(service, "project-a", base, base_bundle)
+        work = []
+        for commit in commits[1:]:
+            bundle = _bundle(repo, tmp_path / f"race-{commit[:8]}.bundle",
+                             commit, f"^{base}")
+            work.append((commit, bundle))
+        work = work + work  # repeated deliveries, including repair re-delivery
+        stop = threading.Event()
+        lock = threading.Lock()
+        iterator = iter(work)
+        results = []
+        delivery_errors = []
+        sweep_errors = []
+        sweep_error_outcomes = []
+
+        def sweeper():
+            while not stop.is_set():
+                try:
+                    outcomes = intake.sweep_intakes(service.store)
+                except BaseException as exc:  # pragma: no cover - asserted below
+                    with lock:
+                        sweep_errors.append(f"{type(exc).__name__}: {exc}")
+                    continue
+                for outcome in outcomes:
+                    if outcome.get("action") == "error":
+                        with lock:
+                            sweep_error_outcomes.append(dict(outcome))
+
+        def deliverer():
+            while True:
+                with lock:
+                    item = next(iterator, None)
+                if item is None:
+                    return
+                commit, bundle = item
+                try:
+                    result = _deliver(
+                        service, "project-a", commit, bundle, base=base)
+                    with lock:
+                        results.append(result["commit_sha"])
+                except BaseException as exc:  # pragma: no cover - asserted below
+                    with lock:
+                        delivery_errors.append(
+                            f"{commit[:8]} {type(exc).__name__}: {exc}")
+
+        sweep_threads = [threading.Thread(target=sweeper, daemon=True)
+                         for _ in range(3)]
+        for thread in sweep_threads:
+            thread.start()
+        deliver_threads = [threading.Thread(target=deliverer, daemon=True)
+                           for _ in range(4)]
+        for thread in deliver_threads:
+            thread.start()
+        for thread in deliver_threads:
+            thread.join(timeout=120)
+        stop.set()
+        for thread in sweep_threads:
+            thread.join(timeout=120)
+        assert all(not thread.is_alive() for thread in deliver_threads)
+        assert all(not thread.is_alive() for thread in sweep_threads)
+        intake.sweep_intakes(service.store)
+        intake.sweep_intakes(service.store)
+        assert delivery_errors == []
+        assert len(results) == len(work)
+        assert sweep_errors == []
+        assert sweep_error_outcomes == []
+        assert _project_rows(service) == {"intake": [], "pins": []}
+        qroot = intake.quarantine_root()
+        assert not qroot.exists() or list(qroot.iterdir()) == []
+        project_repo = custody.project_repo_path("project-a")
+        with service.store.transaction() as conn:
+            present = {r["commit_sha"] for r in conn.execute(
+                "SELECT commit_sha FROM state_git_custody "
+                "WHERE project_id='project-a' AND state='present'")}
+            artifacts = {r["commit_sha"] for r in conn.execute(
+                "SELECT commit_sha FROM state_git_artifacts")}
+        assert present == set(commits)
+        assert artifacts == set(commits)
+        refs = _git(project_repo, "for-each-ref",
+                    "--format=%(refname) %(objectname)").stdout.splitlines()
+        ref_map = dict(line.split() for line in refs if line.strip())
+        assert ref_map == {custody.custody_ref(commit): commit for commit in commits}
+        assert not any("/pins/" in name for name in ref_map)
+
+    def test_sweep_error_isolation_broken_project_does_not_block_other_project(
+            self, service, tmp_path):
+        repo, first, second = _new_source(tmp_path)
+        base_bundle = _bundle(repo, tmp_path / "base.bundle", first)
+        _deliver(service, "project-a", first, base_bundle)
+        _deliver(service, "project-b", first, base_bundle)
+        delta_bundle = _bundle(repo, tmp_path / "delta.bundle", second, f"^{first}")
+        full_second = _bundle(repo, tmp_path / "second.bundle", second)
+        dead_a = intake.admit_intake(
+            service.store, project_id="project-a", commit_sha=second,
+            descriptor=_descriptor(delta_bundle, base=first))
+        dead_b = intake.admit_intake(
+            service.store, project_id="project-b", commit_sha=second,
+            descriptor=_descriptor(full_second))
+        for held in (dead_a, dead_b):
+            held._release_lock_fd()
+            held._closed = True
+        project_a_repo = custody.project_repo_path("project-a")
+        _git(project_a_repo, "config", "--local", "remote.x.url", "y")
+        outcomes = intake.sweep_intakes(service.store)
+        outcome_a = next(o for o in outcomes if o["intake_id"] == dead_a.intake_id)
+        outcome_b = next(o for o in outcomes if o["intake_id"] == dead_b.intake_id)
+        assert outcome_a["action"] == "error"
+        assert "remote.x.url" in outcome_a["error"]
+        assert outcome_b["action"] == "recovered"
+        assert outcome_b["intake_row_deleted"] is True
+        assert outcome_b["quarantine_removed"] is True
+        assert dead_a.quarantine_path.is_dir()
+        assert not dead_b.quarantine_path.exists()
+        with service.store.transaction() as conn:
+            remaining = [r["intake_id"] for r in conn.execute(
+                "SELECT intake_id FROM state_git_custody_intake")]
+        assert remaining == [dead_a.intake_id]
+        _git(project_a_repo, "config", "--local", "--remove-section", "remote.x")
+        recovered = intake.sweep_intakes(service.store)
+        assert len(recovered) == 1
+        assert recovered[0]["intake_id"] == dead_a.intake_id
+        assert recovered[0]["action"] == "recovered"
+        assert recovered[0]["intake_row_deleted"] is True
+        assert _project_rows(service) == {"intake": [], "pins": []}
+        assert _quarantine_child_dirs(tmp_path) == []
+
+    def test_corrupt_packed_blob_repair_redelivery_refuses(
+            self, service, tmp_path):
+        repo = tmp_path / "corrupt-src"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.name", "Custody Test")
+        _git(repo, "config", "user.email", "custody-test@example.invalid")
+        payload = b"".join(
+            hashlib.sha512(str(i).encode()).digest() for i in range(4000))
+        commit = _commit_work(repo, "payload.bin", payload, "payload")
+        tree = _git(repo, "rev-parse", commit + "^{tree}").stdout.strip()
+        bundle = _bundle(repo, tmp_path / "payload.bundle", commit)
+        original = _deliver(service, "project-a", commit, bundle)
+        project_repo = custody.project_repo_path("project-a")
+        blob_oid = _git(repo, "rev-parse", commit + ":payload.bin").stdout.strip()
+        corrupted = None
+        for pack in sorted((project_repo / "objects" / "pack").glob("*.pack")):
+            idx = pack.with_suffix(".idx")
+            listing = _git(project_repo, "verify-pack", "-v", str(idx)).stdout
+            for line in listing.splitlines():
+                fields = line.split()
+                if len(fields) >= 5 and fields[0] == blob_oid:
+                    packed_size = int(fields[3])
+                    offset = int(fields[4])
+                    assert packed_size > 200
+                    os.chmod(pack, 0o600)
+                    raw = bytearray(pack.read_bytes())
+                    start = offset + packed_size // 2
+                    length = min(200, max(1, packed_size // 4))
+                    raw[start:start + length] = b"\0" * length
+                    pack.write_bytes(raw)
+                    corrupted = pack
+                    break
+            if corrupted is not None:
+                break
+        assert corrupted is not None
+        with service.store.transaction() as conn:
+            custody_before = dict(conn.execute(
+                "SELECT * FROM state_git_custody WHERE project_id='project-a' "
+                "AND commit_sha=?", (commit,)).fetchone())
+            artifact_before = dict(conn.execute(
+                "SELECT * FROM state_git_artifacts WHERE commit_sha=?",
+                (commit,)).fetchone())
+        refs_before = _git(project_repo, "for-each-ref").stdout
+        assert custody_before["closure_sha256"] == original["closure_sha256"]
+        assert custody_before["tree_sha"] == tree
+        with pytest.raises(StateConflict):
+            _deliver(service, "project-a", commit, bundle)
+        with service.store.transaction() as conn:
+            present_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM state_git_custody WHERE project_id='project-a' "
+                "AND commit_sha=?", (commit,))]
+            artifact_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM state_git_artifacts WHERE commit_sha=?",
+                (commit,))]
+            failed_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM state_git_custody_intake WHERE commit_sha=?",
+                (commit,))]
+        assert present_rows == [custody_before]
+        assert artifact_rows == [artifact_before]
+        assert failed_rows and all(r["state"] == "abandoned" for r in failed_rows)
+        assert custody.ref_value(project_repo, custody.custody_ref(commit)) == commit
+        assert _git(project_repo, "for-each-ref").stdout == refs_before
+        intake.sweep_intakes(service.store, project_id="project-a")
+        assert _project_rows(service) == {"intake": [], "pins": []}
+        assert _quarantine_child_dirs(tmp_path) == []
+        assert custody.ref_value(project_repo, custody.custody_ref(commit)) == commit
+
+    def test_migrated_artifact_historical_bundle_digest_preserved(
+            self, service, tmp_path):
+        repo, first, second = _new_source(tmp_path)
+        tree = _git(repo, "rev-parse", second + "^{tree}").stdout.strip()
+        bundle = _bundle(repo, tmp_path / "second.bundle", second)
+        historical = "ee" * 32
+        with service.store.transaction(write=True) as conn:
+            conn.execute(
+                "INSERT INTO state_git_artifacts(commit_sha,tree_sha,bundle_sha256,"
+                "retained_ref,bundle_bytes,created_at) VALUES(?,?,?,?,?,?)",
+                (second, tree, historical,
+                 "state-db:git-bundle:sha256:" + historical, b"", NOW))
+        with service.store.transaction() as conn:
+            artifact_before = dict(conn.execute(
+                "SELECT * FROM state_git_artifacts WHERE commit_sha=?",
+                (second,)).fetchone())
+        result = _deliver(service, "project-a", second, bundle)
+        assert result["bundle_sha256"] == historical
+        assert result["closure_sha256"] != historical
+        with service.store.transaction() as conn:
+            artifact_after = dict(conn.execute(
+                "SELECT * FROM state_git_artifacts WHERE commit_sha=?",
+                (second,)).fetchone())
+            custody_row = dict(conn.execute(
+                "SELECT * FROM state_git_custody WHERE project_id='project-a' "
+                "AND commit_sha=?", (second,)).fetchone())
+        assert artifact_after == artifact_before
+        assert custody_row["bundle_sha256"] == historical
+        assert custody_row["closure_sha256"] == result["closure_sha256"]
+        assert custody_row["tree_sha"] == tree
+
+    def test_pre_copy_free_space_floor_refuses_before_quarantine_or_rows(
+            self, service, tmp_path, monkeypatch):
+        assert intake.DEFAULT_FREE_SPACE_FLOOR_BYTES == 5 * 1024 ** 3
+        repo, first, _ = _new_source(tmp_path)
+        bundle = _bundle(repo, tmp_path / "space.bundle", first)
+        observed = []
+        real_require = intake._require_free_space
+
+        def spy_require(path, needed, *, floor_override=None):
+            observed.append((needed, floor_override))
+            return real_require(path, needed, floor_override=floor_override)
+
+        created = []
+        copied = []
+        real_create = intake._create_quarantine_dir
+
+        def spy_create(*args, **kwargs):
+            created.append(args)
+            return real_create(*args, **kwargs)
+
+        real_copy = intake._stream_copy_source
+
+        def spy_copy(*args, **kwargs):
+            copied.append(args)
+            return real_copy(*args, **kwargs)
+
+        monkeypatch.setattr(intake, "_require_free_space", spy_require)
+        monkeypatch.setattr(intake, "_create_quarantine_dir", spy_create)
+        monkeypatch.setattr(intake, "_stream_copy_source", spy_copy)
+        with pytest.raises(StateConflict, match="insufficient free space"):
+            _deliver(service, "project-a", first, bundle, free_floor=10 ** 18)
+        assert created == []
+        assert copied == []
+        assert observed and observed[0][1] == 10 ** 18
+        assert observed[0][0] >= 3 * bundle["size"]
+        assert _project_rows(service) == {"intake": [], "pins": []}
+        assert _quarantine_child_dirs(tmp_path) == []
+        assert not custody.project_repo_path("project-a").exists()
+
+    def test_abandoned_row_reaped_and_retained_while_other_live_intake_exists(
+            self, service, tmp_path):
+        repo, first, second = _new_source(tmp_path)
+        base_bundle = _bundle(repo, tmp_path / "base.bundle", first)
+        _deliver(service, "project-a", first, base_bundle)
+        delta_bundle = _bundle(repo, tmp_path / "delta.bundle", second, f"^{first}")
+        first_intake = intake.admit_intake(
+            service.store, project_id="project-a", commit_sha=second,
+            descriptor=_descriptor(delta_bundle, base=first))
+        second_intake = intake.admit_intake(
+            service.store, project_id="project-a", commit_sha=second,
+            descriptor=_descriptor(delta_bundle, base=first))
+        intake._fail_intake_after_admission(first_intake)
+        outcomes = intake.sweep_intakes(service.store, project_id="project-a")
+        dead_out = next(o for o in outcomes
+                        if o["intake_id"] == first_intake.intake_id)
+        live_out = next(o for o in outcomes
+                        if o["intake_id"] == second_intake.intake_id)
+        assert dead_out["other_live_intake"] is True
+        assert dead_out["intake_row_deleted"] is False
+        assert live_out["action"] == "live_skipped"
+        states = {r["intake_id"]: r["state"]
+                  for r in _project_rows(service)["intake"]}
+        assert states == {
+            first_intake.intake_id: "abandoned",
+            second_intake.intake_id: "fetching",
+        }
+        assert second_intake.quarantine_path.is_dir()
+        assert intake.intake_is_live(second_intake.intake_id) is True
+        intake._fail_intake_after_admission(second_intake)
+        after = intake.sweep_intakes(service.store, project_id="project-a")
+        assert after
+        assert _project_rows(service) == {"intake": [], "pins": []}
+        assert _quarantine_child_dirs(tmp_path) == []
+        assert intake.sweep_intakes(service.store, project_id="project-a") == []

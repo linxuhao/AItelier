@@ -30,6 +30,24 @@ Out of scope and unchanged: `artifact_ref` remains the 40-hex commit SHA;
 remain valid; the 30-day acceptance-receipt retention rule (owner ruling
 2026-12-09) remains the release rule.
 
+Two inherited constraints this design must account for:
+
+- **Must-fix write lock (issue `iss-a1992687d3874b1e`)**: today a large candidate
+  holds the shared State write lock 12–16 s while its payload is committed; that
+  issue is not fixed by the interim cap and is a must-fix requirement of this
+  design. Moving all payload work (read, normalization, Git fetch/verification)
+  outside the SQLite write transaction (section 3.2) and keeping the remaining
+  write transaction to small rows is the mechanism; acceptance 8.1 measures the
+  lock hold below the 10 s writer budget.
+- **Interim 640 MiB cap trigger (issue `iss-c6bfa98bfc2a48bc`)**: main
+  `5b34e550b7` temporarily raises `MAX_BUNDLE_BYTES` to 640 MiB before this design
+  lands. Until platform Git custody is live, if any candidate bundle exceeds
+  560 MiB or backend cgroup `memory.events` `max`/`oom` starts increasing above its
+  0/0 baseline during candidate intake, the approved response is to serialize
+  candidate normalization (not to lower the cap and not to add serialization to
+  this design). This trigger belongs to the interim cap, not to the platform Git
+  storage itself.
+
 Measured state on 2026-12-17 (read-only queries on the live State DB): 4,143
 `state_git_artifacts` rows (2,924 typed `state-db:` refs, 1,219 legacy absolute-path
 refs), 2,754 release rows, every inline `bundle_bytes` length 0, 16 projects with
@@ -198,8 +216,9 @@ that project must be a delta against an existing commit of the **same project**:
    `bundle_sha256` (conflict refuses and rolls back), add the project mapping if
    missing, and do **not** rewrite the existing row; insert the external observation
    and event; mark the intake row `done`/delete pins. Commit. All payload work was
-   outside this lock, so its hold is a few small row writes (acceptance measures it
-   below the 10 s writer budget; contrast today's 16 s raw keyframe lock hold).
+   outside this lock, so its hold is a few small row writes; this is the must-fix
+   for `iss-a1992687d3874b1e` (acceptance measures it below the 10 s writer budget;
+   contrast today's 16 s raw keyframe lock hold).
 4. **Cleanup/recovery**: after commit, delete pin refs and pin rows in a short tx.
    Crash points:
    - crash after Git fetch/staging ref, before final ref or before DB commit: no
@@ -429,7 +448,8 @@ in disposable containers; no performance number is frozen before measurement.
    (record measured bytes; assert growth is bounded by new-content bytes + a fixed
    overhead and far below N full snapshots of the same fixture). Report delta
    bytes, repo on-disk growth, DB file growth, intake wall/CPU/peak RSS and State
-   write-lock hold (must remain under the 10 s writer budget).
+   write-lock hold (must remain under the 10 s writer budget before this design is
+   accepted; this is the must-fix acceptance for `iss-a1992687d3874b1e`).
 2. **Fault injection**: kill/fail at (a) after fetch/staging before final ref,
    (b) after final ref before DB commit, (c) after DB commit before cleanup,
    (d) release between ledger commit and ref deletion, (e) GC while a delta

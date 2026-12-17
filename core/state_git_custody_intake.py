@@ -301,7 +301,8 @@ def _open_source_bundle(path_str: str):
         raise StateConflict("Git bundle source directory is unavailable") from exc
     try:
         flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                 | getattr(os, "O_CLOEXEC", 0))
+                 | getattr(os, "O_CLOEXEC", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
         try:
             fd = os.open(path.name, flags, dir_fd=dir_fd)
         except OSError as exc:
@@ -821,12 +822,18 @@ def _rollback_admission(store, intake: CustodyIntake) -> None:
 
 def admit_intake(store, *, project_id: str, commit_sha: str, descriptor: dict,
                  expected_tree: str | None = None, root=None, kind: str | None = None,
-                 free_floor=None):
+                 free_floor=None, normalize_no_prereq_delta: bool = False):
     """Admission (design 3.2 step 1-2): validate, copy, insert rows, pin base.
 
     No SQLite write lock is held across hashing, quarantine work or Git: the
     source is copied before the short admission write transaction, and the pin
     ref is created after that transaction has committed.
+
+    When ``normalize_no_prereq_delta`` is true (the writer switch path), a
+    delta descriptor is classified against the authenticated quarantine copy
+    rather than the producer source path: a bundle whose copied header has no
+    prerequisite line is admitted as the full descriptor it actually is after
+    the declared base preflight has passed.
     """
     _require_enabled("custody intake admission")
     project_id = _require_project_id(project_id)
@@ -847,16 +854,17 @@ def admit_intake(store, *, project_id: str, commit_sha: str, descriptor: dict,
         artifact_row = conn.execute(
             "SELECT 1 FROM state_git_artifacts WHERE commit_sha=?",
             (commit_sha,)).fetchone()
-    if kind is None:
-        if present_row is not None:
-            kind = "repair"
-        elif is_delta:
-            kind = "delta"
-        else:
-            kind = "bootstrap"
-    kind = _validate_kind(kind, is_delta=is_delta,
-                          present_custody=present_row is not None,
-                          has_artifact=artifact_row is not None)
+    if not normalize_no_prereq_delta:
+        if kind is None:
+            if present_row is not None:
+                kind = "repair"
+            elif is_delta:
+                kind = "delta"
+            else:
+                kind = "bootstrap"
+        kind = _validate_kind(kind, is_delta=is_delta,
+                              present_custody=present_row is not None,
+                              has_artifact=artifact_row is not None)
 
     # 2. Source validation: regular no-follow file and shared MAX_BUNDLE_BYTES.
     fd, st = _open_source_bundle(shaped["path"])
@@ -901,6 +909,30 @@ def admit_intake(store, *, project_id: str, commit_sha: str, descriptor: dict,
         except OSError:
             pass
 
+    if normalize_no_prereq_delta:
+        try:
+            if is_delta:
+                header = parse_bundle_header(copy_path)
+                if not header["prereqs"]:
+                    is_delta = False
+                    base = None
+                    shaped = {"kind": "full", "path": shaped["path"],
+                              "sha256": shaped["sha256"], "base_commit": None}
+                    pin_id = None
+            if kind is None:
+                if present_row is not None:
+                    kind = "repair"
+                elif is_delta:
+                    kind = "delta"
+                else:
+                    kind = "bootstrap"
+            kind = _validate_kind(kind, is_delta=is_delta,
+                                  present_custody=present_row is not None,
+                                  has_artifact=artifact_row is not None)
+        except BaseException:
+            _abort_admission_quarantine(lock_fd, qdir)
+            raise
+
     intake = CustodyIntake(
         store=store, intake_id=intake_id, project_id=project_id,
         commit_sha=commit_sha, kind=kind,
@@ -944,9 +976,12 @@ def parse_bundle_header(path) -> dict:
 
     Returns ``{"prereqs": tuple[str, ...], "heads": tuple[(oid, ref), ...]}``.
     Reads only the header block (bounded line/header size), never the whole
-    bundle file into memory.
+    bundle file into memory.  Header lines are parsed as bytes: prerequisite
+    subjects and ref names are human-readable bytes that need not be ASCII,
+    while OID prefixes are still validated as 40 lowercase hexadecimal.
     """
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -977,30 +1012,39 @@ def parse_bundle_header(path) -> dict:
                     raise StateConflict("Git bundle header is malformed")
                 if line == b"\n":
                     break
-                try:
-                    text = line[:-1].decode("ascii")
-                except UnicodeDecodeError as exc:
-                    raise StateConflict("Git bundle header is malformed") from exc
-                if "\r" in text:
+                content = line[:-1]
+                if b"\r" in content:
                     raise StateConflict("Git bundle header is malformed")
-                if text.startswith("@"):
+                if content.startswith(b"@"):
                     raise StateConflict(
                         "Git bundle header contains a refused shallow/graft/alternates marker")
-                if text.startswith("-"):
-                    oid = text[1:].split(" ", 1)[0]
+                if content.startswith(b"-"):
+                    oid_raw = content[1:].split(b" ", 1)[0]
+                    try:
+                        oid = oid_raw.decode("ascii")
+                    except UnicodeDecodeError as exc:
+                        raise StateConflict(
+                            "Git bundle prerequisite line is malformed") from exc
                     if not _COMMIT_RE.fullmatch(oid):
                         raise StateConflict("Git bundle prerequisite line is malformed")
                     prereqs.append(oid)
                     continue
-                if (len(text) >= 41 and _COMMIT_RE.fullmatch(text[:40])
-                        and text[40] == " "):
-                    oid, ref = text[:40], text[41:]
-                    if not ref or any(ch.isspace() for ch in ref) or ".." in ref:
-                        raise StateConflict("Git bundle head line is malformed")
-                    heads.append((oid, ref))
-                    continue
-                lowered = text.lower()
-                if any(marker in lowered for marker in ("shallow", "graft", "alternate")):
+                if content[40:41] == b" ":
+                    oid_raw = content[:40]
+                    try:
+                        oid = oid_raw.decode("ascii")
+                    except UnicodeDecodeError:
+                        oid = None
+                    if oid is not None and _COMMIT_RE.fullmatch(oid):
+                        ref_raw = content[41:]
+                        if (not ref_raw or b".." in ref_raw
+                                or any(byte in b" \t\n\r\v\f" for byte in ref_raw)):
+                            raise StateConflict("Git bundle head line is malformed")
+                        ref = ref_raw.decode("utf-8", errors="surrogateescape")
+                        heads.append((oid, ref))
+                        continue
+                lowered = content.lower()
+                if any(marker in lowered for marker in (b"shallow", b"graft", b"alternate")):
                     raise StateConflict(
                         "Git bundle header contains a refused shallow/graft/alternates marker")
                 raise StateConflict("Git bundle header is malformed")
@@ -2059,12 +2103,14 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
 
 def deliver_intake(store, *, project_id: str, commit_sha: str, descriptor: dict,
                    expected_tree: str | None = None, root=None, kind: str | None = None,
-                   finalize=None, free_floor=None) -> dict:
+                   finalize=None, free_floor=None,
+                   normalize_no_prereq_delta: bool = False) -> dict:
     """Convenience end-to-end admission -> verification -> promotion."""
     intake = admit_intake(
         store, project_id=project_id, commit_sha=commit_sha,
         descriptor=descriptor, expected_tree=expected_tree, root=root, kind=kind,
-        free_floor=free_floor)
+        free_floor=free_floor,
+        normalize_no_prereq_delta=normalize_no_prereq_delta)
     try:
         verify_intake(intake, free_floor=free_floor)
         return promote_intake(intake, finalize=finalize, free_floor=free_floor)

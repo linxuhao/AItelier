@@ -141,7 +141,11 @@ add:
   Only a project with a custody row for the commit may use it as a base or
   materialize it. `closure_sha256` is always the canonical closure digest (2.3);
   for a migrated old row `bundle_sha256` remains the historical recorded value and
-  `closure_sha256` is computed once during export.
+  `closure_sha256` is computed once during export. When a pre-custody
+  `state_git_artifacts` row already exists for a newly promoted commit, the
+  `state_git_custody` row preserves that artifact's historical `bundle_sha256` in
+  its own `bundle_sha256` column while storing the computed closure digest in
+  `closure_sha256`; the artifact row itself stays unchanged.
 - Private `state_git_custody_intake(intake_id PK, project_id, commit_sha,
   base_commit_sha, kind, state, quarantine_path, created_at, updated_at)`.
   `state` is `fetching`/`verified`/`promoting`/`committed`/`abandoned`. Liveness
@@ -275,9 +279,11 @@ Bundle header validation before any promotion:
   promotion.
 - Reconstructed snapshot size is not capped in SQLite or Python memory (the cap is
   on the delivered bundle file, shared by both descriptors); verification streams through Git commands with the
-  existing fixed timeouts, and a disk-free preflight checks the project custody
-  filesystem has room for quarantine objects plus the configured free-space floor
-  before fetching.
+  existing fixed timeouts. Before copying into quarantine, admission checks that
+  the project custody filesystem has room for three times the delivered bundle
+  size (quarantine copy plus quarantine pack plus project pack peak) plus the
+  configured free-space floor; the default floor is 5 GiB, and the floor is also
+  checked before and during the promotion pack write.
 
 ### 3.2 Quarantine intake, promotion and crash-safe ordering
 
@@ -303,8 +309,10 @@ hashing, normalization or quarantine work.
    cannot be released while the pin row exists.
 2. **Pin ref**: under the project repo exclusive lock, create
    `refs/aitelier/pins/<pin_id>/<base>` (if absent) and release the lock; on any
-   subsequent failure remove it in cleanup. This ref keeps base objects marked
-   during GC.
+   subsequent failure delete the pin ref before deleting its pin/intake rows, and
+   if ref deletion cannot complete keep the pin row plus an abandoned
+   recovery-visible intake row for sweep so no pin ref is orphaned. This ref keeps
+   base objects marked during GC.
 3. **Quarantine (outside the project repo, shared project repo lock)**: use the
    private bare quarantine directory
    `~/.AItelier/state-git-custody/quarantine/<intake_id>/` on the same filesystem,
@@ -329,13 +337,21 @@ hashing, normalization or quarantine work.
      no custody row exists, compare the verified tree against the existing artifact
      row (if any) and add the custody row after promotion with the computed closure
      digest, leaving the artifact `bundle_sha256` untouched;
+   - when a present `state_git_custody` row already exists for the commit
+     (repair re-delivery), read every closure object already stored in the
+     project repository and recompute its Git object hash (streaming
+     `cat-file --batch`); missing, unreadable, corrupt or hash-mismatched objects
+     refuse the re-delivery explicitly. Replacing damaged packs is deferred to a
+     maintenance candidate and is never reported as a successful repair;
    - **no per-delivery full-repository `git fsck`**: `git fsck <commit>` scans
      unrelated objects and would make every delivery cost grow with repository
      size (an unrelated corrupt loose object makes it fail); incoming-object
      fsckObjects plus reachability/missing check is the delivery check. Full
      repository fsck is scheduled (section 5.2 / M9).
-   Any failure deletes the quarantine directory, marks the intake failed, clears
-   the pin, and leaves the project repository and its objects untouched.
+   Any failure marks the intake abandoned, deletes the pin ref before the pin row
+   (keeping the pin row and an abandoned recovery-visible intake row when the ref
+   cannot be removed), deletes the quarantine directory, and leaves the project
+   repository and its objects untouched.
 4. **Promote only missing objects (exclusive project repo lock)**: re-check the
    intake row is still active and owned by this live process (the quarantine lock
    is still held) and the project/commit is not released. Compute
@@ -363,14 +379,20 @@ hashing, normalization or quarantine work.
    already has a row, its `closure_sha256`; never compare the new closure digest
    with an old artifact row's historical `bundle_sha256`. If the artifact predates
    custody (migrated/old row), add the custody row with the computed closure digest
-   and leave the artifact row untouched. Insert/verify `state_git_custody`
-   (present) and `state_git_projects`, insert the external observation and event,
-   mark intake `committed`; commit.
+   in `closure_sha256` and the artifact's historical `bundle_sha256` in
+   `state_git_custody.bundle_sha256`, and leave the artifact row untouched.
+   Insert/verify `state_git_custody` (present) and `state_git_projects`, insert the
+   external observation and event, mark intake `committed`; commit.
    Because every writer that creates a present row or deletes a ref does so under
    this same exclusive repo lock, a recovery sweep cannot delete a ref between
    another writer's ref acceptance and DB commit (M8 race). Release the repo lock,
    then delete the quarantine directory, pin ref and intake/pin rows in short
-   operations. All payload work was outside the SQLite write lock, so its hold is
+   operations. Quarantine removal renames the directory to a private tombstone
+   while still holding its intake lock and removes the lock file last, so a
+   concurrent sweeper cannot recreate a lock file in a directory being removed;
+   errors in this post-commit cleanup never fail the already-committed delivery,
+   are returned as `cleanup_pending`, and the remaining cleanup is finished by
+   sweep. All payload work was outside the SQLite write lock, so its hold is
    a few small rows: must-fix acceptance for `iss-a1992687d3874b1e` is measured
    under 10 s with a near-real-size candidate (500–640 MiB fixture and production
    sample).
@@ -398,15 +420,26 @@ hashing, normalization or quarantine work.
      quarantine/pin, mark intake `abandoned`. If the process dies after final ref
      before DB commit, this removes the orphan ref; if it dies after DB commit
      before cleanup, the present row keeps the ref. Crash after ref deletion before
-     marking abandoned repeats idempotently.
+     marking abandoned repeats idempotently. Pin refs are always deleted before
+     their pin/intake rows; if a ref cannot be deleted, the pin row and abandoned
+     intake row remain recovery-visible, and sweep derives any missing pin row's
+     ref from `intake_id` + `base_commit_sha`. Completed dead-intake rows
+     (committed or abandoned) are deleted after cleanup when no other live intake
+     remains, and retained for a later sweep while another live intake exists.
+     Sweep isolates and records errors per intake so one broken project repository
+     cannot block recovery of other projects.
    - **Released commit re-delivery**: if the artifact has a release row in either
      ledger or a released custody row, intake refuses before any Git work with one
      explicit `commit_released` refusal and no side effects. Released bytes never
      silently reappear and the old row is never returned as if present; the
      producer must submit a new commit. A **present** artifact whose project repo
-     lost/corrupted objects may be repaired by an exact re-delivery of the same
-     commit (`intake_kind=repair`, verified tree/closure, objects promoted missing)
-     because it is not released.
+     lost objects may be repaired by an exact re-delivery of the same commit
+     (`intake_kind=repair`, verified tree/closure, missing objects promoted)
+     because it is not released. Before a repair of an existing present custody
+     row is reported successful, verification reads and content-hash verifies
+     closure contents already in the project repository; corrupted objects whose
+     ids still resolve are refused explicitly, and replacing damaged packs is
+     deferred to a maintenance candidate rather than claimed as repaired.
    - **Released ref deletion** uses the same exclusive lock ordering: re-check
      under the lock that the custody row is released, no present row exists and no
      live intake exists for (project, commit), then delete the custody ref; a
@@ -613,7 +646,9 @@ corrupt/missing commit by name, never silently falling back. Recovery paths:
 (a) restore the consistent DB + project repository backup pair (section 7);
 (b) during the pre-M5 window, re-export the verified old stored bundle; (c) for a
 present (not released) artifact, an exact repair re-delivery of the same commit
-promotes missing objects; (d) released artifacts stay released (re-delivery
+promotes missing objects, while corrupted content whose objects still resolve in
+the project repository is refused explicitly until the maintenance-candidate
+pack-replacement path exists; (d) released artifacts stay released (re-delivery
 refused; old ledger immutable). The old-store 30-day unit keeps running; its
 release pass calls both old and new release paths until the old store is empty.
 
@@ -835,8 +870,10 @@ performance number is frozen before measurement.
    normal delivery and materialization of a healthy commit still succeed (no
    per-delivery full-repo fsck); scheduled `git fsck --strict --no-reflogs` detects
    it, records failure/alerts; materialization of the corrupt commit refuses by
-   name; recovery from backup pair (or exact repair re-delivery while present)
-   restores it; released commit remains refused.
+   name; recovery from the backup pair restores it; an exact repair re-delivery
+   while present restores missing objects and refuses corrupted-content
+   re-delivery (damaged pack replacement is deferred to a maintenance candidate);
+   released commit remains refused.
 9. **Backup/restore**: with release and GC paused (backend running, deliveries
    continuing), DB backup first then per-project repo snapshots; restore all
    present rows and materialize one; a DB backup missing the repo snapshot refuses

@@ -487,7 +487,14 @@ def test_the_change_migrates_a_database_written_by_the_previous_code(tmp_path):
                  "state_steward_capabilities",
                  # The Git bundle release ledger (evidence/bundle-store-release-20261120):
                  # one append-only row per released candidate digest.
-                 "state_git_bundle_releases"}
+                 "state_git_bundle_releases",
+                 # Per-project platform Git custody (design/state_platform_git_custody.md):
+                 # the project-to-repository mapping, custody rows, intake/pin rows,
+                 # migration checkpoints, the append-only release ledger and the
+                 # maintenance accounting tables.
+                 "state_git_projects", "state_git_custody", "state_git_custody_intake",
+                 "state_git_custody_pins", "state_git_custody_migration",
+                 "state_git_custody_releases", "state_git_gc_runs", "state_git_fsck_runs"}
         assert sorted(set(tables) - {"state_project_archive"} - later) == previous["tables"]
         assert access_columns(path) == previous["access_columns"]
     # the list served afterwards equals the list served before, exactly

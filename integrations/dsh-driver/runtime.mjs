@@ -833,6 +833,7 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
         rootEffort: rootReasoningEffort(env.AITELIER_DSH_ROOT_REASONING_EFFORT ?? rootEntry.reasoning_effort),
         workerEffort: roles.worker.reasoning_effort,
         retry: modelRetryOptions(env), routeInput, imageRetain: rootEntry.image_retain,
+        ...(steward ? {} : { childImageRetain: roles.worker.image_retain }),
         rootReadsFiles: !rootEntry.forbidden.includes('read') });
       // Resolve the existing mounted secret file into DSH's private credential
       // store, never into the environment inherited by test/build subprocesses.

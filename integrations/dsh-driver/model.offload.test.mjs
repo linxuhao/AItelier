@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { installHostModel, offloadedImagePrefixCount, offloadedImagePlaceholder, REQUEST_IMAGE_MAX_BYTES } from './model.mjs';
+import { installHostModel, offloadedFileImagePlaceholder, offloadedImagePrefixCount, offloadedImagePlaceholder, REQUEST_IMAGE_MAX_BYTES } from './model.mjs';
 import { loadRoles } from './roles.mjs';
 import { measuredEntryForTest } from './dsh-entry.mjs';
 
@@ -25,7 +25,7 @@ const fakeProject = (messages, placeholder) => messages.map(message => (message.
   : message));
 const FAKE_LLM = { LlmAdapter: class {}, LlmError: FakeLlmError, projectOffloadedImages: fakeProject };
 
-function harness({ sizes = {}, retain = STEWARD_RETAIN, routes = BOTH, llm = FAKE_LLM, rootReadsFiles } = {}) {
+function harness({ sizes = {}, retain = STEWARD_RETAIN, childRetain, routes = BOTH, llm = FAKE_LLM, rootReadsFiles = false } = {}) {
   const reads = [], sent = [], sentBlocks = new Set();
   const attachments = { async readImageRequest(ref, target) {
     assert.equal(target.maxImageBytes, REQUEST_IMAGE_MAX_BYTES, 'the request image cap is the exported constant');
@@ -35,7 +35,7 @@ function harness({ sizes = {}, retain = STEWARD_RETAIN, routes = BOTH, llm = FAK
   let adapter;
   installHostModel({ llm: { registerAdapter(_names, value) { adapter = value; } }, get: () => attachments }, llm,
     { project: 'alpha', session: 'root', routeInput: async () => routes, ...(retain ? { imageRetain: retain } : {}),
-      ...(rootReadsFiles === undefined ? {} : { rootReadsFiles }),
+      rootReadsFiles, ...(childRetain ? { childImageRetain: childRetain } : {}),
       async request(_path, body) { sent.push(body); return { text: 'ok', tool_calls: [], truncated: false, usage: {} }; } });
   return { adapter, reads, sent, sentBlocks };
 }
@@ -287,6 +287,27 @@ test('children, text-only routes and roles without image_retain never offload', 
   const step = await run(textOnly, many());
   assert.deepEqual(step.offloads, []);
   assert.deepEqual(textOnly.reads, [], 'a text-only route reads no image');
+});
+
+test('2026-12-17: 56 screenshots (34 MB) no longer wedge the director or a worker; the newest stay', async () => {
+  const roles = loadRoles(), shot = 455373, SENT_MAX = 16777216;
+  const ids = Array.from({ length: 56 }, (_, i) => `sha256:s${i}`), sizes = Object.fromEntries(ids.map(id => [id, shot]));
+  for (const sessionId of ['root', 'child-1']) {
+    const h = harness({ sizes, retain: roles.director.image_retain, childRetain: roles.worker.image_retain, rootReadsFiles: true });
+    const events = ids.flatMap((id, i) => [assistant(`c${i}`), tool(`c${i}`, text(`<path>/shots/${i}.png</path>`), img(id, `${i}.png`))]);
+    // The session as it stood: every screenshot but the last was already seen, none offloaded.
+    for (const event of events) for (const block of event.content) if (block.type === 'image') h.sentBlocks.add(block);
+    const { body, offloads } = await run(h, events, { sessionId });
+    assert.equal(offloads.length, 1, `${sessionId}: one offload, then the request goes out`);
+    const sent = imageUrls(body);
+    assert.ok(sent.length >= 8 && sent.length <= roles.director.image_retain.max_images + 1, `${sessionId}: ${sent.length} sent`);
+    assert.ok(sent.reduce((sum, part) => sum + part.image_url.url.length, 0) <= SENT_MAX, sessionId);
+    assert.deepEqual(offloadedIds(events), ids.slice(0, ids.length - sent.length), `${sessionId}: the oldest went`);
+    const whole = JSON.stringify(body.messages);
+    assert.ok(whole.includes('[图片已移出上下文（0.png）；要再看请用 read_image 重新打开原文件]') && whole.includes('/shots/0.png'), 'the path stays, with how to look again');
+    assert.deepEqual((await run(h, events, { sessionId })).offloads, [], `${sessionId}: the next step does not offload again`);
+  }
+  assert.equal(offloadedFileImagePlaceholder({ attachmentId: 'sha256:x' }), '[图片已移出上下文（sha256:x）；要再看请用 read_image 重新打开原文件]');
 });
 
 test('install refuses a byte cap under one request image; the roles.json value passes', () => {

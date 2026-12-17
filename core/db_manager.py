@@ -167,6 +167,13 @@ class DBManager:
                     note TEXT DEFAULT NULL
                 )
             """)
+            # The bundle release rule gates an artifact on an open worktree base
+            # and on a still-effective base request; both lookups are per artifact
+            # and must be index searches, not table scans (core.state_git_artifacts).
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_run_isolation_base_sha "
+                         "ON run_isolation(base_sha, released_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_run_isolation_project_base "
+                         "ON run_isolation(project_id, base_sha)")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS checkout_leases (
                     canonical_checkout TEXT PRIMARY KEY,
@@ -207,6 +214,8 @@ class DBManager:
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_run_isolation_requests_base "
+                         "ON run_isolation_requests(base_sha, project_id)")
             self._stamp_run_isolation_since(conn)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS settings (

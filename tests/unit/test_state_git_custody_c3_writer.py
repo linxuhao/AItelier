@@ -892,6 +892,9 @@ def test_failed_final_transaction_rolls_back_artifact_and_custody_rows(
     events_before = _rows(service, "state_events")
     report_ref, report_sha = _report_file(
         tmp_path, attempt, commit, _descriptor(bundle), name="rollback.json")
+    report_store = datadir.state_report_store_dir()
+    reports_before = _tree_snapshot(report_store)
+    assert reports_before is None
 
     def failing_report_blob(conn, *args, **kwargs):
         raise RuntimeError("simulated final transaction failure")
@@ -901,6 +904,7 @@ def test_failed_final_transaction_rolls_back_artifact_and_custody_rows(
         service.report_external_attempt(
             attempt["attempt_id"], "done", 0, attempt["context_hash"],
             "candidate", report_ref, report_sha, True, commit, "git-sha1")
+    assert _tree_snapshot(report_store) == reports_before
     project_repo = _project_repo("project-a")
     # Promotion created the protected ref before the failed final transaction;
     # the final transaction rolled the present row and observation back.
@@ -971,10 +975,14 @@ def test_final_transaction_rechecks_observation_preconditions_after_admission(
     report_ref, report_sha = _report_file(
         tmp_path, attempt, commit, _descriptor(bundle),
         name=f"{mutation}.json")
+    report_store = datadir.state_report_store_dir()
+    reports_before = _tree_snapshot(report_store)
+    assert reports_before is None
     with pytest.raises(StateConflict, match=message):
         service.report_external_attempt(
             attempt["attempt_id"], "done", 0, attempt["context_hash"],
             "candidate", report_ref, report_sha, True, commit, "git-sha1")
+    assert _tree_snapshot(report_store) == reports_before
     # The final transaction rolled back every artifact/custody/observation write.
     assert _present_rows(service, "project-a", commit) == []
     assert _rows(service, "state_git_artifacts", "commit_sha=?", (commit,)) == []
@@ -1197,6 +1205,160 @@ def test_refused_custody_preflight_leaves_report_evidence_unchanged(
     assert not missing_bundle.exists()
     assert git_calls == []
     assert _tree_snapshot(report_store) == before
+
+
+def test_fifo_report_path_refused_promptly_for_preflight_retention_and_observe(
+        flag_on, tmp_path):
+    from core.state_report_integrity import retain_report
+
+    service = _service(flag_on)
+    fifo = tmp_path / "report.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(StateConflict, match="must be a regular file"):
+        _call_with_timeout(2.0, state_external._read_terminal_report_bytes,
+                           str(fifo), "a" * 64)
+    with pytest.raises(StateConflict, match="must be a regular file"):
+        _call_with_timeout(
+            2.0, lambda: retain_report(str(fifo), "a" * 64, completed=True))
+    repo = _init_repo(tmp_path / "source-fifo-report")
+    commit = _commit(repo, "fifo", {"value.txt": "fifo\n"})
+    attempt = _start(service)
+    report_store = datadir.state_report_store_dir()
+    before = _tree_snapshot(report_store)
+    with pytest.raises(StateConflict, match="must be a regular file"):
+        _call_with_timeout(
+            2.0, service.report_external_attempt,
+            attempt["attempt_id"], "done", 0, attempt["context_hash"],
+            "candidate", str(fifo), "a" * 64, True, commit, "git-sha1")
+    assert _tree_snapshot(report_store) == before
+    attempt_row = _rows(service, "state_attempts", "attempt_id=?",
+                        (attempt["attempt_id"],))[0]
+    assert attempt_row["status"] == "running"
+    assert attempt_row["observation_version"] == 0
+
+
+def test_regular_report_swapped_to_fifo_after_preflight_is_not_reopened(
+        flag_on, tmp_path, monkeypatch):
+    service = _service(flag_on)
+    repo = _init_repo(tmp_path / "source-report-swap")
+    commit = _commit(repo, "report-swap", {"value.txt": "swap\n"})
+    bundle = _bundle(repo, tmp_path / "report-swap.bundle", commit)
+    attempt = _start(service)
+    report_ref, report_sha = _report_file(
+        tmp_path, attempt, commit, _descriptor(bundle), name="report-swap.json")
+    original_body = Path(report_ref).read_bytes()
+    real_prepare = writer.prepare_descriptor
+    swapped = {"done": False}
+
+    def swap_after_preflight(store, *, project_id, commit_sha, descriptor):
+        prepared = real_prepare(
+            store, project_id=project_id, commit_sha=commit_sha,
+            descriptor=descriptor)
+        Path(report_ref).unlink()
+        os.mkfifo(report_ref)
+        swapped["done"] = True
+        return prepared
+
+    monkeypatch.setattr(writer, "prepare_descriptor", swap_after_preflight)
+    result = _call_with_timeout(
+        5.0, service.report_external_attempt,
+        attempt["attempt_id"], "done", 0, attempt["context_hash"],
+        "candidate", report_ref, report_sha, True, commit, "git-sha1")
+    assert swapped["done"] is True
+    assert result["status"] == "candidate"
+    retained = datadir.state_report_store_dir() / report_sha[:2] / report_sha
+    assert retained.read_bytes() == original_body
+    _assert_atomic_present_row(service, "project-a", commit)
+
+
+def test_post_preflight_concurrent_release_leaves_report_store_unchanged(
+        flag_on, tmp_path, monkeypatch):
+    service = _service(flag_on)
+    repo = _init_repo(tmp_path / "source-release-race")
+    commit = _commit(repo, "release-race", {"value.txt": "race\n"})
+    bundle = _bundle(repo, tmp_path / "release-race.bundle", commit)
+    attempt = _start(service)
+    report_ref, report_sha = _report_file(
+        tmp_path, attempt, commit, _descriptor(bundle), name="race.json")
+    real_prepare = writer.prepare_descriptor
+
+    def release_after_preflight(store, *, project_id, commit_sha, descriptor):
+        prepared = real_prepare(
+            store, project_id=project_id, commit_sha=commit_sha,
+            descriptor=descriptor)
+        with store.transaction(write=True) as conn:
+            conn.execute(
+                "INSERT INTO state_git_custody(project_id,commit_sha,tree_sha,"
+                "bundle_sha256,closure_sha256,intake_kind,base_commit_sha,ref_name,"
+                "state,created_at,released_at) VALUES(?,?,?,?,?,"
+                "'bootstrap',NULL,?,'released',?,?)",
+                (project_id, commit_sha, _tree(repo, commit), "a" * 64,
+                 "b" * 64, custody.custody_ref(commit_sha), now(), now()))
+        return prepared
+
+    monkeypatch.setattr(writer, "prepare_descriptor", release_after_preflight)
+    report_store = datadir.state_report_store_dir()
+    before = _tree_snapshot(report_store)
+    assert before is None
+    with pytest.raises(StateConflict) as raised:
+        service.report_external_attempt(
+            attempt["attempt_id"], "done", 0, attempt["context_hash"],
+            "candidate", report_ref, report_sha, True, commit, "git-sha1")
+    assert intake.RELEASED_TOKEN in str(raised.value)
+    assert _tree_snapshot(report_store) == before
+    assert not (flag_on / custody.ROOT_DIRNAME).exists()
+    assert _rows(service, "state_external_observations",
+                 "attempt_id=?", (attempt["attempt_id"],)) == []
+    assert _rows(service, "state_git_artifacts", "commit_sha=?", (commit,)) == []
+    assert _rows(service, "state_git_custody_intake") == []
+    attempt_row = _rows(service, "state_attempts", "attempt_id=?",
+                        (attempt["attempt_id"],))[0]
+    assert attempt_row["status"] == "running"
+    assert attempt_row["observation_version"] == 0
+
+
+@pytest.mark.parametrize("kind", ["missing", "malformed", "fifo"])
+def test_released_commit_precedence_over_unusable_report(
+        flag_on, tmp_path, kind):
+    service = _service(flag_on)
+    repo = _init_repo(tmp_path / f"source-released-{kind}")
+    commit = _commit(repo, "released-precedence", {"value.txt": kind + "\n"})
+    with service.store.transaction(write=True) as conn:
+        conn.execute(
+            "INSERT INTO state_git_custody(project_id,commit_sha,tree_sha,"
+            "bundle_sha256,closure_sha256,intake_kind,base_commit_sha,ref_name,"
+            "state,created_at,released_at) VALUES('project-a',?,?,?,?,"
+            "'bootstrap',NULL,?,'released',?,?)",
+            (commit, _tree(repo, commit), "a" * 64, "b" * 64,
+             custody.custody_ref(commit), now(), now()))
+    attempt = _start(service)
+    if kind == "missing":
+        report_path = tmp_path / "missing-report.json"
+        report_sha = "d" * 64
+    elif kind == "malformed":
+        report_path = tmp_path / "malformed-report.json"
+        body = b'{"partial":'
+        report_path.write_bytes(body)
+        report_sha = hashlib.sha256(body).hexdigest()
+    else:
+        report_path = tmp_path / "fifo-report.json"
+        os.mkfifo(report_path)
+        report_sha = "d" * 64
+    report_store = datadir.state_report_store_dir()
+    before = _tree_snapshot(report_store)
+    with pytest.raises(StateConflict) as raised:
+        _call_with_timeout(
+            2.0, service.report_external_attempt,
+            attempt["attempt_id"], "done", 0, attempt["context_hash"],
+            "candidate", str(report_path), report_sha, True, commit,
+            "git-sha1")
+    assert intake.RELEASED_TOKEN in str(raised.value)
+    assert "released" in str(raised.value).lower()
+    assert _tree_snapshot(report_store) == before
+    attempt_row = _rows(service, "state_attempts", "attempt_id=?",
+                        (attempt["attempt_id"],))[0]
+    assert attempt_row["status"] == "running"
+    assert attempt_row["observation_version"] == 0
 
 
 def test_second_candidate_on_completed_candidate_refuses_preflight_without_side_effects(

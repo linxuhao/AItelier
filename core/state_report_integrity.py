@@ -23,7 +23,9 @@ def _read_regular_nofollow(path: Path, *, max_bytes: int | None = None) -> bytes
     except OSError as exc:
         raise StateConflict(f"local report is unreadable: {exc}") from exc
     try:
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
         try:
             fd = os.open(path.name, flags, dir_fd=directory)
         except OSError as exc:
@@ -166,7 +168,9 @@ def _open_temp_at(directory: int, prefix: str) -> tuple[int, str]:
 
 
 def _read_regular_at(directory: int, name: str) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NONBLOCK", 0))
     try:
         fd = os.open(name, flags, dir_fd=directory)
     except OSError as exc:
@@ -192,7 +196,9 @@ def _read_regular_at(directory: int, name: str) -> bytes:
 
 def _regular_identity_at(directory: int, name: str) -> tuple[int, int, int]:
     """Return a regular entry's device, inode, and mode without following it."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NONBLOCK", 0))
     try:
         fd = os.open(name, flags, dir_fd=directory)
     except OSError as exc:
@@ -228,8 +234,7 @@ def _unlink_entry(directory: int, name: str,
             raise StateConflict("persistent report cleanup could not be durably synced") from exc
 
 
-def retain_report(report_ref: str, report_sha256: str, *, completed: bool,
-                  max_bytes: int | None = None) -> tuple[str, bytes]:
+def _local_report_path(report_ref: str) -> Path:
     parsed = urlparse(report_ref)
     if parsed.scheme:
         if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}:
@@ -240,7 +245,11 @@ def retain_report(report_ref: str, report_sha256: str, *, completed: bool,
         report_path = Path(report_ref)
     if not report_path.is_absolute():
         raise StateConflict("report must use an absolute locally inspectable path")
-    report_bytes = _read_regular_nofollow(report_path, max_bytes=max_bytes)
+    return report_path
+
+
+def _validate_report_bytes(report_bytes: bytes, report_sha256: str, *,
+                           completed: bool) -> None:
     if not report_bytes:
         raise StateConflict("local report is empty/interrupted and cannot become evidence")
     if hashlib.sha256(report_bytes).hexdigest() != report_sha256:
@@ -248,6 +257,14 @@ def retain_report(report_ref: str, report_sha256: str, *, completed: bool,
     if completed:
         _structured_terminal(report_bytes)
 
+
+def retained_report_ref(report_sha256: str) -> str:
+    """The deterministic persistent-store path for one authenticated report digest."""
+    store = datadir.state_report_store_dir()
+    return str(store / report_sha256[:2] / report_sha256)
+
+
+def _publish_report_bytes(report_sha256: str, report_bytes: bytes) -> str:
     store = datadir.state_report_store_dir()
     shard_name = report_sha256[:2]
     parent_fd, root_fd, shard_fd, root_identity, shard_identity = _open_store_shard(
@@ -334,7 +351,21 @@ def retain_report(report_ref: str, report_sha256: str, *, completed: bool,
         os.close(shard_fd)
         os.close(root_fd)
         os.close(parent_fd)
-    return str(store / shard_name / report_sha256), report_bytes
+    return str(store / shard_name / report_sha256)
+
+
+def retain_report_bytes(report_sha256: str, report_bytes: bytes, *,
+                        completed: bool) -> tuple[str, bytes]:
+    """Validate and persist already-read/authenticated report bytes."""
+    _validate_report_bytes(report_bytes, report_sha256, completed=completed)
+    return _publish_report_bytes(report_sha256, report_bytes), report_bytes
+
+
+def retain_report(report_ref: str, report_sha256: str, *, completed: bool,
+                  max_bytes: int | None = None) -> tuple[str, bytes]:
+    report_path = _local_report_path(report_ref)
+    report_bytes = _read_regular_nofollow(report_path, max_bytes=max_bytes)
+    return retain_report_bytes(report_sha256, report_bytes, completed=completed)
 
 
 def validate_evidence_semantics(report_bytes: bytes, criterion_id: str,

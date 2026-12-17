@@ -21,7 +21,8 @@ from core.drivers import actor_continues
 from core.state_attempts import _public, release_bound_claims
 from core.state_claims import ClaimError
 from core.state_enforcement import enforced
-from core.state_report_integrity import retain_report, store_report_blob, validate_external_semantics
+from core.state_report_integrity import (
+    retain_report, retain_report_bytes, store_report_blob, validate_external_semantics)
 
 logger = logging.getLogger(__name__)
 # A candidate retention must never hold the single State write lock long enough
@@ -293,6 +294,11 @@ class ExternalAttempts:
         result = captured.get('result')
         if result is None:  # pragma: no cover - promote_intake invokes finalize before commit
             raise StateConflict('platform Git custody delivery did not finalize the observation')
+        # Retain the authenticated report bytes only after the final custody
+        # transaction committed: a refused or rolled-back candidate leaves the
+        # persistent report store untouched, and the producer path is never
+        # reopened after preflight.
+        retain_report_bytes(report_sha256, report_bytes, completed=True)
         hold_ms = float(promotion.get('final_write_seconds', 0.0)) * 1000.0
         level = logging.WARNING if hold_ms >= BUNDLE_HOLD_WARN_SEC * 1000.0 else logging.INFO
         logger.log(level, 'candidate bundle retention hold: bundle_sha256=%s digest=%s '
@@ -357,6 +363,10 @@ class ExternalAttempts:
         terminal = status in {'candidate','failed'}
         if terminal and not quiescent:
             raise StateConflict('terminal result needs the external harness to attest all relevant workers/operations are quiescent')
+        custody_candidate = False
+        if status == 'candidate' and artifact_kind == 'git-sha1':
+            from core import state_git_custody
+            custody_candidate = state_git_custody.enabled()
         with self.store.transaction() as conn:
             owner = self.attempts._attempt(conn, attempt_id)
             if owner['execution_kind'] != 'external':
@@ -394,17 +404,23 @@ class ExternalAttempts:
                     raise StateConflict(
                         'candidate report digest was already bound to an earlier observation; '
                         'produce a fresh report for this candidate')
-        custody_candidate = False
-        if status == 'candidate' and artifact_kind == 'git-sha1':
-            from core import state_git_custody
-            custody_candidate = state_git_custody.enabled()
+            if custody_candidate:
+                # Release/authorization preconditions are checked before the
+                # producer report is opened, so a released commit keeps its
+                # uniform commit_released refusal even when the report path is
+                # missing, malformed or non-regular.
+                from core.state_git_custody_writer import check_release_precondition
+                check_release_precondition(
+                    conn, project_id=owner['project_id'], commit_sha=artifact)
         report_bytes = None
         prepared_descriptor = None
         if custody_candidate:
-            # Platform custody preflight: read/hash-validate report bytes,
+            # Platform custody preflight: read/hash-validate report bytes ONCE,
             # parse and authorize the descriptor and run base/released/
-            # immutability checks BEFORE the report is retained or any intake
-            # runs, so a refused call leaves zero filesystem side effects.
+            # immutability checks BEFORE any intake runs. The authenticated
+            # bytes are retained only after the final transaction commits, so
+            # a refused/failed candidate leaves the report store untouched and
+            # the producer path is never reopened.
             size = {'git-sha1': 40, 'sha256': 64}.get(artifact_kind) if isinstance(artifact_kind,str) else None
             if size is None or not isinstance(artifact,str) or not re.fullmatch('[0-9a-f]{'+str(size)+'}', artifact):
                 raise StateGraphError('candidate requires an exact artifact digest and explicit git-sha1 or sha256 kind')
@@ -416,7 +432,7 @@ class ExternalAttempts:
             prepared_descriptor = prepare_descriptor(
                 self.store, project_id=owner['project_id'],
                 commit_sha=artifact, descriptor=descriptor)
-            report_ref, report_bytes = self._terminal_report(report_ref, report_sha256)
+            report_ref = state_report_integrity.retained_report_ref(report_sha256)
         elif terminal:
             report_ref, report_bytes = self._terminal_report(report_ref, report_sha256)
             validate_external_semantics(report_bytes, status, artifact)

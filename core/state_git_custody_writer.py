@@ -12,12 +12,14 @@ this module is never called and the existing State DB bundle path is unchanged.
 Report descriptors use the existing ``git_bundle`` object: a full bundle carries
 ``{"path", "sha256"}``; a delta descriptor adds the declared ``base_commit``.
 A delta descriptor's base is resolved within the requesting State project and a
-released candidate commit is refused before any report retention, file or Git
-work, with the same uniform refusal as intake admission.  Delta-versus-full
-classification is made from the authenticated quarantine copy that admission
-copied and hashed, never from the unauthenticated producer source path: a
-bundle whose copied header has no prerequisite line is admitted as a full
-bundle after the declared base preflight has passed.
+released candidate commit is refused before the producer report is read or any
+file or Git work, with the same uniform refusal as intake admission.  A refused
+or rolled-back candidate retains no report-store artifact; authenticated report
+bytes are persisted only after the final custody transaction commits.
+Delta-versus-full classification is made from the authenticated quarantine copy
+that admission copied and hashed, never from the unauthenticated producer source
+path: a bundle whose copied header has no prerequisite line is admitted as a
+full bundle after the declared base preflight has passed.
 """
 from __future__ import annotations
 
@@ -29,7 +31,8 @@ from core import state_git_custody as custody
 from core import state_git_custody_intake as intake
 from core.state_graph import StateConflict
 
-__all__ = ["enabled", "report_git_bundle", "prepare_descriptor", "deliver_candidate"]
+__all__ = ["enabled", "report_git_bundle", "check_release_precondition",
+           "prepare_descriptor", "deliver_candidate"]
 
 _DESCRIPTOR_MESSAGE = (
     "git-sha1 candidate requires git_bundle with absolute local path and sha256")
@@ -75,6 +78,12 @@ def _present_base(conn, project_id: str, raw_base) -> bool:
         "AND state='present'", (project_id, candidate)).fetchone() is not None
 
 
+def check_release_precondition(conn, *, project_id: str, commit_sha: str) -> None:
+    """Refuse a released candidate commit using only State custody rows."""
+    if intake._commit_released(conn, project_id, commit_sha):
+        raise StateConflict(intake._released_message(commit_sha))
+
+
 def prepare_descriptor(store, *, project_id: str, commit_sha: str,
                        descriptor: dict) -> dict:
     """Validate descriptor shape and run read-only base/release preflight.
@@ -89,8 +98,8 @@ def prepare_descriptor(store, *, project_id: str, commit_sha: str,
         if shaped["kind"] == "delta" and not _present_base(
                 conn, project_id, shaped["base_commit"]):
             raise StateConflict(intake.BASE_REFUSAL_MESSAGE)
-        if intake._commit_released(conn, project_id, commit_sha):
-            raise StateConflict(intake._released_message(commit_sha))
+        check_release_precondition(
+            conn, project_id=project_id, commit_sha=commit_sha)
     prepared = {"path": shaped["path"], "sha256": shaped["sha256"]}
     if shaped["kind"] == "delta":
         prepared["base_commit"] = shaped["base_commit"]

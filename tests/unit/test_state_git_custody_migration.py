@@ -350,6 +350,42 @@ def _tables_snapshot(db_path, tables):
         return out
 
 
+def _database_snapshot(db_path):
+    """Logical whole-database snapshot: schema, every table's rows, pragmas.
+
+    Raw bytes of the SQLite main file are deliberately not compared for a
+    zero-write check: closing another connection to a WAL database runs a
+    checkpoint that rewrites main-file pages without changing any database
+    content. Comparing the complete logical content proves the same property
+    while remaining independent of those physical checkpoint bytes.
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        schema = [
+            tuple(row) for row in conn.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+        ]
+        rows = {}
+        table_names = [
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        ]
+        for table in table_names:
+            quoted = table.replace('"', '""')
+            rows[table] = sorted(
+                (tuple(row) for row in conn.execute(f'SELECT * FROM "{quoted}"')),
+                key=repr)
+        pragmas = {
+            name: conn.execute(f"PRAGMA {name}").fetchone()[0]
+            for name in ("user_version", "application_id")
+        }
+        return {"schema": schema, "rows": rows, "pragmas": pragmas}
+    finally:
+        conn.close()
+
+
 def _old_store_snapshot(service):
     return _tables_snapshot(service.db.db_path, (
         "state_git_artifacts", "state_git_bundle_store",
@@ -939,13 +975,25 @@ def test_dry_run_accepts_valid_legacy_multi_head_and_flags_bad_header_with_zero_
     _add_old_artifact(service, legacy["candidate"], legacy["tree"], legacy["raw"])
     _add_attempt(
         service, "project-a", "att-legacy-dry", commit=legacy["candidate"])
-    def _snapshot_without_sqlite_sidecars():
+    def _snapshot_without_sqlite_files():
         return {
             name: data for name, data in _tree_snapshot(env).items()
-            if not name.endswith((".sqlite-wal", ".sqlite-shm"))
+            if name not in (
+                "state.sqlite", "state.sqlite-wal", "state.sqlite-shm")
         }
 
-    before_tree = _snapshot_without_sqlite_sidecars()
+    def _checkpoint_from_other_connection():
+        conn = sqlite3.connect(service.db.db_path)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+
+    before_tree = _snapshot_without_sqlite_files()
+    before_db = _database_snapshot(service.db.db_path)
+    _checkpoint_from_other_connection()
+    assert _snapshot_without_sqlite_files() == before_tree
+    assert _database_snapshot(service.db.db_path) == before_db
     before_tables = _tables_snapshot(service.db.db_path, (
         "state_git_artifacts", "state_git_bundle_store", "state_git_custody",
         "state_git_projects", "state_git_custody_migration"))
@@ -955,7 +1003,8 @@ def test_dry_run_accepts_valid_legacy_multi_head_and_flags_bad_header_with_zero_
     assert summary["failures"] == []
     assert summary["counts"]["present"] == 1
     assert summary["projection"]["measured"]["sample_row_count"] == 1
-    assert _snapshot_without_sqlite_sidecars() == before_tree
+    assert _snapshot_without_sqlite_files() == before_tree
+    assert _database_snapshot(service.db.db_path) == before_db
     assert _tables_snapshot(service.db.db_path, (
         "state_git_artifacts", "state_git_bundle_store", "state_git_custody",
         "state_git_projects", "state_git_custody_migration")) == before_tables
@@ -966,7 +1015,11 @@ def test_dry_run_accepts_valid_legacy_multi_head_and_flags_bad_header_with_zero_
         service, bad["commit"], bad["tree"], b"# v0 malformed bundle header\n\n",
         created_at=NOW2)
     _add_attempt(service, "project-b", "att-bad-header", commit=bad["commit"])
-    before_tree2 = _snapshot_without_sqlite_sidecars()
+    before_tree2 = _snapshot_without_sqlite_files()
+    before_db2 = _database_snapshot(service.db.db_path)
+    _checkpoint_from_other_connection()
+    assert _snapshot_without_sqlite_files() == before_tree2
+    assert _database_snapshot(service.db.db_path) == before_db2
     code2, summary2 = _run_tool([str(service.db.db_path), "--dry-run"], capsys)
     assert code2 == 1
     assert summary2["status"] == "failed"
@@ -976,7 +1029,8 @@ def test_dry_run_accepts_valid_legacy_multi_head_and_flags_bad_header_with_zero_
     assert bad_failures and bad_failures[0]["kind"] == "bundle_header"
     assert legacy["candidate"] not in {
         entry.get("commit_sha") for entry in summary2["failures"]}
-    assert _snapshot_without_sqlite_sidecars() == before_tree2
+    assert _snapshot_without_sqlite_files() == before_tree2
+    assert _database_snapshot(service.db.db_path) == before_db2
     assert not (env / "aitelier-home" / "state-git-custody").exists()
     assert _query_rows(service, "SELECT * FROM state_git_custody") == []
     assert _query_rows(service, "SELECT * FROM state_git_custody_migration") == []

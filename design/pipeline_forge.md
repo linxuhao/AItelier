@@ -229,8 +229,8 @@ hooks exist:
 - `ToolLoader.add_tools_dir(path)` + the all-dirs scan in `list_tools`/`_find_tool_dir` — a tool dir
   dropped in a scanned location is discoverable; add `~/.AItelier/tools/` to the loader at construction
   (`api/dependencies.py`), mirroring how `~/.AItelier/configs/` is boot-scanned for `gen_*` graphs.
-- Prior art: `core/asset_registry.py:register_tool` already persists a pipeline-produced tool to disk
-  with a manifest.
+- Prior art (removed 2026-12-18 as dead code): the old asset registry's `register_tool` persisted a
+  pipeline-produced tool to disk with a manifest.
 
 | tool | purpose |
 |---|---|
@@ -313,7 +313,7 @@ So the orchestrator split at the **oracle boundary**:
   `drive_pipeline` reloads from disk each call. Loop until it behaves, then present.
 
 `drive_pipeline` (`meta_agent._tool_drive_pipeline`) + `reload_generated_pipeline`
-(`pipeline_registry`) are the new pieces; the loop guidance is in `templates/coding_mode.md`.
+(`pipeline_registry`) are the new pieces; the current loop guidance is in `integrations/dsh/README.md`.
 **Verified end-to-end:** generate → drive (fails) → fix roles → drive (loops) → fix
 tool file_path → drive → **completed**. The DAG couldn't self-correct these; the ReAct
 loop caught + fixed both in three iterations.

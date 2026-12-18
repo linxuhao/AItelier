@@ -34,11 +34,16 @@ run one ([Deterministic pipelines (SkillFlow)](docs/pipelines.md)).
 
 ```mermaid
 flowchart LR
-    you(["You"]) <-->|"dashboard, Slack, WeChat"| S["<b>Steward</b><br/>one per person<br/>conversation, memory,<br/>reads every project"]
-    S -->|"proposal / handoff"| D["<b>Director</b><br/>one per project or goal<br/>plans, dispatches, checks"]
-    D -->|"one frozen plan"| W["<b>Worker</b><br/>one per task<br/>edits, tests, commits"]
+    you(["You"]) <-->|"dashboard, Slack, WeChat"| S["<b>Steward</b><br/>one per person<br/>conversation, reads every project<br/><i>keeps:</i> memory in a git repo,<br/>found by memory_search;<br/>a profile in every snapshot<br/><i>context:</i> compacts at 0.5,<br/>keeps a 12k-token tail"]
+    S -->|"proposal / handoff"| D["<b>Director</b><br/>one per project or goal<br/>plans, dispatches, checks<br/><i>keeps:</i> State DAG + notes,<br/>re-sent after every compaction<br/><i>context:</i> compacts at 0.25,<br/>keeps only its last step"]
+    D -->|"one frozen plan"| W["<b>Worker</b><br/>one per task<br/>edits, tests, commits<br/><i>keeps:</i> its plan's brief,<br/>re-sent after compaction<br/><i>context:</i> starts fresh, no director history;<br/>compacts at 0.5, default tail"]
     W -->|"commit + report"| D
 ```
+
+Compaction points are shares of the 1M-token window the backend gives each session
+([`roles.json`](integrations/dsh-director/roles.json)); standalone, the DSH profile and model set
+them, and the steward keeps memory only with `memory:` set. Steward and director can also grep
+their log from before compaction (`grep_chat_history`). Details: *Memory and context per level*, below.
 
 | level | lives | it may | it may not |
 |---|---|---|---|

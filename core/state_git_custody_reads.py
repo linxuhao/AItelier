@@ -5,13 +5,14 @@ items 2-5 and 8.2-8.4.  This module contains only metadata readers and the
 incremental materializer:
 
 * ``materialize_project_base`` resolves a base commit for one State project:
-  a present ``state_git_custody`` row is authoritative (coexistence precedence
-  C1) and the exact custody ref is fetched incrementally from that project's
-  platform repository into the destination under the repository's shared lock,
-  then commit/tree/closure connectivity are verified in BOTH the platform
-  repository and the destination.  Released, missing, corrupt, foreign and
-  unassigned commits are refused without ever falling back from a present
-  platform row to another project or to the old store.
+  a present same-project ``state_git_custody`` row is authoritative (coexistence
+  precedence C1) and the exact custody ref is fetched incrementally from that
+  project's platform repository into the destination under the repository's
+  shared lock, then commit/tree/closure connectivity are verified in BOTH the
+  platform repository and the destination.  A released same-project row,
+  missing/corrupt platform objects and an unassigned legacy artifact are
+  refused without ever falling back from a present platform row to another
+  project or to the old store.
 * ``git_artifact_metadata`` answers ``get_attempt.git_artifact`` from metadata
   only (old artifact row, old/new release ledgers and the project-scoped
   effective custody projection), with no Git command and no bundle/object read.
@@ -20,9 +21,12 @@ incremental materializer:
 * ``project_bases`` returns the requesting project's newest present custody
   commits for the project-scoped ``bundle_bases`` State read.
 
-Legacy rows (no ``state_git_custody`` row anywhere for the commit) return
-``None`` from ``materialize_project_base`` so the caller keeps today's old-store
-behavior.  The feature flag stays default-off: this reader never creates a
+Commits with no same-project ``state_git_custody`` row (unknown commits and
+commits with a custody row only in another project alike) return ``None`` from
+``materialize_project_base`` so the caller keeps today's bound source-repository
+rev-parse validation and old-store behavior, identical for foreign and random
+absent 40-hex commits.  Legacy artifact rows owned by an attempt keep the
+old-store path.  The feature flag stays default-off: this reader never creates a
 custody root or repository.
 """
 from __future__ import annotations
@@ -49,11 +53,11 @@ _COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 
 
 def _missing_refusal(commit_sha: str) -> StateConflict:
-    """The one refusal for an absent/foreign/unassigned 40-hex commit.
+    """The uniform missing refusal for an unassigned legacy artifact.
 
-    It is the same text the legacy path produces for a random 40-hex commit
-    absent from the source repository, so a foreign custody commit is not an
-    existence oracle.  The refusal carries no Git command, ref change or
+    It is the same text the legacy source path produces for a random 40-hex
+    commit absent from the source repository, so an unassigned artifact is not
+    an existence oracle.  The refusal carries no Git command, ref change or
     filesystem side effect.
     """
     return StateConflict(f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual None")
@@ -109,25 +113,6 @@ def _commit_has_any_custody_row(conn, commit_sha: str) -> bool:
             (commit_sha,)).fetchone() is not None
     except sqlite3.Error:
         return False
-
-
-def _project_has_custody(conn, project_id: str) -> bool:
-    """Whether ``project_id`` is using the platform custody store.
-
-    A project with a project mapping, any custody row or any custody intake row
-    is in platform-custody mode: unknown/foreign commits then receive the one
-    uniform refusal before any Git or request side effect.  A project with none
-    of these keeps today's legacy no-custody behavior.
-    """
-    try:
-        hit = conn.execute(
-            "SELECT 1 FROM state_git_projects WHERE project_id=? "
-            "UNION ALL SELECT 1 FROM state_git_custody WHERE project_id=? "
-            "UNION ALL SELECT 1 FROM state_git_custody_intake WHERE project_id=? "
-            "LIMIT 1", (project_id, project_id, project_id)).fetchone()
-    except sqlite3.Error:
-        return False
-    return hit is not None
 
 
 def _custody_release_row(conn, row: dict, *, disclose_actor: bool = True):
@@ -386,15 +371,18 @@ def resolve_base_plan(store, project_id: str, commit_sha: str) -> dict:
         legacy artifact row owned by an attempt (or an owning attempt whose
         artifact row is missing, preserving today's "needs re-attestation"
         refusal); the caller keeps the legacy materialize path.
-      * ``{"kind": "legacy_unknown", ...}`` - a legacy project with no platform
-        custody rows at all and no eligible artifact; the caller keeps today's
-        legacy source/unknown behavior (identical for foreign custody commits
-        and random absent 40-hex commits).
+      * ``{"kind": "legacy_unknown", ...}`` - a commit with no same-project
+        custody row and no eligible artifact: either no custody row at all
+        (unknown) or a custody row only in another project (foreign).  Both
+        fall back to the caller's bound source-repository rev-parse validation
+        (or no source check in candidate_only), exactly as in a no-custody
+        project, so foreign and random absent 40-hex commits are
+        indistinguishable.
 
-    Raises the uniform missing refusal for a foreign/unassigned custody commit
-    in a platform-custody project, for an orphan artifact with no owning attempt
-    and no custody row, and for an unknown commit in a platform-custody
-    project; raises the released refusal for a released same-project row.
+    Raises the released refusal for a released same-project row, a malformed
+    refusal for a malformed same-project row, and the uniform missing refusal
+    for an unassigned legacy artifact (artifact row with no owning attempt and
+    no custody row).  No Git command, ref change or request write happens here.
     """
     commit_sha = _commit_sha(commit_sha, "base commit")
     if not isinstance(project_id, str) or not project_id:
@@ -410,14 +398,10 @@ def resolve_base_plan(store, project_id: str, commit_sha: str) -> dict:
                     f"{UNIFORM_MISSING_PREFIX} {commit_sha}; actual custody row state is malformed")
             return {"kind": "platform", "row": row,
                     "platform_repo": _platform_repo_path(conn, project_id, commit_sha)}
-        custody_elsewhere = _commit_has_any_custody_row(conn, commit_sha)
-        project_custody = _project_has_custody(conn, project_id)
-        if custody_elsewhere:
-            # A foreign/released-elsewhere custody row must be indistinguishable
-            # from a random absent 40-hex commit: same refusal in a custody
-            # project, same legacy path in a legacy no-custody project.
-            if project_custody:
-                raise _missing_refusal(commit_sha)
+        if _commit_has_any_custody_row(conn, commit_sha):
+            # A foreign custody row (only in another project) must be
+            # indistinguishable from a random absent 40-hex commit: both take
+            # the legacy fallback and the caller's bound source validation.
             return {"kind": "legacy_unknown"}
         artifact = conn.execute(
             "SELECT commit_sha, tree_sha, bundle_sha256, retained_ref "
@@ -430,8 +414,6 @@ def resolve_base_plan(store, project_id: str, commit_sha: str) -> dict:
             raise _missing_refusal(commit_sha)
         if artifact is not None or owned:
             return {"kind": "legacy"}
-        if project_custody:
-            raise _missing_refusal(commit_sha)
         return {"kind": "legacy_unknown"}
 
 
@@ -479,14 +461,14 @@ def materialize_platform_plan(store, project_id: str, plan: dict, destination):
 def materialize_project_base(store, project_id: str, commit_sha: str, destination):
     """Resolve and materialize one base for ``project_id``.
 
-    Returns ``None`` only when no ``state_git_custody`` row exists anywhere for
-    ``commit_sha`` (legacy rows keep today's old-store/source behavior).  A
-    present same-project custody row is materialized from that project's
-    platform repository; a released row is refused as released; a commit with a
-    custody row in another project (foreign/unassigned) is refused uniformly
-    with the same text as an absent 40-hex commit and without Git or ref side
-    effects in a platform-custody project, and keeps the legacy path in a legacy
-    no-custody project so it stays indistinguishable from a random absent SHA.
+    Returns ``None`` whenever there is no present same-project custody row to
+    materialize: a released same-project row is refused as released and an
+    unassigned legacy artifact is refused uniformly; a commit with no
+    same-project custody row (unknown, foreign-project custody row, owned legacy
+    artifact) keeps the legacy path so the caller runs bound source-repository
+    rev-parse validation (or old-store materialization) exactly as in a
+    no-custody project.  Foreign and random absent 40-hex commits therefore stay
+    indistinguishable.
     """
     plan = resolve_base_plan(store, project_id, commit_sha)
     if plan["kind"] != "platform":

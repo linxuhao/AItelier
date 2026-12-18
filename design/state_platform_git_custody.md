@@ -138,8 +138,11 @@ add:
   released_at, PRIMARY KEY(project_id, commit_sha))`. `intake_kind` is
   `bootstrap`/`delta`/`migrated`/`repair`; `base_commit_sha` is nullable and, for a
   delta, must be a present same-project commit; `state` is `present`/`released`.
-  Only a project with a custody row for the commit may use it as a base or
-  materialize it. `closure_sha256` is always the canonical closure digest (2.3);
+  Only a project with a present custody row for the commit may use its platform
+  repository copy as a base or materialize it from that platform repository; a
+  commit with no same-project custody row falls back to bound source-repository
+  rev-parse validation like a no-custody project (section 4). `closure_sha256` is
+  always the canonical closure digest (2.3);
   for a migrated old row `bundle_sha256` remains the historical recorded value and
   `closure_sha256` is computed once during export. When a pre-custody
   `state_git_artifacts` row already exists for a newly promoted commit, the
@@ -464,14 +467,22 @@ again in State:
   only by another project cannot resolve it during fetch/connectivity check in
   this project's quarantine and is refused; transferring the same commit under two
   projects stores it in both repositories independently.
-- Base resolution and materialization require a `state_git_custody` row for the
-  requesting State `project_id`. A producer cannot name another project's commit
-  as base: lookup is scoped by project id and unknown, foreign, released and
-  malformed ids return one uniform refusal with no Git command, ref change or
-  timing branch distinguishing "exists elsewhere" from "absent". Base listing
-  (3.1) returns only the requester's project commits. Project authorization uses
-  State project ids from attempts/custody; run-level `run_isolation` identifiers
-  are never compared with or used as project ids.
+- Base resolution and materialization use the requesting State `project_id`. A
+  present same-project `state_git_custody` row resolves via that project's
+  platform repository; released same-project rows and unassigned legacy artifacts
+  are refused (released/malformed without Git, ref change or request write, and
+  uniformly for unassigned artifacts). A commit with no same-project custody row
+  — unknown and foreign-project commits alike — falls back to the bound source
+  repository's `git rev-parse` validation exactly as in a no-custody project, so
+  unknown and foreign remain indistinguishable (no State existence oracle: same
+  refusal text, events, Git commands and side effects) and plain commits present
+  in the bound source repository can serve as bases; project B still cannot
+  materialize project A's custody commit from A's platform repository. A producer
+  cannot name another project's custody-only commit as base except through that
+  bound source validation. Base listing (3.1) returns only the requester's
+  project commits. Project authorization uses State project ids from
+  attempts/custody; run-level `run_isolation` identifiers are never compared with
+  or used as project ids.
 - Prerequisites are validated against the declared same-project base's ancestry
   within the project repository; extra prerequisites, multiple heads, unrelated
   refs or objects missing from the project repository/base ancestry are refused
@@ -490,8 +501,10 @@ again in State:
   bundle/repo or repack the whole closure per materialization (two full passes and
   a 120 s timeout problem for large repositories). Never mirror the platform
   repository or fetch all its refs, so no other commit/ref is exposed. A project
-  cannot materialize a commit it has no custody row for (legacy rows keep today's
-  behavior for backward compatibility; new custody rows enforce the row).
+  cannot materialize a commit from a platform repository it has no same-project
+  custody row for (legacy rows and commits validated against the bound source
+  repository keep today's behavior for backward compatibility; new custody rows
+  enforce platform-repository access).
 - Privacy: all new tables (`state_git_projects`, `state_git_custody`,
   `state_git_custody_intake`, `state_git_custody_pins`,
   `state_git_custody_migration`, `state_git_custody_releases`, `state_git_gc_runs`,
@@ -517,7 +530,9 @@ again in State:
    `project_id`; resolve legacy store/DB rows or new project platform custody,
    authorize the project custody row, fetch incrementally from that project's
    platform repo into the destination, verify commit/tree/connectivity, preserve
-   released/missing refusals and refuse foreign/unassigned commits uniformly.
+   released/missing refusals and the unassigned legacy artifact refusal; commits
+   with no same-project custody row (unknown and foreign-project alike) fall back
+   to bound source rev-parse validation like a no-custody project.
 3. `core/state_service.py:1354-1374` `get_attempt.git_artifact`: `bundle_release`
    and `custody_metadata` read old + new ledgers/custody; new typed closure ref and
    `platform_git_repo` label; metadata only (no Git/bytes read); trusted vs public
@@ -826,11 +841,14 @@ performance number is frozen before measurement.
    delta against that ancestor then succeeds.
 4. **Per-project isolation (M1 overreach)**: project B's bundle naming a blob/tree
    that exists only in project A's repository is refused in B's quarantine
-   (missing object); cross-project base refusal is text/timing/side-effect
-   identical to a random 40-hex commit; project B cannot materialize A's commit;
-   unowned migrated commit cannot be materialized; anonymous/unopened read
-   refused; public projection returns no new private column; canary tests cover
-   all new private tables; project authorization never uses `run_isolation` ids.
+   (missing object); a foreign-project custody commit and a random absent 40-hex
+   commit take the same fallback (bound source-repo rev-parse) with identical
+   refusal text/timing/side-effect; project B cannot materialize A's commit from
+   A's platform repository (it only accepts it via bound source rev-parse if the
+   commit is actually present in B's bound source repo); unowned migrated commit
+   cannot be materialized; anonymous/unopened read refused; public projection
+   returns no new private column; canary tests cover all new private tables;
+   project authorization never uses `run_isolation` ids.
 5. **GC/repack**: after release ref deletion plus `git repack -a -d` and `git prune
    --expire=now` (no `-A` loose-object staging), `count-objects -v`
    `size-pack`/`in-pack` and on-disk `du` actually shrink (a packed unreachable

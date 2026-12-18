@@ -2,7 +2,8 @@
 
 Covers the frozen reader acceptance criteria:
 - b1 project-aware base materialization from the platform repository (present,
-  released, missing object, cross-project/unassigned uniformity, legacy rows);
+  released, missing object, unassigned legacy artifact refusal, foreign/random
+  bound-source fallback uniformity including plain source bases, legacy rows);
 - b2 dual-ledger ``get_attempt.git_artifact`` with C1 present-custody precedence,
   trusted-vs-public actor disclosure, and no Git/object-store read;
 - b3 retained-producer/review-input reference integrity from custody metadata
@@ -529,13 +530,13 @@ def test_materialize_refuses_foreign_commit_like_random_40_hex(service, tmp_path
                 (reserved_attempt["execution_project_id"],)).fetchone()
         assert row is not None and row[0] == sha
         assert reserved_attempt["attempt_id"] in row[1]
-    assert request_observed[commit] == request_observed[random_sha]
+    assert request_observed[commit] == request_observed[random_sha] == []
     assert results[commit]["base_sha"] == commit
     assert results[random_sha]["base_sha"] == random_sha
     assert results[commit]["status"] == results[random_sha]["status"] == "reserved"
 
 
-def test_custody_project_refuses_foreign_and_random_before_git_or_request(
+def test_custody_project_foreign_and_random_fall_back_to_source_like_no_custody(
         service, tmp_path, monkeypatch):
     producer = _init_repo(tmp_path / "custody-foreign-producer")
     foreign = _git(producer, "rev-parse", "HEAD").stdout.strip()
@@ -553,30 +554,128 @@ def test_custody_project_refuses_foreign_and_random_before_git_or_request(
                               ("review5", "custody-random-base"))]
     commands = _record_git_commands(monkeypatch)
     random_sha = "f" * 40
-    messages = []
+    messages, observed = [], {}
     for node_key, sha in (("review2", foreign), ("review3", random_sha)):
         commands.clear()
         with pytest.raises(StateConflict) as raised:
             service.start_external_attempt(
                 "project-c", node_key, 1, "harness", "ext-c-" + node_key,
                 "req-c-" + node_key, base_sha=sha)
-        assert commands == [], "authority refusal must precede every Git command"
+        observed[sha] = [
+            (tuple(token.replace(sha, "<sha>") for token in argv), cwd)
+            for argv, cwd in commands]
         messages.append(str(raised.value).replace(sha, "<sha>"))
+    # Identical bound-source rev-parse command/argv set and cwd, not merely a
+    # timing bound: foreign and random absent commits are indistinguishable.
+    assert observed[foreign] == observed[random_sha]
+    assert observed[foreign], "fallback must run bound source rev-parse validation"
+    assert any("rev-parse" in argv and "--verify" in argv for argv, _ in observed[foreign])
     assert messages == ["expected Git artifact <sha>; actual None"] * 2
     assert _git(destination, "for-each-ref").stdout == refs_before
-    for reserved_attempt, sha in zip(reserved, (foreign, random_sha)):
-        commands.clear()
-        with pytest.raises(StateConflict) as raised:
-            service.request_attempt_base(reserved_attempt["attempt_id"], sha)
-        assert commands == [], "authority refusal must precede every Git command"
-        assert str(raised.value).replace(sha, "<sha>") == (
-            "expected Git artifact <sha>; actual None")
     with service.store.transaction() as conn:
         assert conn.execute(
             "SELECT count(*) FROM state_attempts WHERE project_id='project-c'"
         ).fetchone()[0] == 2  # only the two reserved attempts; no external created
-    with sqlite3.connect(service.db.db_path) as raw:
-        assert raw.execute("SELECT * FROM run_isolation_requests").fetchall() == []
+        events = conn.execute(
+            "SELECT payload_json FROM state_events WHERE project_id='project-c' "
+            "AND event_type='artifact_preflight_failed' ORDER BY seq").fetchall()
+        assert len(events) == 2
+        payloads = [json.loads(row[0]) for row in events]
+        assert payloads[0]["expected"] == foreign and payloads[1]["expected"] == random_sha
+        assert payloads[0]["actual"].replace(foreign, "<sha>") == payloads[1]["actual"].replace(
+            random_sha, "<sha>")
+
+    # candidate_only request_attempt_base accepts both with no source check/Git
+    # side effects and an identical base-request row shape, matching a no-custody
+    # project even though project-c has a present custody row.
+    request_observed, results, rows = {}, {}, {}
+    for reserved_attempt, sha in zip(reserved, (foreign, random_sha)):
+        commands.clear()
+        result = service.request_attempt_base(reserved_attempt["attempt_id"], sha)
+        results[sha] = result
+        request_observed[sha] = [
+            (tuple(token.replace(sha, "<sha>") for token in argv), cwd)
+            for argv, cwd in commands]
+        with sqlite3.connect(service.db.db_path) as raw:
+            row = raw.execute(
+                "SELECT base_sha, note FROM run_isolation_requests WHERE project_id=?",
+                (reserved_attempt["execution_project_id"],)).fetchone()
+        assert row is not None and row[0] == sha
+        assert reserved_attempt["attempt_id"] in row[1]
+        rows[sha] = (row[0].replace(sha, "<sha>"),
+                     row[1].replace(reserved_attempt["attempt_id"], "<attempt>"))
+    assert request_observed[foreign] == request_observed[random_sha] == []
+    assert results[foreign]["base_sha"] == foreign
+    assert results[random_sha]["base_sha"] == random_sha
+    assert results[foreign]["status"] == results[random_sha]["status"] == "reserved"
+    assert rows[foreign] == rows[random_sha]
+
+
+def test_source_only_base_before_and_after_first_custody_row(service, tmp_path, monkeypatch):
+    source = _init_repo(tmp_path / "source")
+    head = _git(source, "rev-parse", "HEAD").stdout.strip()
+    service.bind_source("project-a", str(source))
+    _ensure_run_isolation_tables(service)
+    commands = _record_git_commands(monkeypatch)
+    commands.clear()
+    before = service.start_external_attempt(
+        "project-a", "review2", 1, "harness", "ext-before", "req-before", base_sha=head)
+    before_commands = list(commands)
+    assert before["status"] == "running"
+
+    producer = _init_repo(tmp_path / "producer", name="other.txt")
+    candidate = _git(producer, "rev-parse", "HEAD").stdout.strip()
+    _deliver(service, "project-a", candidate,
+             _bundle(producer, tmp_path / "c.bundle", candidate))
+    assert _custody_row(service, "project-a", candidate) is not None
+    assert _custody_row(service, "project-a", head) is None
+
+    refs_before = _git(source, "for-each-ref").stdout
+    commands.clear()
+    after = service.start_external_attempt(
+        "project-a", "review3", 1, "harness", "ext-after", "req-after", base_sha=head)
+    after_commands = list(commands)
+    assert after["status"] == "running"
+    # The plain source commit never became custody: no custody row/ref was
+    # created for it and the bound source repo was not modified.
+    assert _custody_row(service, "project-a", head) is None
+    assert _git(source, "show-ref", "--verify",
+                "refs/aitelier/artifacts/" + head, check=False).returncode != 0
+    assert _git(source, "for-each-ref").stdout == refs_before
+    platform_repo = custody.project_repo_path("project-a")
+    assert _git(platform_repo, "show-ref", "--verify",
+                custody.custody_ref(head), check=False).returncode != 0
+    for observed in (before_commands, after_commands):
+        assert observed, "bound source rev-parse validation must run"
+        assert any("rev-parse" in argv and "--verify" in argv
+                   and head + "^{commit}" in argv for argv, _ in observed)
+        assert all("fetch" not in argv for argv, _ in observed)
+
+
+def test_custody_project_foreign_commit_present_in_bound_source_accepted(
+        service, tmp_path, monkeypatch):
+    producer = _init_repo(tmp_path / "source-present-producer")
+    commit = _git(producer, "rev-parse", "HEAD").stdout.strip()
+    _deliver(service, "project-a", commit,
+             _bundle(producer, tmp_path / "present.bundle", commit))
+    # project-c is a custody project (unrelated present row) whose bound source
+    # repo actually contains project-a's commit: source rev-parse accepts it.
+    _insert_custody(service, "project-c", "1" * 40, "2" * 40, "3" * 64)
+    service.bind_source("project-c", str(producer))
+    refs_before = _git(producer, "for-each-ref").stdout
+    commands = _record_git_commands(monkeypatch)
+    commands.clear()
+    attempt = service.start_external_attempt(
+        "project-c", "review", 1, "harness", "ext-source-present",
+        "req-source-present", base_sha=commit)
+    observed = list(commands)
+    assert attempt["status"] == "running"
+    assert any("rev-parse" in argv and "--verify" in argv
+               and commit + "^{commit}" in argv for argv, _ in observed)
+    assert all("fetch" not in argv for argv, _ in observed)
+    assert _git(producer, "for-each-ref").stdout == refs_before
+    assert _git(producer, "show-ref", "--verify",
+                "refs/aitelier/artifacts/" + commit, check=False).returncode != 0
 
 
 def test_legacy_old_artifact_row_still_materializes(service, tmp_path, monkeypatch):

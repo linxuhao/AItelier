@@ -685,24 +685,32 @@ class StateService:
         from core.run_isolation import validate_base_sha
         validate_base_sha(base_sha)
         try:
-            # Reader 2 authority is decided from State metadata alone, before
-            # any Git command, destination ref change or base-request write.
-            # A foreign/released/unknown custody commit therefore takes the
-            # same path as a random absent 40-hex commit in every project.
+            # Reader 2 authority is decided from State metadata alone.  A
+            # released same-project custody row or an unassigned legacy
+            # artifact therefore refuses before any Git command, destination
+            # ref change or base-request write.  A commit with no same-project
+            # custody row (unknown, foreign-project custody row, or owned
+            # legacy artifact) keeps the legacy path: bound source-repository
+            # rev-parse validation on start_external_attempt, and no source
+            # check in candidate_only request_attempt_base, exactly as in a
+            # no-custody project.
             plan = resolve_base_plan(self.store, project_id, base_sha)
-            source = self._source(project_id)
             if plan["kind"] == "platform":
+                source = self._source(project_id)
                 identity = materialize_platform_plan(self.store, project_id, plan, source)
             elif plan["kind"] == "legacy":
                 # A genuine legacy artifact row owned by an attempt keeps the
                 # old-store/source materialize path.
+                source = self._source(project_id)
                 identity = materialize_candidate(self.store, base_sha, source)
             else:
-                # Legacy no-custody project with no eligible artifact: keep the
-                # existing source-verification behavior (and accept in
-                # candidate_only request_attempt_base) exactly as before.
+                # No same-project custody row and no eligible artifact: keep
+                # the existing bound source-verification behavior (and accept
+                # in candidate_only request_attempt_base) exactly as before,
+                # identical for foreign and random absent 40-hex commits.
                 identity = None
             if identity is None and plan["kind"] != "platform" and not candidate_only:
+                source = self._source(project_id)
                 actual = None
                 if source:
                     try:

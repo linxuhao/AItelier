@@ -65,8 +65,22 @@ diagram, with several projects and the plan's checks, is in
   marked outward (every new tool is, unless its server declares it read-only; the owner can untick
   it) runs only after the person who asked confirms it. A worker sees one plan and
   cannot start more workers.
-- **The right model at each level.** Cheap, fast models can run the workers while a stronger one
-  directs.
+- **Each level gets the tools its job needs, and is refused the rest.** A guard on every call
+  refuses what the role's `roles.json` entry does not allow, however it is called: a worker has the
+  shell and files but not `subagent`, `todo_plan`, `todo_finish`, `ask_owner` or `idle_dormant`;
+  the steward has only its listed tools (memory, proposals, `handoff`, connections), none of
+  `bash`, `read`, `write`, `edit` or the plan tools. With the backend, only the steward reaches the
+  connection gateway (`api/steward_gateway.py`), and only directors get the deployment's shared
+  MCP servers.
+- **Each level runs where it fits.** With the backend, the steward and each director are resident
+  DSH processes on the host, under the `aitelier-dsh-host` user service, while the backend stays in
+  Docker; workers are native DSH subagents of their director, each writer in its own checkout
+  ([Runtime and configuration](docs/dsh-driver.md#runtime-and-configuration)).
+  [Standalone](docs/steward-and-director-in-dsh.md), one DSH process holds the director or steward
+  and its workers, on plain files.
+- **The right model at each level.** Each level has its own model route (`driver`, `worker`,
+  `steward`) and reasoning effort (the director `max`, the others `high`), so workers can run a
+  cheaper, faster model, or rotate over several plans' keys, while the director keeps its own.
 - **Idle costs nothing, failures stay small.** A director with nothing to do sleeps until a task or
   an answer arrives; a crashed worker leaves its plan and the project's state behind, and a
   restarted director or steward resumes its session and memory.

@@ -164,6 +164,15 @@ add:
   refs in the project repository so GC marks their closure.
 - Private `state_git_custody_migration(project_id, commit_sha, phase, attempts,
   last_error, updated_at, PRIMARY KEY(project_id, commit_sha))` for resumable export.
+- Private single-row `state_git_custody_migration_marker(marker_id INTEGER PRIMARY
+  KEY CHECK(marker_id = 1), active INTEGER NOT NULL CHECK(active IN (0,1)), set_at
+  TEXT NOT NULL, set_by TEXT NOT NULL, set_reason TEXT NOT NULL, cleared_at TEXT,
+  cleared_by TEXT)` with a CHECK pairing `active = 1` with `cleared_at`/`cleared_by`
+  NULL and `active = 0` with both cleared columns NOT NULL. The audit text is
+  private (no public projection). It is the durable migration safety brake: while
+  active, old-store release selection is paused (section 5.2). `core.state_git_custody`
+  exposes `migration_marker`, `set_migration_marker` and `clear_migration_marker`;
+  `tools/release_bundle_store.py` sets and clears it explicitly.
 - Private append-only ledger `state_git_custody_releases(bundle_sha256 PK,
   commit_sha, tree_sha, released_at, actor, rule)` with no-update/no-delete
   triggers, mirroring the old ledger's shape. Old `state_git_bundle_releases` is
@@ -507,7 +516,8 @@ again in State:
   enforce platform-repository access).
 - Privacy: all new tables (`state_git_projects`, `state_git_custody`,
   `state_git_custody_intake`, `state_git_custody_pins`,
-  `state_git_custody_migration`, `state_git_custody_releases`, `state_git_gc_runs`,
+  `state_git_custody_migration`, `state_git_custody_migration_marker`,
+  `state_git_custody_releases`, `state_git_gc_runs`,
   `state_git_fsck_runs`) are private and refused on untrusted connections. The
   public projection keeps exactly the existing artifact columns and public release
   columns (`bundle_sha256`, `commit_sha`, `released_at`, `rule`), filtered to
@@ -584,6 +594,21 @@ re-check no present custody row, no live intake and released state for that
 (project, commit), then delete `refs/aitelier/custody/<commit>`. A crash between
 ledger commit and ref deletion leaves a ref with no present custody row; the
 maintenance step retries deletion under the same check; readers already refuse.
+
+**Migration marker pause**: while the single-row
+`state_git_custody_migration_marker` is active, old-store release selection is
+paused: `release_plan` returns an explicit empty plan (`paused_by_migration=True`
+with the marker details and 0 rows/digests/pinned), selects nothing and reads no
+store row; `release_bundles` and `tools/release_bundle_store.py` perform no
+ledger insert, no delete and no store write/delete, and both projection and
+apply report the pause (exit 0). A database without the marker table keeps the
+existing behavior. The marker is set with
+`tools/release_bundle_store.py --set-migration-marker --actor NAME --reason TEXT`
+before M2 export starts, remains active through M2, M4 catch-up and
+re-verification, and is cleared explicitly only at M5 after old-store
+retirement (or on an owner-authorized abort) with `--clear-migration-marker
+--actor NAME`. When the marker is not active the C1 present-custody skip below
+remains in force unchanged.
 
 **GC/repack** is an explicit per-project maintenance step, never auto-gc and never
 inside a delivery. `git prune` alone only removes loose objects and leaves packed
@@ -707,8 +732,11 @@ stays in the old store (not deleted at M5) until mapped.
   short transaction under the repo lock, then delete the quarantine immediately. A
   disk-free hard floor is checked before each step; below it migration stops and
   resumes later. Re-running skips verified rows and re-verifies existing refs;
-  `SIGKILL` at any point resumes pending rows; old store untouched. Pause
-  old-store release while the migration marker is set. Exit criterion: every owned
+  `SIGKILL` at any point resumes pending rows; old store untouched. Before M2
+  export starts the owner sets the durable private migration marker with
+  `tools/release_bundle_store.py --set-migration-marker --actor NAME --reason TEXT`;
+  it pauses old-store release (section 5.2) and stays active through M2, M4
+  catch-up and re-verification. Exit criterion: every owned
   present row has verified per-project protected ref/closure/custody; previously
   released rows need no export; unowned rows are listed for manual mapping.
 - **M3 — read switch/verification (reversible)**: readers resolve per-project
@@ -721,7 +749,8 @@ stays in the old store (not deleted at M5) until mapped.
   old path stays readable. Because old writers may have added old-store rows
   between M2 and the switch, run a **second export/catch-up pass** for rows created
   or changed after the M2 watermark, then **re-verify every present row** (old and
-  new platform rows, both stores) before M5. Full bundles remain accepted, so
+  new platform rows, both stores) before M5; the migration marker remains active
+  through this catch-up and re-verification. Full bundles remain accepted, so
   producers do not change protocol on one day. Rollback boundary: new code with
   writer flag off reads both; old binary cannot read new `state-git:` rows until
   either zero new rows exist or a reverse-export tool (separate approval) copies
@@ -743,7 +772,10 @@ stays in the old store (not deleted at M5) until mapped.
   space and downtime, and the owner approves the window from those numbers.
   Rollback boundary: old DB file plus old store (until deletion) restores the old
   binary; after swap the pre-migration DB backup restores old custody while the
-  platform repositories stay as verified copies.
+  platform repositories stay as verified copies. The migration marker is cleared
+  explicitly with `tools/release_bundle_store.py --clear-migration-marker --actor
+  NAME` only at M5 after old-store retirement completes (or on an owner-authorized
+  abort); it is never cleared implicitly by a restart or by a release attempt.
 
 Interruptible guarantees: every phase is idempotent by commit/closure identity,
 checkpoints before/after each commit's Git work, never mutates old rows until M5,

@@ -1101,6 +1101,11 @@ def release_plan(conn, *, window_days=0, retention_days=0, limit=None, max_paylo
     silently strand the delta - SQLite refuses it. Deltas first makes that
     refusal unreachable, and a keyframe whose own bytes a SURVIVING delta needs
     is reported as ``pinned`` and not selected at all.
+
+    The durable migration marker pauses old-store release: while its row is
+    active this plan selects nothing (and reads no store row), carrying
+    ``paused_by_migration=True`` and the marker dict. With no marker row or a
+    database that predates the marker table the ordinary selection runs.
     """
     _prepare_release_connection(conn)
     window_days = _nonnegative(window_days, "window_days")
@@ -1108,6 +1113,20 @@ def release_plan(conn, *, window_days=0, retention_days=0, limit=None, max_paylo
     limit = _nonnegative(limit, "limit", allow_none=True)
     if max_payload_bytes is not None and _nonnegative(max_payload_bytes, "max_payload_bytes") == 0:
         raise StateConflict("max_payload_bytes must be positive")
+    from core import state_git_custody as custody
+    marker = custody.migration_marker(conn)
+    if marker is not None and marker["active"]:
+        return {
+            "rule": recorded_rule(retention_days), "window_days": window_days,
+            "retention_days": retention_days, "limit": limit,
+            "max_payload_bytes": max_payload_bytes,
+            "rows": 0, "payload_bytes": 0, "raw_size": 0,
+            "deltas": 0, "keyframes": 0,
+            "digests": [], "selected": [], "pinned": [],
+            "eligible_rows": 0, "eligible_payload_bytes": 0,
+            "truncated": False,
+            "paused_by_migration": True, "migration_marker": marker,
+        }
     rows = [dict(row) for row in conn.execute(
         RELEASE_RULE_SQL, (window_days, f"-{window_days} days",
                            retention_days, f"-{retention_days} days"))]
@@ -1161,6 +1180,7 @@ def release_plan(conn, *, window_days=0, retention_days=0, limit=None, max_paylo
         "pinned": [by_digest[digest] for digest in sorted(pinned) if digest in by_digest],
         "eligible_rows": len(rows), "eligible_payload_bytes": sum(int(row["payload_bytes"]) for row in rows),
         "truncated": len(selected) < len(releasable),
+        "paused_by_migration": False, "migration_marker": marker,
     }
 
 
@@ -1221,6 +1241,10 @@ def release_bundles(conn, *, actor, rule=None, window_days=0, retention_days=0, 
     made makes the ledger describe something that did not happen.
 
     ``actor`` is recorded and is required; there is no anonymous release.
+
+    The durable migration marker pauses release: ``release_plan`` returns no
+    selection with ``paused_by_migration=True`` and this function therefore
+    writes no ledger row, deletes no store bytes and reads no store totals.
     """
     if not isinstance(actor, str) or not actor.strip() or len(actor) > 200:
         raise StateConflict("a release must name its actor")

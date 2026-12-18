@@ -494,6 +494,7 @@ def test_the_change_migrates_a_database_written_by_the_previous_code(tmp_path):
                  # maintenance accounting tables.
                  "state_git_projects", "state_git_custody", "state_git_custody_intake",
                  "state_git_custody_pins", "state_git_custody_migration",
+                 "state_git_custody_migration_marker",
                  "state_git_custody_releases", "state_git_gc_runs", "state_git_fsck_runs"}
         assert sorted(set(tables) - {"state_project_archive"} - later) == previous["tables"]
         assert access_columns(path) == previous["access_columns"]

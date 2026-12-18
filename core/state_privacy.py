@@ -103,6 +103,10 @@ PRIVATE_STATE_TABLES = frozenset({
     # projection it needs (the new release ledger's four public columns).
     "state_git_projects", "state_git_custody", "state_git_custody_intake",
     "state_git_custody_pins", "state_git_custody_migration",
+    # The single-row migration safety brake: who set/cleared it and why are
+    # private audit text (and its active state pauses old-store release). No
+    # projection: an untrusted connection cannot read any row of it.
+    "state_git_custody_migration_marker",
     "state_git_custody_releases", "state_git_gc_runs", "state_git_fsck_runs",
     # Who is working on what (design/multi-driver-coop.md §4.2). The declared
     # workspace, request key and every history row (release reasons) are

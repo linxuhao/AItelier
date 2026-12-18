@@ -345,8 +345,17 @@ must be paused by the backup gate.
 **Preconditions**: Step 2 complete; `tools/backup_platform_custody.py` reviewed
 and merged; owner switch window approved; the blocking disk budget gate below
 passed (if not, stop and ask the owner; do not choose a mitigation yourself).
-**Command source**: exact flags and output manifest format come from the
-reviewed backup tool's `--help` once merged. Do not invent flags.
+**Command source**: `tools/backup_platform_custody.py` is merged and reviewed;
+its `--help` remains the authority for flags. Save its `--help` output with the
+switch record before running. Do not invent flags.
+
+The tool holds the durable maintenance/backup gate (pausing release and GC,
+not intake/materialization) throughout acquisition, including the
+`sqlite3.Connection.backup` snapshot and its `PRAGMA integrity_check` on the
+snapshot copy (~134 GB live). Allow time for the full run, record the start/end
+timestamps and actual duration in the switch log, and do not interrupt it
+mid-run. A crash leaves the durable gate active (fail-closed) until inspected
+with `--gate-status` and explicitly cleared with `--clear-gate --actor NAME`.
 
 **Blocking disk budget gate (must pass immediately before taking BACKUP_SET)**:
 
@@ -393,12 +402,25 @@ Commands:
 ```bash
 cd "$REPO"
 python3 tools/backup_platform_custody.py --help
-# Run the backup command from the reviewed --help, capturing:
-#   - a consistent SQLite backup of "$STATE_DB" using sqlite3.Connection.backup
-#   - snapshots of every per-project platform repo under "$CUSTODY_ROOT"
-#     (git bundle create --all or mirror clone) with refs/manifest sha256
-# Record the backup set directory/manifest path in the switch log as BACKUP_SET.
+export BACKUP_SET="${BACKUP_PARENT}/custody-backup-$(date -u +%Y%m%dT%H%M%SZ)"
+START_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+python3 tools/backup_platform_custody.py "$STATE_DB" \
+  --backup-dir "$BACKUP_SET" \
+  --custody-root "$CUSTODY_ROOT" \
+  --actor "$OPERATOR" \
+  --reason "$MARKER_REASON"
+END_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+echo "backup_start=$START_TS backup_end=$END_TS backup_set=$BACKUP_SET"
+# Record BACKUP_SET, the printed manifest path/value, and the manifest sha256
+# (sha256sum "$BACKUP_SET/manifest.json") in the switch log.
 ```
+
+The tool creates `$BACKUP_SET` if absent and writes `manifest.json` there;
+choose a fresh timestamped path (it refuses an existing manifest). It
+acquires the durable backup gate, takes the SQLite snapshot with
+`sqlite3.Connection.backup`, snapshots every per-project custody repository
+with `git bundle create --all` (an empty repository gets a zero-byte `empty`
+snapshot), releases the gate, and writes the manifest atomically.
 
 Required properties and readback (design §7; verify from the tool's output and
 manifest):
@@ -408,10 +430,16 @@ manifest):
   `NEED_BYTES`, `FREE_BYTES`, filesystem `dev=` values and any owner decision
   (option (a) other filesystem, or option (b) no full DB snapshot) in the
   switch log.
-- Tool exits **0**; `BACKUP_SET` exists and its manifest records: DB snapshot
-  time, each per-repo snapshot time, refs and sha256 digests. Save the manifest
-  with the switch record. (If the owner explicitly approved option (b), the
-  switch log records that design §7 deviation, the approval, and the
+- Tool exits **0**; `$BACKUP_SET/manifest.json` exists with
+  `format = "aitelier-platform-custody-backup-v1"` and records: `created_at`;
+  `ordering = "database-snapshot-before-repository-snapshots"`; `database`
+  (`file`, `size`, `sha256`, `snapshot_started_at`, `snapshot_completed_at`);
+  `repositories` (per-repo `project_id`, `repo_key`, `format`
+  `git-bundle`/`empty`, `snapshot_file`, `size`, `sha256`, `refs`,
+  `snapshot_started_at`, `snapshot_completed_at`); and `gate` (`actor`,
+  `reason`, `acquired_at`, `released_at`, `released_by`). Save the manifest and
+  its sha256 with the switch record. (If the owner explicitly approved option
+  (b), the switch log records that design §7 deviation, the approval, and the
   additive-M2/immutable-old-tables rollback basis; there is no full DB
   snapshot in `BACKUP_SET`.)
 - The backup gate pauses **release and GC** during acquisition (not intake or
@@ -935,13 +963,20 @@ Rollback and boundary:
   platform repo (`git bundle create --all` or mirror clone) plus refs and
   manifest sha256; (4) resume release/GC; record DB snapshot time, per-repo
   snapshot times, refs and digests in the manifest.
-- `tools/backup_platform_custody.py` is the designated candidate implementing
-  this contract; it is being implemented/reviewed independently and is not in
-  the base checkout. Its merged, reviewed `--help` is the authority for its
-  exact flags and any restore mode; save the `--help` output with the switch
-  record and update Step 3's exact command if the reviewed flags differ. If it
-  is not merged before the switch window, complete its review and merge first;
-  do not fabricate flags or substitute a DB-only backup.
+- `tools/backup_platform_custody.py` (backed by
+  `core/state_git_custody_backup.py`) implements this contract and is merged
+  and reviewed; its `--help` is the authority for flags and modes. Save the
+  `--help` output with the switch record. Do not fabricate flags or substitute
+  a DB-only backup.
+- **Never hand-copy or rsync the custody root as a backup.** Every per-project
+  repository records `core.hooksPath` as an exact absolute path inside
+  `$CUSTODY_ROOT`; a copied repository tree at another path fails closed as
+  invalid (`core.hooksPath` is not exact), and fsck, repack, materialization
+  and repair all refuse it. Backups must snapshot repositories with
+  `tools/backup_platform_custody.py` (git bundle snapshots + manifest), and
+  restores must re-create repositories at the destination through the tool
+  (which re-initializes each repository and fetches its bundle); do not copy
+  live repository directories to another path.
 
 ### Restore procedure and verification (design §7 and §9)
 
@@ -950,22 +985,34 @@ Rollback and boundary:
    DB opener or maintenance task is running. Do not raw-replace the live DB
    under a running backend.
 2. Preserve the current DB (`$STATE_DB` and any `-wal`/`-shm`) and custody root
-   aside; restore the DB snapshot from `BACKUP_SET` and restore every
-   per-project repo snapshot into `$CUSTODY_ROOT` per the backup manifest.
-   Use the merged backup tool's documented restore path if it provides one;
-   otherwise restore the pair exactly (DB snapshot + each repo snapshot with
-   its refs/objects and required private/bare/hook-free configuration). Keep
-   historical old rows self-contained in the DB backup.
+   aside; restore the pair to fresh paths with the merged tool (it verifies
+   the manifest and snapshot digests before writing, re-initializes each
+   project repository at the destination and fetches its bundle, clears the
+   backup's own active maintenance gate row in the restored DB, and runs
+   `verify_restored_pair`):
+   ```bash
+   cd "$REPO"
+   python3 tools/backup_platform_custody.py --restore "$BACKUP_SET" \
+     --restore-db "$RESTORED_DB" \
+     --restore-custody-root "$RESTORED_CUSTODY_ROOT"
+   ```
+   Use `--overwrite` only when intentionally replacing an existing destination
+   DB file after preserving it; never raw-copy live repository directories (see
+   the `core.hooksPath` warning above). Keep historical old rows self-contained
+   in the DB backup.
 3. Verify the restored pair:
-   - `sqlite3 "$STATE_DB" "PRAGMA integrity_check; PRAGMA foreign_key_check;"`
+   - Optionally re-run read-only verification:
+     `python3 tools/backup_platform_custody.py --verify-restore "$BACKUP_SET" --restore-db "$RESTORED_DB" --restore-custody-root "$RESTORED_CUSTODY_ROOT"`
+     → exit 0 and no failures.
+   - `sqlite3 "$RESTORED_DB" "PRAGMA integrity_check; PRAGMA foreign_key_check;"`
      → `ok` and no foreign-key rows.
-   - Run `AITELIER_STATE_GIT_CUSTODY=true python3 tools/migrate_platform_custody.py "$STATE_DB" --verify`
+   - Run `AITELIER_STATE_GIT_CUSTODY=true python3 tools/migrate_platform_custody.py "$RESTORED_DB" --verify`
      (or without the flag for reporting) → exit 0, `status == "ok"`,
      `healthy == true`, `failures == []`.
    - For every present custody row, its project repo/ref exists, commit/tree
      match the row, closure is complete (missing check; full fsck on restore:
-     `git -C "$CUSTODY_ROOT/<repo_key>.git" fsck --strict --no-reflogs`), and
-     closure checksum matches the row. A missing/corrupt ref refuses that
+     `git -C "$RESTORED_CUSTODY_ROOT/<repo_key>.git" fsck --strict --no-reflogs`),
+     and closure checksum matches the row. A missing/corrupt ref refuses that
      commit by name and never silently falls back (design §7).
 4. **Restart backend after replacing the DB file in place**:
    `cd "$REPO" && docker compose up -d --no-deps aitelier` (or restart if the
@@ -993,6 +1040,7 @@ Rollback and boundary:
 | Backend flag not visible | `printenv AITELIER_STATE_GIT_CUSTODY` empty/non-truthy after Step 8 | Fix `.env` to exactly one `AITELIER_STATE_GIT_CUSTODY=true`, then recreate with `docker compose up -d --no-deps --force-recreate aitelier`; plain `restart` does not re-read `.env` |
 | Running source mismatch | `deploy.loaded_source` exit 1 or 2; `source_identity.vcs.commit != SWITCH_SHA`; `vcs.dirty == true`; health not 200 | Stop; fix checkout/commit/dirty tree or restart properly; do not run marker/migration against an unverified running tree |
 | `cleanup_pending` / leftover quarantine | Apply summary `cleanup_pending == true` or target `cleanup_errors`; quarantine dirs remain | Inspect cleanup errors/quarantine; do not proceed to writer switch until clean or known recoverable; rerun/sweep as documented |
+| Corrupt pack/object repair (exact re-delivery of a present commit) | Repair summary `kind == "repair"` / `pack_replaced`; fsck reports `ok == 0` before repair and `ok == 1` after; materialization of the corrupt commit refuses by name until repaired | Replacement holds the exclusive per-project repository lock while it installs packs and verifies closure/fsck, blocking that project's readers and materialization; other projects continue. Record total repair duration and exclusive-lock hold in the operational/switch log (rehearsal measured 187 s total for a migrated ~495 MiB HEAD repository; measure lock hold per event). Let it finish; never kill mid-replacement or hand-move packs. A failure rolls the repository back unchanged and is a stop |
 | Old store changed unexpectedly | Pre-check baseline SQL row/byte counts differ after M2/M4; old release ledger changed | Stop immediately; capture SQL/summaries; rollback flag off/marker abort; never delete/VACUUM to "fix" counts |
 | Unowned rows present | `unowned` array non-empty in inventory/verify | Record and leave in old store (never exported to a project repo); do not treat as a failure by itself, do not map/delete without owner instruction |
 | Unexpected marker clear/release activity | `marker.active` becomes 0 without Step 11 command; release projection `paused_by_migration == false` while marker expected active | Stop; investigate concurrency/commands; restart does not clear the marker; re-set only with owner authorization and record the incident |
@@ -1080,9 +1128,12 @@ Complete only after Step 10 (and Step 11 only under its gate):
   owner's 2026-12-17 S6 ruling, first launch does not enable new-store release
   (step 4b), ref deletion, `git repack -a -d` + `git prune --expire=now`, or
   new-store GC; C2 (newest present commit retained) stays reserved for that
-  later explicit approval. First-launch pack consolidation, when implemented,
-  is `git repack -a -d` only with no ref deletion/prune and is not performed by
-  this runbook. `state_git_custody_releases` must stay untouched/0 here.
+  later explicit approval. First-launch pack consolidation is implemented in
+  `tools/maintain_platform_custody.py` (`--repack --apply`, under the exclusive
+  project repository lock, `git repack -a -d` only, no ref deletion/prune,
+  recording `state_git_gc_runs`); it is not performed by this runbook and must
+  not be run on switch day. `state_git_custody_releases` must stay untouched/0
+  here.
 - **Old-store 30-day release is paused during migration**: while the marker is
   active, old-store release projection/apply selects/writes/deletes nothing
   and reports `paused_by_migration: true`. It resumes only after the marker is
@@ -1107,14 +1158,18 @@ Complete only after Step 10 (and Step 11 only under its gate):
 
 ## 7. Open alignment notes (source-verified caveats)
 
-- **Backup candidate**: at this base commit (`ca4a4c225f`) there is no
-  `tools/backup_platform_custody.py`; it is an independent implementation
-  candidate. Before switch day it must be reviewed, merged, and its `--help`
-  saved. Step 3 and the restore procedure intentionally avoid inventing its
-  flags; once merged, replace the comment in Step 3 with the exact reviewed
-  command, and align the restore bullets with any restore subcommand it
-  documents. If its manifest field names differ, record the mapping in the
-  switch log.
+- **Backup tool merged**: `tools/backup_platform_custody.py` (backed by
+  `core/state_git_custody_backup.py`) is merged and reviewed on `main`; its
+  `--help` remains the authority for flags and modes. Step 3 uses the exact
+  `--backup-dir`/`--custody-root`/`--actor`/`--reason` flags, and Section 3
+  uses `--restore`/`--verify-restore` with
+  `--restore-db`/`--restore-custody-root`. Save the `--help` output with the
+  switch record; if flags ever differ, stop and update the runbook before
+  proceeding. The maintenance/backup gate pauses release and GC (not intake or
+  materialization) and is held through the SQLite snapshot and its
+  `PRAGMA integrity_check` on the ~134 GB snapshot copy, so allow time and
+  record the actual duration. Never hand-copy or rsync the custody root: exact
+  `core.hooksPath` validation makes copied repositories invalid.
 - **62-commit priority list**: `tools/migrate_platform_custody.py --dry-run`
   reports `priority_source = "validation_failures (the external 62-commit list
   is not fabricated)"`; its `priority` array is validation failures, not the

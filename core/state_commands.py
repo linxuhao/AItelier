@@ -97,6 +97,11 @@ class ProjectVisibility(Project):
     pass
 
 
+class BundleBases(Project):
+    """Project-scoped base discovery: newest 40 present custody commits."""
+    limit: int = Field(default=40, ge=1, le=40)
+
+
 class Node(Project):
     node_key: str
 
@@ -1712,6 +1717,7 @@ READ_REQUESTS = {
     "get_receipt": Receipt,
     "project_catalog": ProjectCatalog, "project_overview": Project,
     "project_run_summary": Project,
+    "bundle_bases": BundleBases,
     "project_attempts": ProjectAttempts, "references": References,
     "run_owners": RunOwner, "attempt_detail": Attempt,
     "list_director_messages": ListDirectorMessages,
@@ -1824,6 +1830,10 @@ WRITER_ONLY_READS = frozenset({
     "list_steward_connections", "list_steward_connection_tools",
     # Step 22: the questions pushed to the owner's channel and still waiting. A private table.
     "list_pushed_owner_questions",
+    # Per-project platform Git custody base discovery: private project-scoped
+    # custody metadata (commit/tree/parent edges of one project's present
+    # commits) for authenticated producers only.
+    "bundle_bases",
 })
 
 
@@ -2242,6 +2252,7 @@ def _handlers(service) -> dict:
         "import_tasks": service.import_tasks,
         "project_catalog": service.portfolio.projects, "project_overview": service.portfolio.overview,
         "project_run_summary": service.project_run_summary,
+        "bundle_bases": service.bundle_bases,
         "project_attempts": service.portfolio.project_attempts, "references": service.portfolio.references,
         "run_owners": service.portfolio.run_owners, "attempt_detail": service.portfolio.attempt_detail,
         "bind_source": service.bind_source, "set_dispatch": service.portfolio.set_dispatch,

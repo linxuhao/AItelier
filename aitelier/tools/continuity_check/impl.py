@@ -256,7 +256,7 @@ def continuity_check(*, project_root: str = "", workspace_root: str = "",
         # 两条规则合起来常常无解：第 5 章初稿 5743 字，上限 4500 要求砍到 -22%，
         # 漂移规则只允许 ±10%。humanize 在两个互相矛盾的要求之间来回改了三轮
         # （5739 → 4656 → 5662），循环耗尽，整章报废。真实 trace 见
-        # design/pipeline_generation_ux_test_2026-07-26.md。
+        # design/archive/pipeline_generation_ux_test_2026-07-26.md。
         # 太短是真缺陷（没写完）；太长只是啰嗦，交给 Red/人工判断。
         if count < lo:
             violations.append(f"字数不足: {count} 字（下限 {lo}）")

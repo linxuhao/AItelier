@@ -131,7 +131,7 @@ at commit `3a3d3b0fba` — the tree this commit delivers, whose only later
 change is the two numbers in that table (a commit cannot name its own hash).
 The `python-tree` row is measured too: it is the slowest of the four shards'
 whole-container walls, with the per-shard numbers, the slowest files and every
-red's class in `fullsuite-shards-1201.json` at the repository root.
+red's class in `evidence/fullsuite-shards-1201.json`.
 
 `-e HOME=/tmp/armhome` in those argv requires that directory to exist *inside*
 the container — docker does not create it, and a test that calls

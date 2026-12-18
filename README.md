@@ -34,11 +34,17 @@ run one ([Deterministic pipelines (SkillFlow)](docs/pipelines.md)).
 
 ```mermaid
 flowchart LR
-    you(["You"]) <-->|"dashboard, Slack, WeChat"| S["<b>Steward</b><br/>one per person<br/>conversation, memory,<br/>reads every project"]
-    S -->|"proposal / handoff"| D["<b>Director</b><br/>one per project or goal<br/>plans, dispatches, checks"]
-    D -->|"one frozen plan"| W["<b>Worker</b><br/>one per task<br/>edits, tests, commits"]
+    you(["You"]) <-->|"dashboard, Slack, WeChat"| S["<b>Steward</b><br/>conversation, reads every project<br/><i>keeps:</i> memory (git repo, memory_search)<br/>+ profile in every snapshot<br/><i>context:</i> compacts at 0.5, 12k tail"]
+    S -->|"proposal / handoff"| D["<b>Director</b><br/>plans, dispatches, checks<br/><i>keeps:</i> State DAG + notes,<br/>re-sent after every compaction<br/><i>context:</i> compacts at 0.25, last step only"]
+    D -->|"one frozen plan"| W["<b>Worker</b><br/>edits, tests, commits<br/><i>keeps:</i> plan brief, re-sent after compaction<br/><i>context:</i> fresh session (spawned, not forked)<br/>compacts at 0.5, default tail"]
     W -->|"commit + report"| D
 ```
+
+Compaction points are shares of the 1M-token window the backend gives each session
+([`roles.json`](integrations/dsh-director/roles.json)); standalone, the DSH profile and model set
+them, the steward keeps memory only with `memory:` set, and the State DAG is the backend's: a
+standalone director keeps work items and a `notes` file instead. Steward and director can also grep
+their log from before compaction (`grep_chat_history`). Details: *Memory and context per level*, below.
 
 | level | lives | it may | it may not |
 |---|---|---|---|

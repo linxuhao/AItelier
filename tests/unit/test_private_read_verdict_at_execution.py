@@ -82,6 +82,8 @@ _ARGS = {
     "list_steward_connections": {},
     "list_steward_connection_tools": {"conn_id": C.STEWARD_CONNECTION},
     "list_pushed_owner_questions": {},
+    # Per-project platform Git custody base discovery (writer-only read).
+    "bundle_bases": {"project_id": C.OPEN},
 }
 
 

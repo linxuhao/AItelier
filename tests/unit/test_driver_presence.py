@@ -345,6 +345,7 @@ def test_v2_director_response_is_untouched_and_v3_result_validates_against_the_s
     db, _, _, svc = world
     set_seen(db, "carol", 200000)
     v3 = Draft202012Validator(json.loads((ROOT / "contracts/director_messaging/v3/schema.json").read_text()))
+    v2 = Draft202012Validator(json.loads((ROOT / "contracts/director_messaging/v2/schema.json").read_text()))
     rich = svc["ada"].director_messages.send_director_message(
         "alpha", "ada", "r1", "s", "b", target_project_id="beta", protocol_version="v3")
     assert "recipient_presence" in rich["result"] and "advice" in rich["result"]
@@ -352,6 +353,7 @@ def test_v2_director_response_is_untouched_and_v3_result_validates_against_the_s
     legacy = StateService(db, actor="authorized-state-operator", project_read_trusted=True)
     plain = legacy.director_messages.send_director_message("alpha", "op", "r2", "s", "b", target_project_id="beta")
     assert set(plain["result"]) == {"message", "deliveries", "replayed"}
+    v2.validate(plain)
 
 
 # -- last_seen_at is a reliable activity signal --------------------------------

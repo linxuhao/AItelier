@@ -1,5 +1,7 @@
 """Actual MCP wire refusals must explain safe fields without reflecting inputs."""
 import json
+from pathlib import Path
+from jsonschema import Draft202012Validator
 import pytest
 from api import authz, dependencies, mcp_router, state_graph_routers
 from core.state_database import StateDatabase
@@ -60,6 +62,8 @@ def test_actual_mcp_refusal_is_actionable_and_has_no_effects(wire, case, field):
     before = snapshot(db)
     result = call(args)
     print(json.dumps({"case":case,"raw_envelope":result}))
+    schema = json.loads((Path(__file__).parents[3] / "contracts/director_messaging/v2/schema.json").read_text())
+    Draft202012Validator({"$ref": "#/$defs/error", "$defs": schema["$defs"]}).validate(result)
     assert result["code"] == "invalid_request"
     assert field in result["detail"]["message"]
     assert len(result["detail"]["message"]) <= 1000

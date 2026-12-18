@@ -2301,7 +2301,7 @@ class TestC2ReviewFixes:
         assert _project_rows(service) == {"intake": [], "pins": []}
         assert _quarantine_child_dirs(tmp_path) == []
 
-    def test_corrupt_packed_blob_repair_redelivery_refuses(
+    def test_corrupt_packed_blob_repair_redelivery_replaces_corrupt_pack(
             self, service, tmp_path):
         repo = tmp_path / "corrupt-src"
         repo.mkdir()
@@ -2347,8 +2347,12 @@ class TestC2ReviewFixes:
         refs_before = _git(project_repo, "for-each-ref").stdout
         assert custody_before["closure_sha256"] == original["closure_sha256"]
         assert custody_before["tree_sha"] == tree
-        with pytest.raises(StateConflict):
-            _deliver(service, "project-a", commit, bundle)
+        repaired = _deliver(service, "project-a", commit, bundle)
+        assert repaired["kind"] == "repair"
+        assert repaired["pack_replaced"] is True
+        assert repaired["repaired_object_count"] >= 1
+        assert repaired["closure_sha256"] == original["closure_sha256"]
+        assert not corrupted.exists()
         with service.store.transaction() as conn:
             present_rows = [dict(r) for r in conn.execute(
                 "SELECT * FROM state_git_custody WHERE project_id='project-a' "
@@ -2356,18 +2360,24 @@ class TestC2ReviewFixes:
             artifact_rows = [dict(r) for r in conn.execute(
                 "SELECT * FROM state_git_artifacts WHERE commit_sha=?",
                 (commit,))]
-            failed_rows = [dict(r) for r in conn.execute(
+            intake_rows = [dict(r) for r in conn.execute(
                 "SELECT * FROM state_git_custody_intake WHERE commit_sha=?",
                 (commit,))]
         assert present_rows == [custody_before]
         assert artifact_rows == [artifact_before]
-        assert failed_rows and all(r["state"] == "abandoned" for r in failed_rows)
+        assert intake_rows == []
         assert custody.ref_value(project_repo, custody.custody_ref(commit)) == commit
         assert _git(project_repo, "for-each-ref").stdout == refs_before
-        intake.sweep_intakes(service.store, project_id="project-a")
+        assert _git(project_repo, "fsck", "--strict", "--no-reflogs",
+                    check=False).returncode == 0
+        raw_blob = subprocess.run(
+            ["git", "-C", str(project_repo), "cat-file", "blob", blob_oid],
+            capture_output=True, env=_git_env()).stdout
+        assert hashlib.sha1(
+            b"blob " + str(len(raw_blob)).encode() + b"\0" + raw_blob).hexdigest() == blob_oid
+        assert custody.closure_digest(project_repo, commit) == original["closure_sha256"]
         assert _project_rows(service) == {"intake": [], "pins": []}
         assert _quarantine_child_dirs(tmp_path) == []
-        assert custody.ref_value(project_repo, custody.custody_ref(commit)) == commit
 
     def test_migrated_artifact_historical_bundle_digest_preserved(
             self, service, tmp_path):

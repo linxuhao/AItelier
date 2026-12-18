@@ -579,7 +579,7 @@ def test_custody_project_refuses_foreign_and_random_before_git_or_request(
         assert raw.execute("SELECT * FROM run_isolation_requests").fetchall() == []
 
 
-def test_legacy_old_artifact_row_still_materializes(service, tmp_path):
+def test_legacy_old_artifact_row_still_materializes(service, tmp_path, monkeypatch):
     producer = _init_repo(tmp_path / "old-producer")
     commit = _git(producer, "rev-parse", "HEAD").stdout.strip()
     tree = _tree(producer, commit)
@@ -595,10 +595,14 @@ def test_legacy_old_artifact_row_still_materializes(service, tmp_path):
     service.bind_source("project-a", str(_init_repo(tmp_path / "old-source-a")))
     started = service.start_external_attempt(
         "project-a", "review", 1, "harness", "old-candidate", "old-candidate")
+    # Produce the old-format row through the flag-off path, then re-enable
+    # platform custody: a legacy row must stay materializable by readers.
+    monkeypatch.setenv(custody.FEATURE_ENV, "0")
     service.report_external_attempt(
         started["attempt_id"], "obs-old", 0, started["context_hash"], "candidate",
         str(report), hashlib.sha256(body).hexdigest(), True, commit, "git-sha1")
-    # No new custody row exists; the old artifact row materializes as before.
+    monkeypatch.setenv(custody.FEATURE_ENV, "1")
+    # No platform custody row exists; the old artifact row materializes as before.
     assert _custody_row(service, "project-a", commit) is None
     destination = _init_repo(tmp_path / "legacy-dest")
     service.bind_source("project-b", str(destination))

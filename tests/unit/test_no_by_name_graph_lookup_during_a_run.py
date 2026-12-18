@@ -23,7 +23,7 @@ import ast
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
-_SCAN = ("core", "api", "web_api", "aitelier")
+_SCAN = ("core", "api", "aitelier")
 _MARKER = "by-name-ok:"
 
 

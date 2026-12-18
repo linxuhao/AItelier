@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 import json
 
 import jsonschema
@@ -45,27 +46,16 @@ def test_v1_vectors_with_only_version_expectations_changed_pass_v2_fake():
 
 
 def test_v1_vector_scenarios_are_preserved_before_v2_delta_vectors():
-    v1 = json.loads((ROOT / "contracts" / "director_messaging" / "v1" /
-                     "vectors.json").read_text(encoding="utf-8"))
+    # Pinned values derived from v1's vectors.json at d170a0eed with only the
+    # wire/conformance version strings and the two `detail.message`
+    # explanations ("bad-mode", "bad-first") changed: v2 keeps those five
+    # scenarios verbatim, then adds exactly one delta scenario.
     v2 = load_vectors()
-    transformed = json.loads(json.dumps(v1).replace(
-        "aitelier.director-messaging.conformance.v1",
-        "aitelier.director-messaging.conformance.v2").replace(
-        "aitelier.director-messaging.v1", "aitelier.director-messaging.v2"))
-    # Only these two human explanations evolved; the literal requests, closed
-    # error codes, outcomes and every other v1 scenario remain identical.
-    explanations = {
-        "bad-mode": "target_project_id / broadcast / reply_to_delivery_id: choose exactly one destination; replies omit target_project_id",
-        "bad-first": "subject: must contain 1 to 200 characters after NFC normalization",
-    }
-    for scenario in transformed["scenarios"]:
-        for step in scenario["steps"]:
-            key = step["arguments"].get("request_key")
-            if key in explanations:
-                step["expect"]["detail"]["message"] = explanations[key]
-    assert v2["project_ids"] == transformed["project_ids"]
-    assert v2["scenarios"][:len(transformed["scenarios"])] == transformed["scenarios"]
-    assert len(v2["scenarios"]) == len(transformed["scenarios"]) + 1
+    assert v2["project_ids"] == ["alpha", "beta", "gamma"]
+    assert len(v2["scenarios"]) == 6
+    preserved = json.dumps(v2["scenarios"][:-1], sort_keys=True, separators=(",", ":"))
+    assert hashlib.sha256(preserved.encode()).hexdigest() == (
+        "174864a010117d06dc168982930ee8cabefd43c63f9310ff00196b0e37955e5c")
 
 
 def test_v2_schema_is_closed_and_declares_delta_fields():

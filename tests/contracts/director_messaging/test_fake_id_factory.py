@@ -2,7 +2,7 @@ from uuid import uuid1, uuid4
 
 import pytest
 
-from contracts.director_messaging.v1.fake import InMemoryDirectorMessaging
+from contracts.director_messaging.v2.fake import InMemoryDirectorMessaging
 
 
 @pytest.mark.parametrize("invalid_id", [

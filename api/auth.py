@@ -1,7 +1,6 @@
 # api/auth.py
 # Shared auth primitives: CurrentUser model and default optional dependency.
 # CLI mode: get_optional_user() returns None.
-# Web mode: web_api/main.py overrides with get_current_user() (Cloudflare Access).
 
 from pydantic import BaseModel
 
@@ -15,8 +14,7 @@ class CurrentUser(BaseModel):
 
 
 def get_optional_user() -> CurrentUser | None:
-    """CLI default: no authenticated user. Returns None.
-    Overridden by web_api/main.py with Cloudflare Access auth."""
+    """CLI default: no authenticated user. Returns None."""
     return None
 
 
@@ -29,8 +27,7 @@ def creator_email(request) -> str | None:
 
     Attribution ONLY: this does not gate reads/writes. Access control stays with
     the write-gate; owner_filter / get_optional_user are unchanged, so reads
-    remain open and existing 'cli@local' projects stay visible. In web_api the
-    caller already has a real ``user`` and never reaches this."""
+    remain open and existing 'cli@local' projects stay visible."""
     try:
         from core import cf_access
         return cf_access.email_from_request_headers(request.headers, request.cookies)

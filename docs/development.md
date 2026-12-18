@@ -8,7 +8,7 @@ As a codebase, AItelier is a **host application** on top of the SkillFlow framew
 - **Templates** (`templates/`) — per-step LLM system prompts
 - **Tools** (`aitelier/tools/`) — AItelier custom tools + SkillFlow native tools
 - **Core** (`core/`) — agents, scheduler, AI router, DB, workspace
-- **API** (`api/`, `web_api/`) — the CLI backend, plus an early multi-tenant Web backend. Includes admin endpoints (`/api/admin/`) for user tracking with per-user delete, writer-only access via Cloudflare Access, and the MCP endpoint (`api/mcp_router.py`, served at `/mcp`) that exposes the pipeline surface to external agents.
+- **API** (`api/`) — the CLI backend. Includes admin endpoints (`/api/admin/`) for user tracking with per-user delete, writer-only access via Cloudflare Access, and the MCP endpoint (`api/mcp_router.py`, served at `/mcp`) that exposes the pipeline surface to external agents.
 - **Web** (`web/`) — Svelte 5 + Vite SPA, compiled to `web/dist/` and served by FastAPI
 - **CLI** (`cli/`) — Rich TUI dashboard
 

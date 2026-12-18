@@ -159,6 +159,59 @@ class TestProjectAPI:
         assert resp.status_code == 400
 
 
+    def test_create_project_existing_nonexistent_path_400(self, client: TestClient):
+        """repo_type='existing' with a path that does not exist should return 400."""
+        resp = client.post("/api/projects", json={
+            "project_id": "bad_path_proj",
+            "repo_type": "existing",
+            "repo_path": "/nonexistent/path/xyz",
+        })
+        assert resp.status_code == 400
+        assert "does not exist" in resp.json()["detail"]
+
+    def test_patch_project_updates_name(self, client: TestClient):
+        client.post("/api/projects", json={"project_id": "patch_proj"})
+        resp = client.patch("/api/projects/patch_proj", params={"name": "Updated Name"})
+        assert resp.status_code == 200
+        assert resp.json()["name"] == "Updated Name"
+
+    def test_patch_project_not_found(self, client: TestClient):
+        resp = client.patch("/api/projects/nonexistent", params={"name": "x"})
+        assert resp.status_code == 404
+
+    def test_delete_project_cascade_false_keeps_tasks(self, client: TestClient):
+        client.post("/api/projects", json={"project_id": "del_nc_proj"})
+        task_id = client.post("/api/tasks", json={
+            "project_id": "del_nc_proj", "prompt": "keep me"}).json()["id"]
+        resp = client.delete("/api/projects/del_nc_proj", params={"cascade": "false"})
+        assert resp.status_code == 200
+        assert client.get("/api/projects/del_nc_proj").status_code == 404
+        assert client.get(f"/api/tasks/{task_id}").status_code == 200
+
+    def test_delete_project_cascade_true_removes_tasks(self, client: TestClient):
+        client.post("/api/projects", json={"project_id": "del_c_proj"})
+        task_id = client.post("/api/tasks", json={
+            "project_id": "del_c_proj", "prompt": "drop me"}).json()["id"]
+        resp = client.delete("/api/projects/del_c_proj", params={"cascade": "true"})
+        assert resp.status_code == 200
+        assert client.get("/api/projects/del_c_proj").status_code == 404
+        assert client.get(f"/api/tasks/{task_id}").status_code == 404
+
+    def test_list_project_tasks(self, client: TestClient):
+        """Only that project's tasks are listed."""
+        client.post("/api/projects", json={"project_id": "pt_proj"})
+        client.post("/api/projects", json={"project_id": "pt_other"})
+        client.post("/api/tasks", json={"project_id": "pt_proj", "prompt": "task1"})
+        client.post("/api/tasks", json={"project_id": "pt_other", "prompt": "other"})
+        resp = client.get("/api/projects/pt_proj/tasks")
+        assert resp.status_code == 200
+        assert len(resp.json()) == 1
+        assert resp.json()[0]["prompt"] == "task1"
+
+    def test_list_project_tasks_not_found(self, client: TestClient):
+        resp = client.get("/api/projects/nonexistent/tasks")
+        assert resp.status_code == 404
+
 class TestWorkspaceFilePaging:
     """workspace_file endpoint: line paging replaces silent 50000-char cut."""
 

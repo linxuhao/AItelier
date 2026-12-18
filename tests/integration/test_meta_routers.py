@@ -159,6 +159,17 @@ def test_meta_force_empty_history(mock_gw_cls, client: TestClient):
     assert resp.json()["status"] == "complete"
 
 
+def test_detect_intent(client: TestClient):
+    with patch("api.meta_routers.detect_intent", return_value={
+        "intent": "new_project", "reasoning": "User wants to build something new"
+    }):
+        resp = client.post("/api/meta/detect-intent", json={"prompt": "Build me a todo app"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["intent"] == "new_project"
+    assert data["reasoning"] is not None
+
+
 # ── Task meta tests ──
 
 def _task_spec_complete(desc="Test task"):
@@ -311,3 +322,20 @@ def test_approve_refuses_whitespace_only_feedback_as_empty(client: TestClient, m
     assert resp.status_code == 200, resp.text
     sf.approve_checkpoint.assert_called_once_with(
         "run-1", expected_checkpoint=None, decision_id="")
+
+
+def test_task_meta_force(client: TestClient):
+    _ensure_project(client)
+    task_id = client.post("/api/tasks", json={"project_id": "test-proj", "prompt": "test"}).json()["id"]
+    with patch("api.meta_routers.TaskMetaConversationAgent") as MockAgent:
+        MockAgent.return_value.force_brief.return_value = {
+            "status": "complete",
+            "message": "Here's the forced spec.",
+            "task_spec": {"description": "Forced spec"},
+        }
+        resp = client.post("/api/meta/task/force", json={"task_id": task_id, "history": []})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "complete"
+    assert data["task_id"] == task_id
+    assert data["interaction"]["phase"] == "task_meta"

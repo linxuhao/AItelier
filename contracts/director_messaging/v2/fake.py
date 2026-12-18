@@ -9,7 +9,6 @@ import unicodedata
 from uuid import UUID, uuid4
 
 from core.state_driver_notes import _redact
-from contracts.director_messaging.v1.fake import DirectorMessageError as _V1Error
 
 
 SCHEMA_ID = "aitelier.director-messaging.v2"
@@ -26,14 +25,21 @@ ERROR_CODES = frozenset({
 })
 
 
-class DirectorMessageError(_V1Error):
-    """The v1 error vocabulary with the v2 closed wire envelope."""
+class DirectorMessageError(Exception):
+    """The closed error vocabulary with the v2 closed wire envelope."""
 
     def __init__(self, code: str, *, message=None):
+        if code not in ERROR_CODES:
+            raise ValueError(f"unknown director message error code: {code}")
+        self.code = code
+        self.envelope = {
+            "schema": SCHEMA_ID, "code": code, "detail": {"message": code}}
         super().__init__(code)
-        self.envelope["schema"] = SCHEMA_ID
         if message is not None:
             self.envelope["detail"]["message"] = message[:1000]
+
+    def as_dict(self):
+        return deepcopy(self.envelope)
 
 __all__ = [
     "ACTIONS", "DirectorMessageError", "ERROR_CODES", "InMemoryDirectorMessaging",

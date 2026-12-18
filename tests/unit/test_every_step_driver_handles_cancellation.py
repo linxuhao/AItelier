@@ -24,7 +24,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 # `core/scheduler.py` — which was leaking claims at the time — simply was not
 # among them, so a test named "every step driver" passed while one driver was
 # unfixed. A fixed list can only ever check the drivers someone remembered.
-_SCAN_DIRS = ("core", "api", "web_api", "aitelier")
+_SCAN_DIRS = ("core", "api", "aitelier")
 
 
 def _sources() -> list[Path]:

@@ -143,7 +143,6 @@ is re-read within a process that keeps running. (The message of `7873a4bb99` gro
 │                            # game harness (godot/unity _compile/_playtest); restage, repo_delete, …
 ├── core/                    # Business logic (agents, scheduler, AI router, DB, workspace)
 ├── api/                     # CLI backend (FastAPI, localhost-only)
-├── web_api/                 # Web GUI backend (multi-tenant, Cloudflare Access)
 ├── cli/                     # Typer CLI with Rich TUI dashboard
 └── models/                  # Pydantic V2 data schemas
 ```
@@ -212,9 +211,6 @@ uvicorn api.main:app --host 127.0.0.1 --port 4444
 #   Dashboard:    http://localhost:4444/
 #   Chat:         http://localhost:4444/#/chat
 #   Project view: http://localhost:4444/#/projects/<project_id>
-
-# Start both Web API (multi-tenant, for real web deployment) and CLI API
-AITELIER_MODE=demo uvicorn web_api.main:app --host 127.0.0.1 --port 8888
 ```
 
 **Architecture:**

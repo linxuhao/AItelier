@@ -21,13 +21,14 @@ incremental materializer:
 * ``project_bases`` returns the requesting project's newest present custody
   commits for the project-scoped ``bundle_bases`` State read.
 
-Commits with no same-project ``state_git_custody`` row (unknown commits and
-commits with a custody row only in another project alike) return ``None`` from
-``materialize_project_base`` so the caller keeps today's bound source-repository
-rev-parse validation and old-store behavior, identical for foreign and random
-absent 40-hex commits.  Legacy artifact rows owned by an attempt keep the
-old-store path.  The feature flag stays default-off: this reader never creates a
-custody root or repository.
+Commits with no same-project ``state_git_custody`` row and no locally owned
+legacy artifact (unknown commits and commits with a custody row only in another
+project alike) return ``None`` from ``materialize_project_base`` so the caller
+keeps today's bound source-repository rev-parse validation and old-store
+behavior, identical for foreign and random absent 40-hex commits.  A legacy
+artifact owned by an attempt in the requesting project keeps the old-store path
+even when another project has a custody row for the same commit.  The feature
+flag stays default-off: this reader never creates a custody root or repository.
 """
 from __future__ import annotations
 
@@ -367,22 +368,26 @@ def resolve_base_plan(store, project_id: str, commit_sha: str) -> dict:
       * ``{"kind": "platform", "row": ..., "platform_repo": Path}`` - a present
         same-project custody row; the project's platform repository is
         authoritative and may be materialized.
-      * ``{"kind": "legacy", ...}`` - no custody row anywhere and a genuine
-        legacy artifact row owned by an attempt (or an owning attempt whose
-        artifact row is missing, preserving today's "needs re-attestation"
-        refusal); the caller keeps the legacy materialize path.
+      * ``{"kind": "legacy", ...}`` - no same-project custody row and a genuine
+        legacy artifact: an attempt in the requesting project owns it (with or
+        without an artifact row, preserving today's "needs re-attestation"
+        refusal when the row is missing), or with no custody row anywhere any
+        attempt owns it (existing global legacy behavior).  Another project's
+        custody row for the same commit does not hide a locally owned legacy
+        artifact; the caller keeps the legacy materialize path.
       * ``{"kind": "legacy_unknown", ...}`` - a commit with no same-project
-        custody row and no eligible artifact: either no custody row at all
-        (unknown) or a custody row only in another project (foreign).  Both
-        fall back to the caller's bound source-repository rev-parse validation
-        (or no source check in candidate_only), exactly as in a no-custody
-        project, so foreign and random absent 40-hex commits are
-        indistinguishable.
+        custody row and no locally owned legacy artifact: no custody row at all
+        (unknown), a custody row only in another project (foreign), or a
+        foreign/other-project owning attempt.  These fall back to the caller's
+        bound source-repository rev-parse validation (or no source check in
+        candidate_only), exactly as in a no-custody project, so foreign and
+        random absent 40-hex commits are indistinguishable.
 
     Raises the released refusal for a released same-project row, a malformed
     refusal for a malformed same-project row, and the uniform missing refusal
-    for an unassigned legacy artifact (artifact row with no owning attempt and
-    no custody row).  No Git command, ref change or request write happens here.
+    for an unassigned legacy artifact with no custody row anywhere (artifact
+    row with no owning attempt).  No Git command, ref change or request write
+    happens here.
     """
     commit_sha = _commit_sha(commit_sha, "base commit")
     if not isinstance(project_id, str) or not project_id:
@@ -399,9 +404,16 @@ def resolve_base_plan(store, project_id: str, commit_sha: str) -> dict:
             return {"kind": "platform", "row": row,
                     "platform_repo": _platform_repo_path(conn, project_id, commit_sha)}
         if _commit_has_any_custody_row(conn, commit_sha):
-            # A foreign custody row (only in another project) must be
-            # indistinguishable from a random absent 40-hex commit: both take
-            # the legacy fallback and the caller's bound source validation.
+            # A foreign-only custody row must be indistinguishable from a random
+            # absent 40-hex commit: only an attempt in the requesting project
+            # owns a legacy artifact locally; an owning attempt in the foreign
+            # project (e.g. a candidate delivered there) never makes the foreign
+            # custody commit locally owned.
+            owned_locally = conn.execute(
+                "SELECT 1 FROM state_attempts WHERE artifact_ref=? AND project_id=? LIMIT 1",
+                (commit_sha, project_id)).fetchone() is not None
+            if owned_locally:
+                return {"kind": "legacy"}
             return {"kind": "legacy_unknown"}
         artifact = conn.execute(
             "SELECT commit_sha, tree_sha, bundle_sha256, retained_ref "
@@ -463,11 +475,13 @@ def materialize_project_base(store, project_id: str, commit_sha: str, destinatio
 
     Returns ``None`` whenever there is no present same-project custody row to
     materialize: a released same-project row is refused as released and an
-    unassigned legacy artifact is refused uniformly; a commit with no
-    same-project custody row (unknown, foreign-project custody row, owned legacy
-    artifact) keeps the legacy path so the caller runs bound source-repository
-    rev-parse validation (or old-store materialization) exactly as in a
-    no-custody project.  Foreign and random absent 40-hex commits therefore stay
+    unassigned legacy artifact with no custody row anywhere is refused
+    uniformly.  A commit with no same-project custody row and no locally owned
+    legacy artifact (unknown or foreign-project custody row/attempt) keeps the
+    legacy path so the caller runs bound source-repository rev-parse validation
+    (or old-store materialization) exactly as in a no-custody project, while a
+    locally owned legacy artifact keeps the old-store path even when a foreign
+    custody row exists.  Foreign and random absent 40-hex commits therefore stay
     indistinguishable.
     """
     plan = resolve_base_plan(store, project_id, commit_sha)

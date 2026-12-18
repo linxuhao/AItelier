@@ -273,6 +273,32 @@ def _ensure_run_isolation_tables(service):
             "base_sha TEXT, note TEXT)")
 
 
+def _legacy_owned_artifact(service, tmp_path, monkeypatch, project_id, node_key, *,
+                           attempt_id):
+    """Create a genuine old-format artifact row owned by an external attempt."""
+    producer = _init_repo(tmp_path / f"{attempt_id}-producer")
+    commit = _git(producer, "rev-parse", "HEAD").stdout.strip()
+    tree = _tree(producer, commit)
+    bundle_path = tmp_path / f"{attempt_id}.bundle"
+    _git(producer, "bundle", "create", str(bundle_path), "HEAD")
+    body = json.dumps({
+        "status": "candidate", "settled": True, "usable": True, "artifact": commit,
+        "git_bundle": {"path": str(bundle_path),
+                       "sha256": hashlib.sha256(bundle_path.read_bytes()).hexdigest()},
+    }).encode()
+    report = tmp_path / f"{attempt_id}-report.json"
+    report.write_bytes(body)
+    started = service.start_external_attempt(
+        project_id, node_key, 1, "harness", attempt_id, attempt_id)
+    monkeypatch.setenv(custody.FEATURE_ENV, "0")
+    service.report_external_attempt(
+        started["attempt_id"], "obs-" + attempt_id, 0, started["context_hash"],
+        "candidate", str(report), hashlib.sha256(body).hexdigest(), True, commit,
+        "git-sha1")
+    monkeypatch.setenv(custody.FEATURE_ENV, "1")
+    return commit, tree, producer
+
+
 def _record_git_commands(monkeypatch):
     recorded = []
     original = subprocess.run
@@ -742,6 +768,207 @@ def test_orphan_legacy_artifact_with_no_owner_is_not_materializable(service, tmp
     assert _git(destination, "for-each-ref").stdout == before
     with service.store.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM state_attempts").fetchone()[0] == 0
+
+
+def test_foreign_custody_candidate_is_indistinguishable_from_random(
+        service, tmp_path, monkeypatch):
+    """Reviewer probe (c3/test_q5_foreign_owned.py): project-c delivers a
+    custody candidate via the writer, creating a present project-c row and an
+    owning attempt there.  project-a asking for that commit must get the same
+    plan and bound-source refusal as a random absent 40-hex commit."""
+    from core.state_git_custody_reads import materialize_project_base, resolve_base_plan
+    producer = _init_repo(tmp_path / "c-producer")
+    commit = _git(producer, "rev-parse", "HEAD").stdout.strip()
+    bundle = tmp_path / "c.bundle"
+    _git(producer, "bundle", "create", str(bundle), "HEAD")
+    body = json.dumps({
+        "status": "candidate", "settled": True, "usable": True, "artifact": commit,
+        "git_bundle": {"path": str(bundle),
+                       "sha256": hashlib.sha256(bundle.read_bytes()).hexdigest()},
+    }).encode()
+    report = tmp_path / "c-report.json"
+    report.write_bytes(body)
+    monkeypatch.setenv(custody.FEATURE_ENV, "1")
+    started = service.start_external_attempt(
+        "project-c", "review", 1, "harness", "c-att", "c-att")
+    service.report_external_attempt(
+        started["attempt_id"], "obs-c", 0, started["context_hash"], "candidate",
+        str(report), hashlib.sha256(body).hexdigest(), True, commit, "git-sha1")
+    custody_row = _custody_row(service, "project-c", commit)
+    assert custody_row is not None and custody_row["state"] == "present"
+    foreign_digests = {custody_row["bundle_sha256"], custody_row["closure_sha256"]}
+    with service.store.transaction() as conn:
+        owning = conn.execute(
+            "SELECT project_id FROM state_attempts WHERE artifact_ref=?",
+            (commit,)).fetchall()
+    assert {row["project_id"] for row in owning} == {"project-c"}
+
+    destination = _init_repo(tmp_path / "a-source", name="a.txt")
+    service.bind_source("project-a", str(destination))
+    _ensure_run_isolation_tables(service)
+    random_sha = "f" * 40
+    plans = {
+        commit: resolve_base_plan(service.store, "project-a", commit),
+        random_sha: resolve_base_plan(service.store, "project-a", random_sha),
+    }
+    assert plans[commit] == plans[random_sha] == {"kind": "legacy_unknown"}
+    assert materialize_project_base(
+        service.store, "project-a", commit, str(destination)) is None
+    assert materialize_project_base(
+        service.store, "project-a", random_sha, str(destination)) is None
+    for digest in foreign_digests:
+        assert digest not in json.dumps(plans, default=str)
+
+    refs_before = _git(destination, "for-each-ref").stdout
+    commands = _record_git_commands(monkeypatch)
+    messages = {}
+    for node_key, sha in (("review2", commit), ("review3", random_sha)):
+        commands.clear()
+        with pytest.raises(StateConflict) as raised:
+            service.start_external_attempt(
+                "project-a", node_key, 1, "harness", "a-" + node_key,
+                "a-" + node_key, base_sha=sha)
+        raw = str(raised.value)
+        assert raw == f"expected Git artifact {sha}; actual None"
+        for digest in foreign_digests:
+            assert digest not in raw
+        assert any("rev-parse" in argv and "--verify" in argv
+                   and sha + "^{commit}" in argv for argv, _ in commands)
+        messages[sha] = raw.replace(sha, "<sha>")
+    assert messages[commit] == messages[random_sha] == (
+        "expected Git artifact <sha>; actual None")
+    assert _git(destination, "for-each-ref").stdout == refs_before
+    with service.store.transaction() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM state_attempts WHERE project_id='project-a'"
+        ).fetchone()[0] == 0
+
+
+def test_local_owned_legacy_resolves_despite_foreign_custody_row(
+        service, tmp_path, monkeypatch):
+    from core.state_git_custody_reads import materialize_project_base, resolve_base_plan
+    destination = _init_repo(tmp_path / "legacy-owner-destination")
+    service.bind_source("project-a", str(destination))
+    commit, tree, _producer = _legacy_owned_artifact(
+        service, tmp_path, monkeypatch, "project-a", "review",
+        attempt_id="foreign-legacy-owner")
+    assert _custody_row(service, "project-a", commit) is None
+    with service.store.transaction() as conn:
+        digest = conn.execute(
+            "SELECT bundle_sha256 FROM state_git_artifacts WHERE commit_sha=?",
+            (commit,)).fetchone()["bundle_sha256"]
+    # Another project has a present custody row for the same commit; the
+    # requesting project's locally owned legacy artifact still resolves legacy.
+    _insert_custody(service, "project-c", commit, tree, digest)
+    assert _custody_row(service, "project-c", commit)["state"] == "present"
+    assert resolve_base_plan(service.store, "project-a", commit) == {"kind": "legacy"}
+    assert materialize_project_base(
+        service.store, "project-a", commit, str(destination)) is None
+    attempt = service.start_external_attempt(
+        "project-a", "review2", 1, "harness", "foreign-legacy-base",
+        "foreign-legacy-base", base_sha=commit)
+    assert attempt["status"] == "running"
+    assert _git(destination, "rev-parse",
+                "refs/aitelier/artifacts/" + commit).stdout.strip() == commit
+    assert _tree(destination, commit) == tree
+    assert not custody.project_repo_path("project-c").exists()
+
+
+def test_resolve_base_plan_ownership_scope_and_existing_precedence(
+        service, tmp_path, monkeypatch):
+    from core.state_git_custody_reads import resolve_base_plan
+    # A same-project released custody row still refuses as released even when
+    # a legacy artifact row is locally owned.
+    released_commit = "6" * 40
+    released_tree = "7" * 40
+    released_digest = "8" * 64
+    _external_attempt(service, "project-a", "review", commit=released_commit)
+    _insert_artifact(service, released_commit, released_tree, released_digest)
+    _insert_custody(service, "project-a", released_commit, released_tree,
+                    released_digest, state="released", released_at=NOW)
+    with pytest.raises(StateConflict) as released_refusal:
+        resolve_base_plan(service.store, "project-a", released_commit)
+    assert released_commit in str(released_refusal.value)
+    assert "released" in str(released_refusal.value).lower()
+
+    # A malformed same-project custody row keeps its malformed refusal.
+    malformed_commit = "5" * 40
+    with sqlite3.connect(service.db.db_path) as raw:
+        raw.execute("PRAGMA ignore_check_constraints=ON")
+        raw.execute(
+            "INSERT INTO state_git_custody(project_id,commit_sha,tree_sha,bundle_sha256,"
+            "closure_sha256,intake_kind,base_commit_sha,ref_name,state,created_at,released_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            ("project-a", malformed_commit, "4" * 40, "3" * 64, "3" * 64,
+             "bootstrap", None, custody.custody_ref(malformed_commit),
+             "unknown", NOW, None))
+    with pytest.raises(StateConflict) as malformed_refusal:
+        resolve_base_plan(service.store, "project-a", malformed_commit)
+    assert "malformed" in str(malformed_refusal.value)
+
+    # A foreign-only custody row with no local owning attempt stays
+    # indistinguishable from a random absent 40-hex commit.
+    foreign_commit = "9" * 40
+    _insert_custody(service, "project-c", foreign_commit, "a" * 40, "b" * 64)
+    assert resolve_base_plan(service.store, "project-a", foreign_commit) == {
+        "kind": "legacy_unknown"}
+    assert resolve_base_plan(service.store, "project-a", "f" * 40) == {
+        "kind": "legacy_unknown"}
+
+    # An unowned legacy artifact with no custody row anywhere keeps the
+    # uniform missing refusal.
+    unowned_commit = "1" * 40
+    _insert_artifact(service, unowned_commit, "2" * 40, "3" * 64)
+    with pytest.raises(StateConflict) as unowned_refusal:
+        resolve_base_plan(service.store, "project-a", unowned_commit)
+    assert str(unowned_refusal.value) == (
+        f"expected Git artifact {unowned_commit}; actual None")
+
+    # An unowned legacy artifact alongside a foreign custody row keeps the
+    # existing foreign fallback rather than the missing refusal.
+    unowned_foreign = "b" * 40
+    _insert_artifact(service, unowned_foreign, "c" * 40, "d" * 64)
+    _insert_custody(service, "project-c", unowned_foreign, "c" * 40, "d" * 64)
+    assert resolve_base_plan(service.store, "project-a", unowned_foreign) == {
+        "kind": "legacy_unknown"}
+
+    # A legacy artifact owned only by another project's attempt is not locally
+    # owned: once a foreign custody row exists the ownership check is scoped to
+    # the requesting project, not global.
+    foreign_owned_commit, foreign_tree, _producer = _legacy_owned_artifact(
+        service, tmp_path, monkeypatch, "project-c", "review2",
+        attempt_id="foreign-owned-legacy")
+    with service.store.transaction() as conn:
+        foreign_owned_digest = conn.execute(
+            "SELECT bundle_sha256 FROM state_git_artifacts WHERE commit_sha=?",
+            (foreign_owned_commit,)).fetchone()["bundle_sha256"]
+        assert {row["project_id"] for row in conn.execute(
+            "SELECT project_id FROM state_attempts WHERE artifact_ref=?",
+            (foreign_owned_commit,)).fetchall()} == {"project-c"}
+    # No custody row anywhere: existing global ownership behavior is unchanged.
+    assert resolve_base_plan(service.store, "project-a", foreign_owned_commit) == {
+        "kind": "legacy"}
+    _insert_custody(service, "project-c", foreign_owned_commit, foreign_tree,
+                    foreign_owned_digest)
+    assert resolve_base_plan(service.store, "project-a", foreign_owned_commit) == {
+        "kind": "legacy_unknown"}
+
+    # An owned attempt whose artifact row is missing still resolves as legacy in
+    # the requesting project, with or without a foreign custody row.
+    owned_missing = "4" * 40
+    _external_attempt(service, "project-a", "review2", commit=owned_missing)
+    assert resolve_base_plan(service.store, "project-a", owned_missing) == {
+        "kind": "legacy"}
+    _insert_custody(service, "project-c", owned_missing, "e" * 40, "f" * 64)
+    assert resolve_base_plan(service.store, "project-a", owned_missing) == {
+        "kind": "legacy"}
+
+    # With NO custody row anywhere, an attempt-only owner in another project
+    # keeps main's existing global owned check (resolves legacy for any caller).
+    global_owned = "c" * 40
+    _external_attempt(service, "project-c", "review3", commit=global_owned)
+    assert resolve_base_plan(service.store, "project-a", global_owned) == {
+        "kind": "legacy"}
 
 
 # ------------------------------------------------------- b2 get_attempt ledger

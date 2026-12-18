@@ -45,7 +45,7 @@ from core import state_git_custody_intake as intake
 from core import state_git_custody_writer as writer
 from core import state_git_artifacts as artifacts
 from core.state_database import StateDatabase
-from core.state_graph import StateConflict, now
+from core.state_graph import StateConflict, StateGraphError, now
 from core.state_service import StateService
 
 MIB = 1024 * 1024
@@ -1359,6 +1359,48 @@ def test_released_commit_precedence_over_unusable_report(
                         (attempt["attempt_id"],))[0]
     assert attempt_row["status"] == "running"
     assert attempt_row["observation_version"] == 0
+
+
+@pytest.mark.parametrize("artifact", [["x"], {"a": 1}], ids=["list", "dict"])
+def test_nonscalar_artifact_refuses_shape_without_release_query_or_side_effects(
+        flag_on, tmp_path, artifact):
+    service = _service(flag_on)
+    attempt = _start(service)
+    report_path = tmp_path / "nonscalar-report.json"
+    report_body = json.dumps({
+        "attempt": attempt["attempt_id"], "status": "candidate",
+        "settled": True, "usable": True, "artifact": "a" * 40,
+    }, sort_keys=True).encode()
+    report_path.write_bytes(report_body)
+    report_sha = hashlib.sha256(report_body).hexdigest()
+    report_store = datadir.state_report_store_dir()
+    report_before = _tree_snapshot(report_store)
+    tables = ("state_git_custody", "state_git_artifacts",
+              "state_git_bundle_store", "state_git_custody_intake",
+              "state_git_custody_pins", "state_external_observations",
+              "state_external_report_blobs", "state_events")
+    db_before = {table: _rows(service, table) for table in tables}
+    attempt_before = _rows(service, "state_attempts", "attempt_id=?",
+                           (attempt["attempt_id"],))
+    with pytest.raises(StateGraphError) as raised:
+        service.report_external_attempt(
+            attempt["attempt_id"], "done", 0, attempt["context_hash"],
+            "candidate", str(report_path), report_sha, True, artifact,
+            "git-sha1")
+    assert type(raised.value) is StateGraphError
+    assert str(raised.value) == (
+        "candidate requires an exact artifact digest and explicit git-sha1 or sha256 kind")
+    assert _tree_snapshot(report_store) == report_before
+    assert not (flag_on / custody.ROOT_DIRNAME).exists()
+    assert _quarantine_child_dirs() == []
+    for table in tables:
+        assert _rows(service, table) == db_before[table]
+    attempt_after = _rows(service, "state_attempts", "attempt_id=?",
+                          (attempt["attempt_id"],))
+    assert attempt_after == attempt_before
+    assert attempt_after[0]["status"] == "running"
+    assert attempt_after[0]["observation_version"] == 0
+    assert report_path.read_bytes() == report_body
 
 
 def test_second_candidate_on_completed_candidate_refuses_preflight_without_side_effects(

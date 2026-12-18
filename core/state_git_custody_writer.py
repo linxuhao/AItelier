@@ -79,7 +79,13 @@ def _present_base(conn, project_id: str, raw_base) -> bool:
 
 
 def check_release_precondition(conn, *, project_id: str, commit_sha: str) -> None:
-    """Refuse a released candidate commit using only State custody rows."""
+    """Refuse a released candidate commit using only State custody rows.
+
+    A non-string commit digest is not a bindable SQLite value; the caller's
+    artifact shape validation raises the typed refusal for it instead.
+    """
+    if not isinstance(commit_sha, str):
+        return
     if intake._commit_released(conn, project_id, commit_sha):
         raise StateConflict(intake._released_message(commit_sha))
 

@@ -45,7 +45,7 @@ import tempfile
 import threading
 
 from core import closed_git, datadir
-from core.state_graph import StateConflict
+from core.state_graph import StateConflict, now
 
 __all__ = [
     "FEATURE_ENV", "enabled",
@@ -60,10 +60,14 @@ __all__ = [
     "CLOSURE_MANIFEST_PREFIX", "CLOSURE_REF_PREFIX",
     "closure_manifest", "closure_objects", "closure_digest", "closure_ref",
     "parse_closure_ref",
+    "MIGRATION_MARKER_TABLE", "migration_marker",
+    "set_migration_marker", "clear_migration_marker",
 ]
 
 FEATURE_ENV = "AITELIER_STATE_GIT_CUSTODY"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+MIGRATION_MARKER_TABLE = "state_git_custody_migration_marker"
+_MARKER_TEXT_LIMIT = 200
 
 ROOT_DIRNAME = "state-git-custody"
 LOCK_FILENAME = "aitelier.lock"
@@ -114,6 +118,124 @@ def _require_enabled(operation: str) -> None:
         raise StateConflict(
             f"platform Git custody is disabled ({FEATURE_ENV} unset or disabled); "
             f"{operation} refused")
+
+
+# ----------------------------------------------------------- migration marker
+def _marker_text(value, label: str) -> str:
+    if not isinstance(value, str):
+        raise StateConflict(
+            f"migration marker {label} must be a non-empty string of at most "
+            f"{_MARKER_TEXT_LIMIT} characters")
+    text = value.strip()
+    if not text:
+        raise StateConflict(f"migration marker {label} must not be empty")
+    if len(text) > _MARKER_TEXT_LIMIT:
+        raise StateConflict(
+            f"migration marker {label} must be at most {_MARKER_TEXT_LIMIT} characters")
+    return text
+
+
+def _marker_timestamp(value) -> str:
+    if value is None:
+        return now()
+    if not isinstance(value, str) or not value.strip():
+        raise StateConflict("migration marker timestamp must be a non-empty string")
+    return value
+
+
+def _marker_table_present(conn) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (MIGRATION_MARKER_TABLE,)).fetchone() is not None
+
+
+def _marker_table_required() -> None:
+    raise StateConflict(
+        f"{MIGRATION_MARKER_TABLE} is missing; start the server once so State schema "
+        "initialization upgrades the database")
+
+
+def _marker_row(conn):
+    row = conn.execute(
+        f"SELECT active,set_at,set_by,set_reason,cleared_at,cleared_by "
+        f"FROM {MIGRATION_MARKER_TABLE} WHERE marker_id=1").fetchone()
+    if row is None:
+        return None
+    return {
+        "active": bool(row[0]),
+        "set_at": row[1],
+        "set_by": row[2],
+        "set_reason": row[3],
+        "cleared_at": row[4],
+        "cleared_by": row[5],
+    }
+
+
+def migration_marker(conn):
+    """The single migration safety marker row as a plain dict, or None.
+
+    Returns None when the database predates the marker table or no marker row
+    exists; never writes. A row's ``active`` field is the pause switch for
+    old-store release selection.
+    """
+    if not _marker_table_present(conn):
+        return None
+    return _marker_row(conn)
+
+
+def set_migration_marker(conn, *, actor, reason, now=None):
+    """Set (activate) the migration marker idempotently; caller owns commit.
+
+    If a marker row is already active its original ``set_at``/``set_by``/
+    ``set_reason`` audit fields are preserved and ``changed`` is False. Re-
+    setting after a clear records the new set fields and clears the cleared
+    fields. Raises StateConflict for invalid text or a missing marker table.
+    """
+    actor = _marker_text(actor, "actor")
+    reason = _marker_text(reason, "reason")
+    set_at = _marker_timestamp(now)
+    if not _marker_table_present(conn):
+        _marker_table_required()
+    existing = _marker_row(conn)
+    if existing is None:
+        conn.execute(
+            f"INSERT INTO {MIGRATION_MARKER_TABLE}(marker_id,active,set_at,set_by,"
+            "set_reason,cleared_at,cleared_by) VALUES(1,1,?,?,?,NULL,NULL)",
+            (set_at, actor, reason))
+        changed = True
+    elif existing["active"]:
+        changed = False
+    else:
+        conn.execute(
+            f"UPDATE {MIGRATION_MARKER_TABLE} SET active=1,set_at=?,set_by=?,"
+            "set_reason=?,cleared_at=NULL,cleared_by=NULL WHERE marker_id=1",
+            (set_at, actor, reason))
+        changed = True
+    return {"changed": changed, "marker": _marker_row(conn)}
+
+
+def clear_migration_marker(conn, *, actor, now=None):
+    """Clear (deactivate) the migration marker idempotently; caller owns commit.
+
+    With no marker row the result is ``changed=False, marker=None``; clearing an
+    already cleared marker is a no-op preserving its original audit fields.
+    Raises StateConflict for an invalid actor or a missing marker table.
+    """
+    actor = _marker_text(actor, "actor")
+    cleared_at = _marker_timestamp(now)
+    if not _marker_table_present(conn):
+        _marker_table_required()
+    existing = _marker_row(conn)
+    if existing is None:
+        return {"changed": False, "marker": None}
+    if existing["active"]:
+        conn.execute(
+            f"UPDATE {MIGRATION_MARKER_TABLE} SET active=0,cleared_at=?,cleared_by=? "
+            "WHERE marker_id=1", (cleared_at, actor))
+        changed = True
+    else:
+        changed = False
+    return {"changed": changed, "marker": _marker_row(conn)}
 
 
 # ------------------------------------------------------------------- git I/O

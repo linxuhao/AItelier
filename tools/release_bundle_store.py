@@ -46,6 +46,12 @@ the life of the ledger. ``0`` is no age bound at all and reproduces the
 unbounded selection; the summary's ``rule`` carries the window the pass actually
 ran under (``no-live-consumer@2/retention=30d``, or ``...=unbounded`` for 0).
 
+The durable migration marker is a safety brake: ``--set-migration-marker
+--actor NAME --reason TEXT`` and ``--clear-migration-marker --actor NAME``
+update the private single-row State marker (no feature flag needed). While the
+marker is active, projection and ``--apply`` both select nothing, write nothing
+and report ``paused_by_migration: true`` with the marker's audit fields.
+
 Space: a delete moves bytes into free pages; SQLite cannot return them to the
 filesystem while ``PRAGMA auto_vacuum`` is 0, and the release forces
 ``PRAGMA secure_delete=OFF`` for its DELETE on the connection it uses (some
@@ -128,6 +134,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.state_git_artifacts import (  # noqa: E402
     BUNDLE_STORE, CUSTODY_VIEW, MAX_BUNDLE_BYTES, RELEASE_TABLE, RETENTION_DAYS,
     recorded_rule, release_bundles, release_plan, store_totals)
+from core.state_graph import StateConflict  # noqa: E402
 
 ARTIFACTS = "state_git_artifacts"
 NO_DELETE = "state_git_bundle_store_no_delete"
@@ -179,6 +186,39 @@ def _require_schema(conn, path):
                          "State schema upgrade runs, then retry")
 
 
+def _change_marker(args):
+    """Set or clear the durable migration marker in one write transaction."""
+    from core import state_git_custody as custody
+    conn = _connect(args.db, readonly=False)
+    try:
+        if not _has(conn, "table", custody.MIGRATION_MARKER_TABLE):
+            raise SystemExit(
+                f"{args.db}: no {custody.MIGRATION_MARKER_TABLE} table; start the server "
+                "once so the State schema upgrade creates it, then retry")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if args.set_migration_marker:
+                action = "set"
+                result = custody.set_migration_marker(conn, actor=args.actor,
+                                                      reason=args.reason)
+            else:
+                action = "clear"
+                result = custody.clear_migration_marker(conn, actor=args.actor)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    except StateConflict:
+        # Let main turn validation refusals into a clean nonzero CLI exit.
+        raise
+    finally:
+        conn.close()
+    summary = {"database": str(args.db), "action": action,
+               "changed": result["changed"], "marker": result["marker"]}
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def _counted_batches_leave_the_store(conn):
     """Let the projection's next batch see the store the apply loop would see.
 
@@ -225,6 +265,9 @@ def release(path, *, actor=None, apply=False, window_days=0, retention_days=RETE
     database's other writers get the write lock in the gap: it is what bounds a
     waiting writer's worst case at one batch. ``0`` (the default) keeps the
     attended, quiet-database pass back-to-back.
+
+    While the durable migration marker is active, both modes select, write and
+    delete nothing and report ``paused_by_migration: true`` with the marker.
     """
     if apply and not actor:
         raise SystemExit("--apply needs --actor NAME: every release row names who decided it")
@@ -238,6 +281,7 @@ def release(path, *, actor=None, apply=False, window_days=0, retention_days=RETE
                    "released_rows": 0, "released_payload_bytes": 0, "released_raw_size": 0,
                    "batches": 0, "rows": 0, "payload_bytes": 0, "raw_size": 0,
                    "digests": [], "pinned": [],
+                   "paused_by_migration": False, "migration_marker": None,
                    "store_rows_before": None, "store_payload_before": None,
                    "store_rows_after": None, "store_payload_after": None}
         if not apply:
@@ -248,8 +292,22 @@ def release(path, *, actor=None, apply=False, window_days=0, retention_days=RETE
                                  limit=0, max_payload_bytes=max_payload_bytes)
             summary.update(eligible_rows=reach["eligible_rows"],
                            eligible_payload_bytes=reach["eligible_payload_bytes"],
-                           deltas=0, keyframes=0, pinned=_pinned_rows(reach["pinned"]))
+                           deltas=0, keyframes=0, pinned=_pinned_rows(reach["pinned"]),
+                           paused_by_migration=bool(reach.get("paused_by_migration")),
+                           migration_marker=reach.get("migration_marker"))
+            if summary["paused_by_migration"]:
+                marker = summary["migration_marker"] or {}
+                log(f"... release is paused by the migration marker set by "
+                    f"{marker.get('set_by')}; nothing selected or deleted", file=sys.stderr)
+                return summary
             _counted_batches_leave_the_store(conn)
+        elif limit == 0:
+            # No batch loop runs for limit=0, so read the marker honestly here.
+            probe = release_plan(conn, window_days=window_days,
+                                 retention_days=retention_days, limit=0,
+                                 max_payload_bytes=max_payload_bytes)
+            summary["paused_by_migration"] = bool(probe.get("paused_by_migration"))
+            summary["migration_marker"] = probe.get("migration_marker")
         wal = apply and conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         remaining = limit
         last = None
@@ -270,6 +328,8 @@ def release(path, *, actor=None, apply=False, window_days=0, retention_days=RETE
                 result = release_plan(conn, window_days=window_days, retention_days=retention_days,
                                       limit=size, max_payload_bytes=max_payload_bytes)
                 taken, payload, raw = result["rows"], result["payload_bytes"], result["raw_size"]
+            summary["paused_by_migration"] = bool(result.get("paused_by_migration"))
+            summary["migration_marker"] = result.get("migration_marker")
             summary["pinned"] = _pinned_rows(result["pinned"])
             if not taken:
                 break
@@ -303,6 +363,10 @@ def release(path, *, actor=None, apply=False, window_days=0, retention_days=RETE
                     f"({summary['payload_bytes']} bytes)", file=sys.stderr)
             if wal:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if apply and summary["paused_by_migration"]:
+            marker = summary["migration_marker"] or {}
+            log(f"... release is paused by the migration marker set by "
+                f"{marker.get('set_by')}; nothing released", file=sys.stderr)
         if not apply:
             # The PASS, not batch one: an operator announcing this number must be
             # announcing what --apply will take.
@@ -330,7 +394,15 @@ def main(argv=None):
     mode.add_argument("--dry-run", action="store_true",
                       help="write nothing; report the projection (the default)")
     mode.add_argument("--apply", action="store_true", help="release the selected bundles")
-    parser.add_argument("--actor", help="who decided the release (required with --apply)")
+    mode.add_argument("--set-migration-marker", action="store_true",
+                      help="set the durable migration marker (needs --actor and --reason)")
+    mode.add_argument("--clear-migration-marker", action="store_true",
+                      help="clear the durable migration marker (needs --actor)")
+    parser.add_argument("--actor", help="who decided the release or marker change "
+                                        "(required with --apply, --set-migration-marker "
+                                        "and --clear-migration-marker)")
+    parser.add_argument("--reason", help="why the migration marker is being set "
+                                         "(required with --set-migration-marker)")
     parser.add_argument("--window-days", type=int, default=0,
                         help="only release candidates older than N days (0: no window)")
     parser.add_argument("--retention-days", type=int, default=RETENTION_DAYS,
@@ -354,6 +426,18 @@ def main(argv=None):
                      "--window-days/--retention-days/--limit/--pause-seconds >= 0")
     if args.apply and not args.actor:
         parser.error("--apply needs --actor NAME")
+    if args.set_migration_marker or args.clear_migration_marker:
+        if args.set_migration_marker:
+            if not args.actor or not args.actor.strip():
+                parser.error("--set-migration-marker needs --actor NAME")
+            if not args.reason or not args.reason.strip():
+                parser.error("--set-migration-marker needs --reason TEXT")
+        elif not args.actor or not args.actor.strip():
+            parser.error("--clear-migration-marker needs --actor NAME")
+        try:
+            return _change_marker(args)
+        except StateConflict as exc:
+            raise SystemExit(f"{args.db}: {exc}") from None
     summary = release(args.db, actor=args.actor, apply=args.apply, window_days=args.window_days,
                       retention_days=args.retention_days, batch_size=args.batch_size,
                       limit=args.limit, max_payload_bytes=args.max_payload_mib << 20,

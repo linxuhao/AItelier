@@ -181,6 +181,11 @@ def _plan():
             (c("state_git_custody_migration"),
              hashlib.sha256((c("state_git_custody_migration") + "-commit").encode()).hexdigest()[:40],
              c("state_git_custody_migration"), now)),
+        "state_git_custody_migration_marker": (
+            ("INSERT INTO state_git_custody_migration_marker(marker_id,active,set_at,"
+             "set_by,set_reason,cleared_at,cleared_by) VALUES(1,1,?,?,?,NULL,NULL)"),
+            (now, c("state_git_custody_migration_marker"),
+             c("state_git_custody_migration_marker"))),
         "state_git_custody_releases": (
             ("INSERT INTO state_git_custody_releases(bundle_sha256,commit_sha,tree_sha,"
              "released_at,actor,rule) VALUES(?,?,?,?,?,'no-live-consumer@3/retention=30d')"),

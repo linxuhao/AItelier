@@ -41,6 +41,7 @@ CUSTODY_TABLES = {
     "state_git_custody_intake",
     "state_git_custody_pins",
     "state_git_custody_migration",
+    "state_git_custody_migration_marker",
     "state_git_custody_releases",
     "state_git_gc_runs",
     "state_git_fsck_runs",
@@ -58,6 +59,8 @@ TABLE_COLUMNS = {
         "pin_id", "project_id", "base_commit_sha", "ref_name", "intake_id", "created_at"],
     "state_git_custody_migration": [
         "project_id", "commit_sha", "phase", "attempts", "last_error", "updated_at"],
+    "state_git_custody_migration_marker": [
+        "marker_id", "active", "set_at", "set_by", "set_reason", "cleared_at", "cleared_by"],
     "state_git_custody_releases": [
         "bundle_sha256", "commit_sha", "tree_sha", "released_at", "actor", "rule"],
     "state_git_gc_runs": [
@@ -716,6 +719,10 @@ class TestCustodyPrivacy:
                 "INSERT INTO state_git_custody_migration(project_id,commit_sha,phase,attempts,"
                 "last_error,updated_at) VALUES('project-a',?,'exported',0,?,?)",
                 (COMMIT_1, canary, NOW))
+            raw.execute(
+                "INSERT INTO state_git_custody_migration_marker(marker_id,active,set_at,"
+                "set_by,set_reason,cleared_at,cleared_by) VALUES(1,1,?,?,?,NULL,NULL)",
+                (NOW, canary, canary))
             raw.execute(
                 "INSERT INTO state_git_custody_releases(bundle_sha256,commit_sha,tree_sha,"
                 "released_at,actor,rule) VALUES(?,?,?,?,?,'r')",

@@ -17,8 +17,13 @@ the ledger. The other four live classes keep their @1 predicates, and
 Four teeth, each aimed at a different way the rule can drift:
 
 * the frozen digest of the statement text - ANY edit reds this test, which is
-  the point: the edit has to be accompanied by a new ``RELEASE_RULE``;
+  the point: an edit to the recorded meaning has to be accompanied by a new
+  ``RELEASE_RULE`` (the C1 coexistence skip narrows old-store selection only,
+  so its clause updates the digest while the old-store live-consumer rule
+  recorded on a release row stays ``no-live-consumer@2``);
 * the five live classes named individually, so a removal says which one went;
+* the C1 coexistence clause skips present platform custody commits by commit
+  in any project;
 * the statement is really prepared and executed against the shipped schema and
   selects the expected row - a text that no longer parses is not a rule;
 * BOTH arms of the acceptance-receipt boundary, on ONE bundle: a receipt
@@ -40,9 +45,9 @@ from core.state_git_artifacts import (
     store_candidate, typed_ref)
 from core.state_service import StateService
 
-# sha256 of RELEASE_RULE_SQL as shipped. Bumping RELEASE_RULE (and therefore the
-# meaning the ledger records) is the ONLY reason to update this constant.
-RULE_SQL_DIGEST = "976ac390bc5932e944aef694976b39d36d515eacd541302ffbd6434e47a5f862"
+# sha256 of RELEASE_RULE_SQL as shipped. Any edit to the statement changes it;
+# a change to the recorded meaning also bumps RELEASE_RULE.
+RULE_SQL_DIGEST = "46525917ab0466f665336da7fb3cb4e2b49863aed277049e0059e91e05ce4cb5"
 
 # The consumer classes the rule must decide on, with the tables each one reads.
 LIVE_CLASSES = {
@@ -106,6 +111,12 @@ def test_every_live_consumer_class_is_still_a_predicate():
         assert f"'{status}'" in normalized
     # An honoured base request never blocks, and the rule says so.
     assert "h2.base_sha = q.base_sha" in normalized
+
+
+def test_c1_coexistence_skips_present_platform_custody_rows():
+    normalized = " ".join(RELEASE_RULE_SQL.split())
+    assert "NOT EXISTS (SELECT 1 FROM state_git_custody c" in normalized
+    assert "WHERE c.commit_sha = a.commit_sha AND c.state = 'present'" in normalized
 
 
 def test_the_deciding_sql_prepares_and_selects_on_the_shipped_schema(tmp_path):

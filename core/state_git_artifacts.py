@@ -878,9 +878,14 @@ RELEASE_PUBLIC_COLUMNS = ("bundle_sha256", "commit_sha", "released_at", "rule")
 #
 # Pinned by tests/unit/test_bundle_release_rule_is_executable_sql.py: this text
 # carries the version string of the rule it implements, and that test freezes
-# the text's digest. A semantic edit must therefore edit this constant AND
-# ``RELEASE_RULE`` (a release row records the rule that decided it, so a rule
-# that changed silently would make the ledger say something false).
+# the text's digest. A change to the LIVE-CONSUMER rule must therefore edit
+# this constant AND ``RELEASE_RULE`` (a release row records the rule that
+# decided it, so a rule that changed silently would make the ledger say
+# something false). The C1 coexistence predicate (design section 2.2 / 5.2)
+# narrows old-store SELECTION only - a commit whose bytes a present
+# ``state_git_custody`` row holds is never an old-store release candidate - so
+# the old-store live-consumer rule recorded on a release row stays
+# ``no-live-consumer@2/retention=...`` (the new-store rule is ``@3``).
 #
 # Its FOUR parameters, in this order, are ``(window_days, "-<window_days> days",
 # retention_days, "-<retention_days> days")``: the age of the artifact and the
@@ -926,6 +931,14 @@ WHERE (? = 0 OR julianday(a.created_at) < julianday('now', ?))
                     AND NOT EXISTS (SELECT 1 FROM run_isolation h2
                                       WHERE h2.project_id = q.project_id
                                         AND h2.base_sha = q.base_sha))
+  -- 6. C1 coexistence precedence (design/state_platform_git_custody.md
+  --    sections 2.2 and 5.2): a present state_git_custody row in ANY project
+  --    means the commit's bytes live in per-project platform custody and win
+  --    over old-store release selection. The old store must never select or
+  --    release such a commit; an absent or released custody row keeps the
+  --    ordinary no-live-consumer rule above.
+  AND NOT EXISTS (SELECT 1 FROM state_git_custody c
+                    WHERE c.commit_sha = a.commit_sha AND c.state = 'present')
 ORDER BY a.bundle_sha256
 """
 

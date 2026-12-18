@@ -32,9 +32,11 @@ THE TWO RULES THAT ARE NOT NEGOTIABLE HERE
    a silent deletion in whatever home happens to be current.
 
 2. THE IMMUNE SET IS NOT A DEFAULT THAT CAN BE FLIPPED. ``state-report-evidence/``,
-   ``aitelier.db*``, ``artifacts/``, ``dsh-drivers/*/sessions`` and
-   ``dsh-drivers/*/todo`` are live state: the database, the artifact revision
-   store, the DSH session transcripts and todo plans. They are protected
+   ``aitelier.db*``, ``artifacts/``, ``state-git-custody/`` (the per-project
+   platform Git custody store: private repositories backing delivered
+   candidates), ``dsh-drivers/*/sessions`` and ``dsh-drivers/*/todo`` are live
+   state: the database, the artifact revision store, the platform custody
+   repositories, the DSH session transcripts and todo plans. They are protected
    STRUCTURALLY — no class root (see ``MANAGED_CLASSES``) reaches them, so there
    is no delete branch to disable; the only deletion primitive, ``_remove``, is
    called from the planning loop over candidates that were enumerated under a
@@ -124,6 +126,8 @@ IMMUNE_PATTERNS: tuple[str, ...] = (
     "aitelier.db*",
     "artifacts",
     "artifacts/*",
+    "state-git-custody",
+    "state-git-custody/*",
     "dsh-drivers/*/sessions",
     "dsh-drivers/*/sessions/*",
     "dsh-drivers/*/todo",

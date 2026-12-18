@@ -186,6 +186,11 @@ def _plan():
              "set_by,set_reason,cleared_at,cleared_by) VALUES(1,1,?,?,?,NULL,NULL)"),
             (now, c("state_git_custody_migration_marker"),
              c("state_git_custody_migration_marker"))),
+        "state_git_custody_maintenance_gate": (
+            ("INSERT INTO state_git_custody_maintenance_gate(gate_id,active,set_at,"
+             "set_by,set_reason,cleared_at,cleared_by) VALUES(1,1,?,?,?,NULL,NULL)"),
+            (now, c("state_git_custody_maintenance_gate"),
+             c("state_git_custody_maintenance_gate"))),
         "state_git_custody_releases": (
             ("INSERT INTO state_git_custody_releases(bundle_sha256,commit_sha,tree_sha,"
              "released_at,actor,rule) VALUES(?,?,?,?,?,'no-live-consumer@3/retention=30d')"),

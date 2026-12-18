@@ -107,6 +107,11 @@ PRIVATE_STATE_TABLES = frozenset({
     # private audit text (and its active state pauses old-store release). No
     # projection: an untrusted connection cannot read any row of it.
     "state_git_custody_migration_marker",
+    # The durable maintenance/backup gate: while active it pauses old-store
+    # release and project repository GC while custody intake and materialization
+    # continue. Its holder/reason/timestamps are private audit text and it has
+    # no public projection; an untrusted connection cannot read any row.
+    "state_git_custody_maintenance_gate",
     "state_git_custody_releases", "state_git_gc_runs", "state_git_fsck_runs",
     # Who is working on what (design/multi-driver-coop.md §4.2). The declared
     # workspace, request key and every history row (release reasons) are

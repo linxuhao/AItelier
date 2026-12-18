@@ -77,6 +77,7 @@ UPLOAD_PRIVATE={'state_conversation_uploads'}
 CUSTODY_PRIVATE={'state_git_projects','state_git_custody','state_git_custody_intake',
                  'state_git_custody_pins','state_git_custody_migration',
                  'state_git_custody_migration_marker',
+                 'state_git_custody_maintenance_gate',
                  'state_git_custody_releases','state_git_gc_runs','state_git_fsck_runs'}
 BASE='f367c46f2cd29d4d3306aa6ca540bf8c54ebbeb9'
 # Both history rows replay a pre-policy source out of the git object store, so

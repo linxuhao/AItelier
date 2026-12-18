@@ -1102,10 +1102,11 @@ def release_plan(conn, *, window_days=0, retention_days=0, limit=None, max_paylo
     refusal unreachable, and a keyframe whose own bytes a SURVIVING delta needs
     is reported as ``pinned`` and not selected at all.
 
-    The durable migration marker pauses old-store release: while its row is
-    active this plan selects nothing (and reads no store row), carrying
-    ``paused_by_migration=True`` and the marker dict. With no marker row or a
-    database that predates the marker table the ordinary selection runs.
+    The durable migration marker and the durable maintenance/backup gate both
+    pause old-store release: while either row is active this plan selects
+    nothing (and reads no store row), carrying the active brake's flag(s) and
+    row dict. With no active row or a database that predates the marker/gate
+    tables the ordinary selection runs.
     """
     _prepare_release_connection(conn)
     window_days = _nonnegative(window_days, "window_days")
@@ -1114,8 +1115,13 @@ def release_plan(conn, *, window_days=0, retention_days=0, limit=None, max_paylo
     if max_payload_bytes is not None and _nonnegative(max_payload_bytes, "max_payload_bytes") == 0:
         raise StateConflict("max_payload_bytes must be positive")
     from core import state_git_custody as custody
+    from core import state_git_custody_backup as custody_backup
     marker = custody.migration_marker(conn)
-    if marker is not None and marker["active"]:
+    maintenance_gate = custody_backup.maintenance_gate(conn)
+    paused_by_migration = bool(marker is not None and marker["active"])
+    paused_by_maintenance_gate = bool(
+        maintenance_gate is not None and maintenance_gate["active"])
+    if paused_by_migration or paused_by_maintenance_gate:
         return {
             "rule": recorded_rule(retention_days), "window_days": window_days,
             "retention_days": retention_days, "limit": limit,
@@ -1125,7 +1131,9 @@ def release_plan(conn, *, window_days=0, retention_days=0, limit=None, max_paylo
             "digests": [], "selected": [], "pinned": [],
             "eligible_rows": 0, "eligible_payload_bytes": 0,
             "truncated": False,
-            "paused_by_migration": True, "migration_marker": marker,
+            "paused_by_migration": paused_by_migration, "migration_marker": marker,
+            "paused_by_maintenance_gate": paused_by_maintenance_gate,
+            "maintenance_gate": maintenance_gate,
         }
     rows = [dict(row) for row in conn.execute(
         RELEASE_RULE_SQL, (window_days, f"-{window_days} days",
@@ -1181,6 +1189,7 @@ def release_plan(conn, *, window_days=0, retention_days=0, limit=None, max_paylo
         "eligible_rows": len(rows), "eligible_payload_bytes": sum(int(row["payload_bytes"]) for row in rows),
         "truncated": len(selected) < len(releasable),
         "paused_by_migration": False, "migration_marker": marker,
+        "paused_by_maintenance_gate": False, "maintenance_gate": maintenance_gate,
     }
 
 
@@ -1242,9 +1251,10 @@ def release_bundles(conn, *, actor, rule=None, window_days=0, retention_days=0, 
 
     ``actor`` is recorded and is required; there is no anonymous release.
 
-    The durable migration marker pauses release: ``release_plan`` returns no
-    selection with ``paused_by_migration=True`` and this function therefore
-    writes no ledger row, deletes no store bytes and reads no store totals.
+    The durable migration marker or maintenance/backup gate pauses release:
+    ``release_plan`` returns no selection with the active brake's pause flag and
+    this function therefore writes no ledger row, deletes no store bytes and
+    reads no store totals.
     """
     if not isinstance(actor, str) or not actor.strip() or len(actor) > 200:
         raise StateConflict("a release must name its actor")

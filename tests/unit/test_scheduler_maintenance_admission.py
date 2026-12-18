@@ -37,7 +37,6 @@ def inventory(tmp_path, monkeypatch):
     monkeypatch.setattr(sc, "_LEASE_SWEEP_INTERVAL_S", 60.0)
     monkeypatch.setattr(sc, "_lease_sweep_reported", {})
     monkeypatch.setattr(sc, "_detached_ticks", {})
-    monkeypatch.setattr(sc, "_detached_tick_owners", {})
     monkeypatch.setattr(sc, "_tick_locks", {})
     monkeypatch.setattr(sc, "_scheduler_instance", None)
     monkeypatch.setattr(sc, "MAX_CONCURRENT_PROJECTS", 2)
@@ -101,8 +100,7 @@ async def until(predicate, seconds=3):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["main", "demo", "owner"])
-async def test_real_single_instance_poller_admits_during_slow_reaper(inventory, monkeypatch, kind):
+async def test_real_single_instance_poller_admits_during_slow_reaper(inventory, monkeypatch):
     e = inventory
     counts, outcomes, aps_events = Counter(), [], []
     hold = asyncio.Event()
@@ -120,9 +118,7 @@ async def test_real_single_instance_poller_admits_during_slow_reaper(inventory, 
 
     monkeypatch.setattr(sc, "tick_log", log)
     scheduler = AsyncIOScheduler()
-    sc._add_scheduler_job(scheduler, {"scheduler_type": "interval", "scheduler_interval": 1},
-                          owner_email="one" if kind == "owner" else None,
-                          demo=kind == "demo")
+    sc._add_scheduler_job(scheduler, {"scheduler_type": "interval", "scheduler_interval": 1})
     poll = [j for j in scheduler.get_jobs() if j.id != "hung" and
             "poll_and_execute" in repr(j.func)]
     assert len(poll) == 1 and poll[0].max_instances == 1
@@ -136,7 +132,7 @@ async def test_real_single_instance_poller_admits_during_slow_reaper(inventory, 
         activated = time.monotonic()
         await until(lambda: counts["new-eligible"] == 1)
         elapsed = time.monotonic() - activated
-        print(f"kind={kind} admission_seconds={elapsed:.3f} "
+        print(f"admission_seconds={elapsed:.3f} "
               f"counts={dict(counts)} aps_events={aps_events} "
               f"maintenance_finished={e.finished.is_set()}")
         assert counts["new-eligible"] == 1, (
@@ -145,8 +141,6 @@ async def test_real_single_instance_poller_admits_during_slow_reaper(inventory, 
         assert not e.release.is_set() and not e.finished.is_set()
         e.activate("late-eligible")
         e.activate("over-cap")
-        if kind == "owner":
-            e.activate("foreign", owner="two")
         await until(lambda: counts["late-eligible"] == 1)
         assert counts["late-eligible"] == 1 and len(sc._detached_ticks) == 2
         await asyncio.sleep(1.1)  # another genuine interval, with both slots held
@@ -155,11 +149,6 @@ async def test_real_single_instance_poller_admits_during_slow_reaper(inventory, 
         assert ("over-cap", "at_capacity") in outcomes
         assert EVENT_JOB_MAX_INSTANCES not in aps_events and EVENT_JOB_MISSED not in aps_events
         assert len(e.calls) == 1, "overlapping polls started duplicate maintenance"
-        if kind == "owner":
-            # Another owner's shutdown cannot cancel this owner's admitted work.
-            assert sc._cancel_detached_ticks(owner_email="two") == 0
-            assert all(not task.done() for task in sc._detached_ticks.values())
-            assert "foreign" not in counts
     finally:
         scheduler.shutdown(wait=False)
         hold.set()
@@ -193,8 +182,7 @@ async def test_returned_poll_keeps_worker_owned_and_reports_unawaited_error(inve
         future = sc._lease_sweep_future
         assert future is not None and not future.done()
         assert not poll.cancel(), "an already returned poll should own no worker cancellation"
-        await sc.poll_and_execute_demo()
-        await sc.poll_and_execute_owner("another-owner")
+        await sc.poll_and_execute()
         assert len(workers) == 1 and sc._lease_sweep_future is future
         e.release.set()
         await until(lambda: sc._lease_sweep_future is None)

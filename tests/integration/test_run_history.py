@@ -27,7 +27,6 @@ def system(tmp_path, monkeypatch):
     app.dependency_overrides[routes.get_db_manager]=lambda:db
     app.dependency_overrides[routes.get_skillflow]=lambda:sf
     app.dependency_overrides[require_writer]=lambda:None
-    monkeypatch.setattr(routes,'owner_filter',lambda *_:None)
     with TestClient(app) as client:
         yield SimpleNamespace(db=db,sf=sf,app=app,client=client,ids=[run1,run2,run3,standalone])
     sf._conn.close()
@@ -50,13 +49,6 @@ def test_history_exposes_only_a_running_step(system):
     assert running['active_step']['source'] == 'current_node'
     assert rows[system.ids[2]]['status'] == 'paused'
     assert rows[system.ids[2]]['active_step'] is None
-
-
-def test_owner_scope_applies_before_aggregation(system,monkeypatch):
-    monkeypatch.setattr(routes,'owner_filter',lambda *_:'owner@test')
-    out=system.client.get('/api/run-history').json()
-    assert out['total']==2
-    assert {r['project_id'] for r in out['runs']}=={'same-execution'}
 
 
 def test_filters_before_pagination_and_bounds(system):

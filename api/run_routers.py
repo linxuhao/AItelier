@@ -10,7 +10,7 @@ from typing import Optional
 from pydantic import BaseModel
 from api import _read_cache
 from api.dependencies import (
-    get_skillflow, get_db_manager, get_config_registry, owner_filter,
+    get_skillflow, get_db_manager, get_config_registry,
     get_workspace_manager, enrich_project_status,
 )
 from api.auth import CurrentUser, get_optional_user, creator_email
@@ -202,7 +202,7 @@ def list_all_runs(
 
     Cached for a few seconds (api/_read_cache) — see the note in `list_repos`.
     """
-    owner = owner_filter(user, request)
+    owner = None
     # ONE clock read per request, and it happens here rather than inside the
     # cached builder so the cutoff is the request's even when the entry hits.
     cutoff = _window_cutoff()

@@ -26,7 +26,7 @@ def creator_email(request) -> str | None:
     genuine localhost CLI request (→ caller falls back to 'cli@local').
 
     Attribution ONLY: this does not gate reads/writes. Access control stays with
-    the write-gate; owner_filter / get_optional_user are unchanged, so reads
+    the write-gate; get_optional_user is unchanged, so reads
     remain open and existing 'cli@local' projects stay visible."""
     try:
         from core import cf_access

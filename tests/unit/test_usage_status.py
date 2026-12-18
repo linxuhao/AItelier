@@ -526,7 +526,7 @@ def test_t13_readers_only(tmp_path, state_db_copy, monkeypatch):
         assert client.get("/api/usage/status").status_code == 200
 
 
-# ── T19: the poll job is mounted on the main scheduler only, once ───────────
+# ── T19: the poll job is mounted on the scheduler once ──────────────────────
 
 def test_t19_scheduler_mount(monkeypatch):
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -542,8 +542,6 @@ def test_t19_scheduler_mount(monkeypatch):
         assert got.count("usage_status_poll") == 1
         job = s.get_job("usage_status_poll")
         assert job.max_instances == 1 and job.trigger.interval == timedelta(seconds=300)
-        assert "usage_status_poll" not in ids(owner_email="x")[1]
-        assert "usage_status_poll" not in ids(demo=True)[1]
         s.start(paused=True)
         sc.reschedule_scheduler(s, {"scheduler_type": "interval", "scheduler_interval": 5})
         assert [j.id for j in s.get_jobs()].count("usage_status_poll") == 1

@@ -420,7 +420,7 @@ def start_config_run(db, ws, config_name: str, project_id: str, *,
                 raise
 
     if manifest.scheduler_owned:
-        wake_scheduler(owner_email if owner_email != "cli@local" else None)
+        wake_scheduler()
 
     return {"status": "started", "project_id": project_id, "run_id": run_id,
             "config_name": config_name, "scheduler_owned": manifest.scheduler_owned,

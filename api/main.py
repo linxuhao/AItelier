@@ -417,13 +417,12 @@ def warm_first_dashboard_read():
       `api/_read_cache.cached` and the routes' own builders: `api/run_routers`'s
       `("runs", None, False)`, `api/project_routers`'s `("projects", None)` and
       `api/repo_routers`'s `("repos", None)` — an anonymous caller with the
-      default window, which is what `owner_filter(None, request)` yields and what
+      default window, which is the only owner scope the routes build and what
       the dashboard's first load asks for. A request that arrives while this is
       still running WAITS for this one pass instead of starting a second
       (`_read_cache`'s per-key lock is what makes a miss cost one computation).
-      Owner-filtered and `include_all` variants are deliberately NOT warmed: each
-      is a different key, none is what a first visitor reads, and on a deployment
-      with many owners they are a key per owner.
+      `include_all` variants are deliberately NOT warmed: each is a different
+      key and none is what a first visitor reads.
 
     Returns a small dict of the spans on success, None when the engine could not
     boot — for a probe to read, never for a caller to depend on.
@@ -491,7 +490,7 @@ def _warm_dashboard_reads(db, registry, *, engine_ms, started):
     # for. A request after the window edge builds its own key — a cache miss, not
     # a wrong answer.
     cutoff = run_routers._window_cutoff()
-    owner = None  # `owner_filter(None, request)`: no user, no filter.
+    owner = None  # the routes' owner scope: there is no per-user filter.
     jobs = (
         ("runs_ms", ("runs", owner, False),
          lambda: run_routers._list_all_runs_uncached(

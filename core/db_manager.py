@@ -628,7 +628,7 @@ class DBManager:
         # Wake scheduler so the new task gets picked up
         try:
             from core.scheduler import wake_scheduler
-            wake_scheduler(owner_email if owner_email != "cli@local" else None)
+            wake_scheduler()
         except Exception:
             pass
         return task_id

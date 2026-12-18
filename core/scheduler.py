@@ -9,7 +9,6 @@
 import atexit
 import logging
 import asyncio
-import functools
 import json
 import threading
 import time as _time
@@ -179,9 +178,6 @@ _scheduler_instance: AsyncIOScheduler | None = None
 # Run ids whose generated pipeline has already been registered on completion
 # (fire-once guard for the scheduler-owned generator registration hook).
 _registered_gen_runs: set[str] = set()
-# Per-user scheduler registry for wake support. Its only production caller
-# (web_api) was removed 2026-12-18; kept with its tests pending a decision.
-_user_scheduler_map: dict[str, AsyncIOScheduler] = {}
 
 # SF-26 / tick serialization. The interval job and the wake-on-confirm 'date'
 # job are SEPARATE APScheduler jobs (per-job max_instances=1 does NOT serialize
@@ -300,16 +296,8 @@ def acquire_instance_lock() -> bool:
         return True
 
 
-def wake_scheduler(owner_email: str = None):
+def wake_scheduler():
     """Trigger an immediate scheduler tick."""
-    if owner_email and owner_email in _user_scheduler_map:
-        sched = _user_scheduler_map[owner_email]
-        if sched and sched.running:
-            sched.add_job(
-                functools.partial(poll_and_execute_owner, owner_email),
-                'date', run_date=datetime.now(),
-            )
-            return
     if _scheduler_instance and _scheduler_instance.running:
         _scheduler_instance.add_job(poll_and_execute, 'date', run_date=datetime.now())
 
@@ -2003,8 +1991,7 @@ async def _run_skillflow_tick(project_id: str, loop):
         # comment said so: "no behavior change: the orphan still happens". The
         # trigger is known now (a scheduler shutdown cancels every in-flight
         # tick at once — `_cancel_detached_ticks` for `poll_and_execute`'s
-        # detached ticks, apscheduler's own job cancellation for the demo and
-        # per-owner pollers — so ONE shutdown strands every in-flight claim
+        # detached ticks — so ONE shutdown strands every in-flight claim
         # without this), so the claim goes back.
         from core.run_driver import release_claim_on_cancel
         release_claim_on_cancel(sf, claimed)
@@ -2118,9 +2105,8 @@ async def _advance_off_the_loop(sf, run_id: str, project_id: str = ""):
     Nothing about the tick needed to be ON the loop; it blocked there only
     because a tick that blocks is a tick that cannot be re-entered, and that
     accident was carrying the mutual exclusion. It no longer has to: the
-    per-project lock is a threading.Lock that EVERY poller takes at dispatch
-    (`poll_and_execute`, `poll_and_execute_demo`, `poll_and_execute_owner`, all
-    through `_dispatch_detached_ticks`) and `_on_detached_tick_done` releases
+    per-project lock is a threading.Lock that the poller takes at dispatch
+    (`poll_and_execute`, through `_dispatch_detached_ticks`) and `_on_detached_tick_done` releases
     once the tick's task is done, so it is held across
 
     every await of the tick and a second tick for the same project fails its
@@ -3251,13 +3237,6 @@ MAX_CONCURRENT_PROJECTS = int(_os.getenv("AITELIER_MAX_CONCURRENT_PROJECTS", "4"
 # event loop (dispatch and the done callback), so no lock of its own.
 _detached_ticks: dict[str, asyncio.Task] = {}
 
-# Which scheduler owns each of those ticks: the owner_email for a per-owner
-# poller, None for the main/demo pollers. Stopping ONE owner's scheduler
-# (`stop_scheduler(owner_email)`) must cancel only that owner's in-flight
-# ticks — another live owner's ticks, claims and retry budget stay untouched.
-# A main/backend shutdown passes no owner and still cancels everything.
-_detached_tick_owners: dict[str, "str | None"] = {}
-
 # How often the poller re-asks whether a held checkout lease can be released.
 # A lease is released on the tick where its run goes terminal — but a run that
 # ends while DRAINING is still holding admitted operations then, so the answer
@@ -3581,16 +3560,13 @@ async def poll_and_execute():
     if not projects:
         tick_log("", "idle")
         return []
-    return _dispatch_detached_ticks(projects, loop, owner_email=None)
+    return _dispatch_detached_ticks(projects, loop)
 
 
-def _dispatch_detached_ticks(projects, loop,
-                             owner_email: "str | None" = None) -> list:
+def _dispatch_detached_ticks(projects, loop) -> list:
     """Start a tick for every free project the cap allows, then RETURN.
 
-    Shared by EVERY poller — `poll_and_execute` (main), `poll_and_execute_demo`
-    (FIFO) and `poll_and_execute_owner` — so they admit newly active projects the
-    same way instead of three divergent copies:
+    Called by `poll_and_execute`, which admits newly active projects this way:
 
     * the SAME project — its per-project lock is taken HERE, at dispatch, and
       released only when its task is done (`_on_detached_tick_done`). A project
@@ -3598,8 +3574,7 @@ def _dispatch_detached_ticks(projects, loop,
       caller passes a LIST built by the poller, an in-flight project does not
       block the ones behind it;
     * the CAP — at most MAX_CONCURRENT_PROJECTS ticks in flight at once, counted
-      over `_detached_ticks`, i.e. GLOBALLY across all three entry points and all
-      polls. A free project over the cap logs `at_capacity`.
+      over `_detached_ticks`, i.e. GLOBALLY across all polls. A free project over the cap logs `at_capacity`.
 
     No await in the loop: the check and the take are atomic with respect to every
     other poll (interval job, wake-on-confirm date jobs), all of which run on this
@@ -3622,7 +3597,6 @@ def _dispatch_detached_ticks(projects, loop,
         task = loop.create_task(_run_skillflow_tick(pid, loop),
                                 name=f"tick:{pid}")
         _detached_ticks[pid] = task
-        _detached_tick_owners[pid] = owner_email
         # A done callback, not a `finally` inside the coroutine: a task
         # cancelled before its first step never enters the coroutine's body, so
         # a `finally` there would leave the lock held forever.
@@ -3644,7 +3618,6 @@ def _on_detached_tick_done(project_id: str, lock: threading.Lock,
     """
     if _detached_ticks.get(project_id) is task:
         del _detached_ticks[project_id]
-    _detached_tick_owners.pop(project_id, None)
     lock.release()
     if task.cancelled():
         return
@@ -3656,20 +3629,13 @@ def _on_detached_tick_done(project_id: str, lock: threading.Lock,
                  error=str(exc)[:160].replace("\n", " "))
 
 
-def _cancel_detached_ticks(_event=None,
-                           owner_email: "str | None" = None) -> int:
+def _cancel_detached_ticks(_event=None) -> int:
     """Cancel in-flight ticks. Listener for EVENT_SCHEDULER_SHUTDOWN.
 
     Each tick's own `except asyncio.CancelledError` releases its claim; this
     only delivers the cancellation. Returns how many ticks it cancelled.
-
-    With `owner_email`, cancel ONLY the ticks that owner's scheduler
-    dispatched — stopping one per-owner scheduler must not touch another live
-    owner's work. Without it (main/backend global shutdown) cancel everything.
     """
-    tasks = [t for pid, t in _detached_ticks.items()
-             if owner_email is None
-             or _detached_tick_owners.get(pid) == owner_email]
+    tasks = list(_detached_ticks.values())
     for t in tasks:
         loop = t.get_loop()
         try:
@@ -3757,55 +3723,6 @@ def _stop_lag_monitor(scheduler: AsyncIOScheduler) -> int:
     return cancelled
 
 
-async def poll_and_execute_demo():
-    """Demo mode: FIFO ordering, dispatched detached like the main poller.
-
-    It used to pick ONE FIFO project and `await _execute_skillflow_tick(...)`, and
-    apscheduler runs this job with `max_instances=1`: a project inside a long step
-    owned the job, and a project that became active after the pick was not in it
-    and got no tick until the step returned (iss-29db2c9e/iss29db2c9e028a4c71).
-
-    Now the tick is dispatched DETACHED, exactly like `poll_and_execute`, and the
-    next poll re-reads the FIFO list and starts whatever is new. FIFO is preserved:
-    `get_active_projects(fifo=True)` is still oldest-first, and a project whose
-    tick is in flight is reported `locked` and skipped, so only an eligible (free)
-    project runs and the cap/owner/shutdown rules are the main poller's own — see
-    `_dispatch_detached_ticks`. Held/paused projects are excluded by
-    `get_active_projects` itself, as before.
-    """
-    loop = asyncio.get_running_loop()
-
-    await _sweep_ended_leases_async(wait=False)
-
-    projects = await _active_projects_off_the_loop(
-        fifo=True, limit=MAX_CONCURRENT_PROJECTS + len(_detached_ticks))
-    if not projects:
-        return []
-    return _dispatch_detached_ticks(projects, loop, owner_email=None)
-
-
-async def poll_and_execute_owner(owner_email: str):
-    """Same as `poll_and_execute`, scoped to ONE user's projects.
-
-    Detached for the same reason as `poll_and_execute`/`poll_and_execute_demo`:
-    the per-owner job runs with `max_instances=1`, so awaiting the tick let one
-    long step in one of this owner's projects starve every later one. The owner
-    scope is unchanged — `get_active_projects(owner_email=...)` still filters, so
-    an owner's poller never advances another owner's project.
-    """
-    loop = asyncio.get_running_loop()
-
-    await _sweep_ended_leases_async(wait=False)
-
-    projects = await _active_projects_off_the_loop(
-        owner_email=owner_email,
-        limit=MAX_CONCURRENT_PROJECTS + len(_detached_ticks))
-    if not projects:
-        return []
-    return _dispatch_detached_ticks(projects, loop, owner_email=owner_email)
-
-
-
 # ── Scheduler management ────────────────────────────────────────────
 
 def _get_default_settings() -> dict:
@@ -3817,7 +3734,7 @@ def _get_default_settings() -> dict:
         return {"scheduler_type": "interval", "scheduler_interval": 5}
 
 
-def start_scheduler(demo: bool = False, owner_email: str = None):
+def start_scheduler():
     """Start the APScheduler for the CLI backend (single-user).
 
     P0-1: guarded by a cross-process advisory lock. If another uvicorn worker
@@ -3825,7 +3742,7 @@ def start_scheduler(demo: bool = False, owner_email: str = None):
     a second competing scheduler (which would race and corrupt runs).
     """
     global _scheduler_instance
-    if not owner_email and not _acquire_scheduler_lock():
+    if not _acquire_scheduler_lock():
         import logging
         logging.getLogger("aitelier.scheduler").warning(
             "Another worker already holds the scheduler lock; not starting a "
@@ -3836,12 +3753,9 @@ def start_scheduler(demo: bool = False, owner_email: str = None):
         return _NoopScheduler()
     settings = _get_default_settings()
     scheduler = AsyncIOScheduler()
-    _add_scheduler_job(scheduler, settings, owner_email=owner_email, demo=demo)
+    _add_scheduler_job(scheduler, settings)
     scheduler.start()
-    if owner_email:
-        _user_scheduler_map[owner_email] = scheduler
-    else:
-        _scheduler_instance = scheduler
+    _scheduler_instance = scheduler
     return scheduler
 
 
@@ -3860,23 +3774,11 @@ class _NoopScheduler:
         return []
 
 
-def start_user_scheduler(owner_email: str, settings: dict):
-    """Start a per-user scheduler."""
-    sched = AsyncIOScheduler()
-    _add_scheduler_job(sched, settings, owner_email=owner_email)
-    sched.start()
-    _user_scheduler_map[owner_email] = sched
-    return sched
-
-
-def stop_scheduler(owner_email: str = None):
-    """Shut down a scheduler, tearing down its lag monitor with it."""
-    if owner_email:
-        sched = _user_scheduler_map.pop(owner_email, None)
-    else:
-        global _scheduler_instance
-        sched = _scheduler_instance
-        _scheduler_instance = None
+def stop_scheduler():
+    """Shut down the scheduler, tearing down its lag monitor with it."""
+    global _scheduler_instance
+    sched = _scheduler_instance
+    _scheduler_instance = None
     if sched and sched.running:
         try:
             _stop_lag_monitor(sched)
@@ -3885,15 +3787,14 @@ def stop_scheduler(owner_email: str = None):
         sched.shutdown(wait=False)
 
 
-def reschedule_scheduler(scheduler: AsyncIOScheduler, settings: dict = None,
-                         owner_email: str = None, demo: bool = False):
+def reschedule_scheduler(scheduler: AsyncIOScheduler, settings: dict = None):
     """Remove old jobs and re-add with new settings."""
     if settings is None:
         settings = _get_default_settings()
     if scheduler and scheduler.running:
         for job in scheduler.get_jobs():
             scheduler.remove_job(job.id)
-        _add_scheduler_job(scheduler, settings, owner_email=owner_email, demo=demo)
+        _add_scheduler_job(scheduler, settings)
 
 
 # Schedulers that already carry the `_cancel_detached_ticks` shutdown listener.
@@ -3903,21 +3804,9 @@ def reschedule_scheduler(scheduler: AsyncIOScheduler, settings: dict = None,
 _shutdown_listener_on: "weakref.WeakSet[AsyncIOScheduler]" = weakref.WeakSet()
 
 
-def _add_scheduler_job(scheduler: AsyncIOScheduler, settings: dict,
-                       owner_email: str = None, demo: bool = False):
+def _add_scheduler_job(scheduler: AsyncIOScheduler, settings: dict):
     """Add a poll_and_execute job based on settings dict."""
-    if demo:
-        job_func = poll_and_execute_demo
-    elif owner_email:
-        # A partial of the coroutine function, not a plain lambda returning the
-        # coroutine: apscheduler treats a SYNCHRONOUS callable as a sync job,
-        # and its default executor would return the unawaited coroutine object
-        # — the owner's projects would never be polled. `functools.partial`
-        # over a coroutine function is exactly what apscheduler's
-        # `iscoroutinefunction_partial` recognizes.
-        job_func = functools.partial(poll_and_execute_owner, owner_email)
-    else:
-        job_func = poll_and_execute
+    job_func = poll_and_execute
     scheduler_type = settings.get("scheduler_type", "interval")
 
     if scheduler_type == "cron":
@@ -3949,16 +3838,14 @@ def _add_scheduler_job(scheduler: AsyncIOScheduler, settings: dict,
         max_instances=1,
     )
 
-    # Provider quota (core.usage_status): the main scheduler only, so per-owner and demo
-    # schedulers never poll a second time; a fixed id keeps one job across reschedules.
-    if owner_email is None and not demo:
-        from datetime import timezone as _tz
-        from core import usage_status
-        scheduler.add_job(
-            usage_status.poll_job, 'interval', seconds=usage_status.POLL_SECONDS,
-            id='usage_status_poll', replace_existing=True, max_instances=1,
-            next_run_time=datetime.now(_tz.utc),
-        )
+    # Provider quota (core.usage_status); a fixed id keeps one job across reschedules.
+    from datetime import timezone as _tz
+    from core import usage_status
+    scheduler.add_job(
+        usage_status.poll_job, 'interval', seconds=usage_status.POLL_SECONDS,
+        id='usage_status_poll', replace_existing=True, max_instances=1,
+        next_run_time=datetime.now(_tz.utc),
+    )
 
     try:
         from apscheduler.events import (
@@ -3970,17 +3857,12 @@ def _add_scheduler_job(scheduler: AsyncIOScheduler, settings: dict,
         )
     except Exception:
         pass
-    # EVERY poller dispatches DETACHED ticks that outlive the job that started
+    # The poller dispatches DETACHED ticks that outlive the job that started
     # them, so the shutdown that used to cancel them by cancelling the job no
-    # longer does — the demo and per-owner jobs included, not just
-    # `poll_and_execute`. See `poll_and_execute` and `_dispatch_detached_ticks`.
+    # longer does. See `poll_and_execute` and `_dispatch_detached_ticks`.
     if scheduler not in _shutdown_listener_on:
         from apscheduler.events import EVENT_SCHEDULER_SHUTDOWN
-        # A per-owner scheduler cancels only the ticks IT dispatched; the
-        # main/backend scheduler (owner_email=None) cancels them all.
-        scheduler.add_listener(
-            functools.partial(_cancel_detached_ticks, owner_email=owner_email),
-            EVENT_SCHEDULER_SHUTDOWN)
+        scheduler.add_listener(_cancel_detached_ticks, EVENT_SCHEDULER_SHUTDOWN)
         _shutdown_listener_on.add(scheduler)
     if scheduler not in _lag_monitor_listener_on:
         # One lag monitor per scheduler lifecycle, torn down with it. See the

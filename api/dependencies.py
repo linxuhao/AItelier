@@ -6,11 +6,10 @@ import os
 import threading
 import time
 from pathlib import Path
-from fastapi import HTTPException, Request
+from fastapi import Request
 from core import datadir
 from core.db_manager import DBManager
 from core.workspace_manager import WorkspaceManager
-from api.auth import CurrentUser
 
 # Composition root: the ONE place that resolves the production data dir and
 # hands explicit paths to every component (constructors REQUIRE paths — see
@@ -896,40 +895,3 @@ def enrich_project_status(project: dict | None, ttl: float | None = None) -> dic
         # anything else is left as the DB returned it.
         pass
     return project
-
-
-# ── Ownership helpers (auth-optional: no-op when user=None) ──
-
-
-def owner_filter(user: CurrentUser | None, request: Request) -> str | None:
-    """
-    Return the owner_email filter for DB queries.
-    - user=None (CLI): return None (see all rows, defaults to 'cli@local')
-    - user set, normal mode: return user.email
-    - user set, demo mode: return None (see all rows)
-    """
-    if user is None:
-        return None
-    mode = getattr(request.app.state, "mode", "normal")
-    return user.email if mode == "normal" else None
-
-
-def check_write_owner(user: CurrentUser | None, resource: dict):
-    """
-    Raise 404 if user is authenticated and does not own the resource.
-    No-op when user=None (CLI mode — all resources accessible).
-    """
-    if user is not None and resource.get("owner_email") != user.email:
-        raise HTTPException(status_code=404, detail="Not found")
-
-
-def check_read_owner(user: CurrentUser | None, request: Request, resource: dict):
-    """
-    Raise 404 if user is authenticated, in normal mode, and does not own the resource.
-    No-op when user=None (CLI) or demo mode.
-    """
-    if user is None:
-        return
-    mode = getattr(request.app.state, "mode", "normal")
-    if mode == "normal" and resource.get("owner_email") != user.email:
-        raise HTTPException(status_code=404, detail="Not found")

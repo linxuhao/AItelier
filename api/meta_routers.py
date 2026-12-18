@@ -1,7 +1,6 @@
 # api/meta_routers.py
 # Stateless REST endpoints for meta conversation agents.
 # Client owns conversation history and sends it with each request.
-# Auth-optional: ownership checks are no-ops when user=None (CLI mode).
 
 from core.checkpoint_observation import observe_checkpoint, checkpoint_phase, checkpoint_failure
 
@@ -23,7 +22,7 @@ from core.interaction_meta import (
     for_task_meta_complete,
     for_checkpoint_waiting,
 )
-from api.dependencies import get_db_manager, get_workspace_manager, get_skillflow, check_write_owner, check_read_owner
+from api.dependencies import get_db_manager, get_workspace_manager, get_skillflow
 from api.auth import CurrentUser, get_optional_user, creator_email
 from api.authz import require_reader
 from api.sse_manager import stream_manager
@@ -187,7 +186,6 @@ def meta_start(
     project = db.get_project(request.project_id)
     if not project:
         raise HTTPException(404, f"Project '{request.project_id}' not found")
-    check_write_owner(user, project)
 
     try:
         agent = MetaConversationAgent(user_lang=user.lang if user else None)
@@ -221,7 +219,6 @@ def meta_next(
     project = db.get_project(request.project_id)
     if not project:
         raise HTTPException(404, f"Project '{request.project_id}' not found")
-    check_write_owner(user, project)
 
     try:
         agent = _replay_agent(request.history, user_lang=user.lang if user else None)
@@ -255,7 +252,6 @@ def meta_force(
     project = db.get_project(request.project_id)
     if not project:
         raise HTTPException(404, f"Project '{request.project_id}' not found")
-    check_write_owner(user, project)
 
     try:
         agent = _replay_agent(request.history, user_lang=user.lang if user else None)
@@ -281,7 +277,6 @@ def revise_brief(
     project = db.get_project(request.project_id)
     if not project:
         raise HTTPException(404, f"Project '{request.project_id}' not found")
-    check_write_owner(user, project)
 
     try:
         agent = MetaConversationAgent(user_lang=user.lang if user else None)
@@ -358,7 +353,6 @@ def task_meta_start(
     project = db.get_project(request.project_id)
     if not project:
         raise HTTPException(404, f"Project '{request.project_id}' not found")
-    check_write_owner(user, project)
 
     owner = user.email if user else (creator_email(http_request) or "cli@local")
 
@@ -779,7 +773,6 @@ def get_pending_checkpoint(
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(404, "Project not found")
-    check_read_owner(user, request, project)
 
     sf = get_skillflow()
     run = sf.get_run(run_id) if run_id else sf.get_run_by_project(project_id)
@@ -859,7 +852,6 @@ def approve_checkpoint(
     if not project:
         raise HTTPException(404, "Project not found")
     checkpoint_phase("ownership")
-    check_write_owner(user, project)
 
     # skillflow's approve_checkpoint(run_id) has NO feedback parameter; only
     # reject_checkpoint(run_id, step_id, feedback) does. This handler accepted
@@ -1023,7 +1015,6 @@ def reject_checkpoint(
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(404, "Project not found")
-    check_write_owner(user, project)
 
     if request.run_id:
         selected = get_skillflow().get_run(request.run_id)

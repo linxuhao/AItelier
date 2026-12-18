@@ -306,16 +306,10 @@ def test_ordinary_concurrent_same_decision_requests_emit_once_and_select_one_bui
     assert len([r for r in sf.list_runs(pid) if r['graph_name']=='dpe_default_v2'])==1
 
 
-def test_real_meta_auth_and_state_controller_refuse_before_approval(normal,monkeypatch):
-    from api.auth import CurrentUser
+def test_real_state_controller_refuses_before_approval(normal,monkeypatch):
     from tests.unit.test_state_p3_checkpoint_entry import _bind_state_attempt, _as
     from tests.unit.test_normal_checkpoint_protocol import _approval_count
     sf,db,ws,pid,rid,root,client,cp,wakes=normal
-    app = client._transport.app.product_app
-    app.dependency_overrides[get_optional_user]=lambda:CurrentUser(email='foreign@invalid',display_name='Foreign',source='cloudflare')
-    assert approve(normal).status_code==404
-    assert sf.get_run(rid)['status']=='paused' and _approval_count(sf,rid)==0
-    app.dependency_overrides[get_optional_user]=lambda:None
     _bind_state_attempt(db,rid)
     _as(monkeypatch,'grok')
     response=approve(normal)

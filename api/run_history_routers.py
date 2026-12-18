@@ -1,15 +1,15 @@
 """Private actual-run history, separate from legacy execution-project summaries."""
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query
 from api.auth import get_optional_user
 from api.authz import require_writer
-from api.dependencies import get_db_manager, get_skillflow, owner_filter
+from api.dependencies import get_db_manager, get_skillflow
 from api.run_routers import _active_step_snapshot
 
 router = APIRouter(prefix="/api", tags=["Run history"], dependencies=[Depends(require_writer)])
 
 
 @router.get("/run-history")
-def run_history(request: Request, q: str = Query("", max_length=200),
+def run_history(q: str = Query("", max_length=200),
                 status: str = Query("", max_length=40), workflow: str = Query("", max_length=128),
                 state_project_id: str = Query("", max_length=128),
                 offset: int = Query(0, ge=0, le=100000), limit: int = Query(50, ge=1, le=100),
@@ -17,10 +17,8 @@ def run_history(request: Request, q: str = Query("", max_length=200),
     """Every real SkillFlow run once, including repeat/authoring/repo-less runs.
 
     A projection only: never initialize State tables, reconcile or launch work.
-    Restrict by the host's owner scope before adding private node identities.
     Filtering precedes paging; input/output/trace payloads are not returned.
     """
-    owner = owner_filter(user, request)
     with db.get_connection() as conn:
         projects = {row['project_id']: dict(row) for row in conn.execute(
             'SELECT project_id,name,repo_path,owner_email FROM runs')}
@@ -34,8 +32,6 @@ def run_history(request: Request, q: str = Query("", max_length=200),
     for run in sf.list_runs():
         pid = run.get('project_id')
         project = projects.get(pid, {})
-        if owner is not None and project.get('owner_email') != owner:
-            continue
         link = linked.get(run['id'], {})
         if state_project_id and link.get('project_id') != state_project_id:
             continue

@@ -58,7 +58,21 @@ diagram, with several projects and the plan's checks, is in
   it (the `find_verify` template).
   "Done" is a command's exit code, not a sentence.
 - **Separate contexts.** Your conversation, a project's state and one task's details never compete
-  for the same context window; each level compacts only what it needs.
+  for the same context window; each level compacts only what it needs. The steward's memory
+  outlives its sessions: your turns and its replies go into a git repository per owner, found
+  again with `memory_search` (BM25, plus a local embedding index if one is set), and a profile of
+  at most 4,000 characters rides in every snapshot
+  ([store](integrations/dsh-director/lib/memory/store.mjs); standalone, only with `memory:` set).
+  The director keeps what it must not lose outside its context, in the State DAG and its notes
+  (standalone: the work items and `notes` file), re-sent after every compaction; it and the
+  steward can grep their raw log from before compaction (`grep_chat_history`) and compact once on
+  going dormant above 32k tokens. A worker is spawned, not forked: it starts without its
+  director's history, and after a compaction is handed its plan's brief again. With the backend,
+  its `aitelier` provider declares a 1M-token window for every session (32,768 output tokens per
+  call by default), and each compacts at a share of it set in
+  [`roles.json`](integrations/dsh-director/roles.json): the director at 0.25 keeping no verbatim
+  tail, worker and steward at 0.5 (`AITELIER_DSH_COMPACT_RATIO` overrides the director's or
+  steward's, within 0.2-0.8); standalone, the DSH profile and the model set these instead.
 - **Small blast radius.** The steward, which reads your messages and, through the connections you
   add in the backend, mail and the web, has no file or shell tools on any project: it reaches a
   project only through a proposal you approve or a handoff to its director, and a connection tool

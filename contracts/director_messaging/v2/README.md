@@ -2,7 +2,7 @@
 
 This directory is the executable **statement** of the director-inbox lifecycle
 contract. It imports every normative rule of the exact verified v1 contract at
-`driver.inter-director-communication.contract@7` (contract hash
+`driver.inter-director-communication.contract@7` ([BASE_RULES.md](BASE_RULES.md)) (contract hash
 `feb4685515991484cb6182ba9824af0b368a239c547a86988289c7d5fd5711e1`) and adds
 only the delta below. The wire schema is `aitelier.director-messaging.v2`.
 Because v1 envelopes are closed, v1 clients must upgrade; v1 wire-schema

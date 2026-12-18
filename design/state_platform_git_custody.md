@@ -469,15 +469,20 @@ again in State:
   projects stores it in both repositories independently.
 - Base resolution and materialization use the requesting State `project_id`. A
   present same-project `state_git_custody` row resolves via that project's
-  platform repository; released same-project rows and unassigned legacy artifacts
-  are refused (released/malformed without Git, ref change or request write, and
-  uniformly for unassigned artifacts). A commit with no same-project custody row
-  — unknown and foreign-project commits alike — falls back to the bound source
+  platform repository; released/malformed same-project rows and unassigned legacy
+  artifacts with no custody row anywhere are refused (released/malformed without
+  Git, ref change or request write, and uniformly for unassigned artifacts). A
+  commit with no same-project custody row and no locally owned legacy artifact —
+  unknown and foreign-project custody commits alike, even one with an owning
+  attempt or bundle in another project — falls back to the bound source
   repository's `git rev-parse` validation exactly as in a no-custody project, so
   unknown and foreign remain indistinguishable (no State existence oracle: same
-  refusal text, events, Git commands and side effects) and plain commits present
-  in the bound source repository can serve as bases; project B still cannot
-  materialize project A's custody commit from A's platform repository. A producer
+  refusal text, events, Git commands and side effects, no foreign bundle digest)
+  and plain commits present in the bound source repository can serve as bases; a
+  legacy artifact owned by an attempt in the requesting project (with or without
+  a legacy artifact row) keeps the old-store path even when another project has
+  a custody row for the same commit; project B still cannot materialize project
+  A's custody commit from A's platform repository. A producer
   cannot name another project's custody-only commit as base except through that
   bound source validation. Base listing (3.1) returns only the requester's
   project commits. Project authorization uses State project ids from
@@ -531,8 +536,11 @@ again in State:
    authorize the project custody row, fetch incrementally from that project's
    platform repo into the destination, verify commit/tree/connectivity, preserve
    released/missing refusals and the unassigned legacy artifact refusal; commits
-   with no same-project custody row (unknown and foreign-project alike) fall back
-   to bound source rev-parse validation like a no-custody project.
+   with no same-project custody row and no locally owned legacy artifact
+   (unknown and foreign-project custody commits/attempts alike) fall back to bound
+   source rev-parse validation like a no-custody project, while a legacy artifact
+   owned by an attempt in the requesting project keeps the old-store path even
+   when another project has a custody row for the same commit.
 3. `core/state_service.py:1354-1374` `get_attempt.git_artifact`: `bundle_release`
    and `custody_metadata` read old + new ledgers/custody; new typed closure ref and
    `platform_git_repo` label; metadata only (no Git/bytes read); trusted vs public
@@ -841,9 +849,12 @@ performance number is frozen before measurement.
    delta against that ancestor then succeeds.
 4. **Per-project isolation (M1 overreach)**: project B's bundle naming a blob/tree
    that exists only in project A's repository is refused in B's quarantine
-   (missing object); a foreign-project custody commit and a random absent 40-hex
-   commit take the same fallback (bound source-repo rev-parse) with identical
-   refusal text/timing/side-effect; project B cannot materialize A's commit from
+   (missing object); a foreign-project custody commit — including one with an
+   owning attempt/bundle in project A — and a random absent 40-hex commit take
+   the same fallback (bound source-repo rev-parse) with identical refusal
+   text/timing/side-effect and no foreign bundle digest, while a legacy artifact
+   owned by an attempt in B still resolves as legacy even when A has a custody
+   row for the same commit; project B cannot materialize A's commit from
    A's platform repository (it only accepts it via bound source rev-parse if the
    commit is actually present in B's bound source repo); unowned migrated commit
    cannot be materialized; anonymous/unopened read refused; public projection

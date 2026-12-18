@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import random
 import re
 import sqlite3
 import stat
@@ -30,7 +31,7 @@ import time
 
 import pytest
 
-from core import closed_git, state_git_custody as custody
+from core import closed_git, state_git_artifacts, state_git_custody as custody
 from core.state_graph import StateConflict
 from core.state_privacy import PRIVATE_STATE_TABLES, PROJECTIONS, PUBLIC_STATE_TABLES
 
@@ -552,6 +553,126 @@ class TestSchemaConstraintsAndTriggers:
                     "INSERT INTO state_git_custody_releases(bundle_sha256,commit_sha,tree_sha,"
                     "released_at,actor,rule) VALUES(?,?,?,?,?,'r')",
                     (BUNDLE_1, COMMIT_2, TREE_1, NOW, "tester"))
+        finally:
+            conn.close()
+
+
+# ------------------------------------------------- C1 coexistence release skip
+class TestC1CoexistenceReleaseSkip:
+    """Old-store release selection never selects a present custody commit.
+
+    design/state_platform_git_custody.md sections 2.2 and 5.2: while both
+    stores coexist, a present ``state_git_custody`` row in any project wins
+    over old-store release selection; an absent or released custody row keeps
+    the ordinary no-live-consumer eligibility rules.
+    """
+
+    @staticmethod
+    def _conn(tmp_path):
+        from core.state_database import StateDatabase
+        from core.state_service import StateService
+        service = StateService(StateDatabase(str(tmp_path / "coexistence.sqlite")),
+                               actor="test", project_read_trusted=True)
+        conn = sqlite3.connect(service.db.db_path, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    @staticmethod
+    def _artifact(conn, commit, tree, data):
+        digest = hashlib.sha256(data).hexdigest()
+        state_git_artifacts.store_candidate(conn, {
+            "commit_sha": commit, "tree_sha": tree, "bundle_sha256": digest,
+            "retained_ref": state_git_artifacts.typed_ref(digest),
+            "bundle_bytes": data,
+        })
+        return digest
+
+    @staticmethod
+    def _present_custody(conn, project_id, commit, tree, digest):
+        repo_key = "p-" + hashlib.sha256(project_id.encode()).hexdigest()
+        conn.execute(
+            "INSERT INTO state_git_projects(project_id,repo_key,created_at) VALUES(?,?,?)",
+            (project_id, repo_key, NOW))
+        conn.execute(
+            "INSERT INTO state_git_custody(project_id,commit_sha,tree_sha,bundle_sha256,"
+            "closure_sha256,intake_kind,base_commit_sha,ref_name,state,created_at,released_at) "
+            "VALUES(?,?,?,?,?,'bootstrap',NULL,?,'present',?,NULL)",
+            (project_id, commit, tree, digest, "d" * 64,
+             custody.custody_ref(commit), NOW))
+
+    def test_release_plan_skips_present_custody_commit_in_any_project(self, tmp_path):
+        conn = self._conn(tmp_path)
+        try:
+            skipped_commit, skipped_tree = "c" * 40, "d" * 40
+            control_commit, control_tree = "e" * 40, "f" * 40
+            skipped_data = random.Random(31).randbytes(64 * 1024)
+            control_data = random.Random(32).randbytes(64 * 1024)
+            skipped_digest = self._artifact(conn, skipped_commit, skipped_tree, skipped_data)
+            control_digest = self._artifact(conn, control_commit, control_tree, control_data)
+            before = state_git_artifacts.release_plan(conn)
+            assert set(before["digests"]) == {skipped_digest, control_digest}
+            # The custody row names a different project on purpose: C1 skips by
+            # commit across every project, not only the artifact's own project.
+            self._present_custody(conn, "other-project", skipped_commit, skipped_tree,
+                                  skipped_digest)
+            plan = state_git_artifacts.release_plan(conn)
+            assert plan["digests"] == [control_digest]
+            assert plan["rows"] == 1 and plan["eligible_rows"] == 1
+            assert [row["commit_sha"] for row in plan["selected"]] == [control_commit]
+        finally:
+            conn.close()
+
+    def test_released_custody_row_does_not_make_the_artifact_ineligible(self, tmp_path):
+        conn = self._conn(tmp_path)
+        try:
+            commit, tree = "1" * 40, "2" * 40
+            data = random.Random(33).randbytes(64 * 1024)
+            digest = self._artifact(conn, commit, tree, data)
+            self._present_custody(conn, "project-a", commit, tree, digest)
+            assert state_git_artifacts.release_plan(conn)["digests"] == []
+            conn.execute("UPDATE state_git_custody SET state='released',released_at=? "
+                         "WHERE project_id=? AND commit_sha=?", (NOW, "project-a", commit))
+            plan = state_git_artifacts.release_plan(conn)
+            assert plan["digests"] == [digest]
+            assert plan["rows"] == 1
+        finally:
+            conn.close()
+
+    def test_release_bundles_apply_skips_present_custody_commit(self, tmp_path):
+        conn = self._conn(tmp_path)
+        try:
+            skipped_commit, skipped_tree = "3" * 40, "4" * 40
+            control_commit, control_tree = "5" * 40, "6" * 40
+            skipped_data = random.Random(34).randbytes(64 * 1024)
+            control_data = random.Random(35).randbytes(64 * 1024)
+            skipped_digest = self._artifact(conn, skipped_commit, skipped_tree, skipped_data)
+            control_digest = self._artifact(conn, control_commit, control_tree, control_data)
+            self._present_custody(conn, "other-project", skipped_commit, skipped_tree,
+                                  skipped_digest)
+            result = state_git_artifacts.release_bundles(
+                conn, actor="fixture:release", admin=True, retention_days=0)
+            assert result["released_rows"] == 1
+            assert result["digests"] == [control_digest]
+            # The skipped commit's old payload, custody row and artifact row stay
+            # untouched; only the control commit left the old store.
+            assert state_git_artifacts.load_stored_bundle(conn, skipped_digest) == skipped_data
+            assert [row["bundle_sha256"] for row in conn.execute(
+                "SELECT bundle_sha256 FROM state_git_bundle_store")] == [skipped_digest]
+            assert conn.execute("SELECT tree_sha FROM state_git_artifacts WHERE commit_sha=?",
+                                (skipped_commit,)).fetchone()[0] == skipped_tree
+            assert conn.execute("SELECT count(*) FROM state_git_artifacts").fetchone()[0] == 2
+            assert conn.execute(
+                "SELECT count(*) FROM state_git_custody WHERE project_id='other-project' "
+                "AND commit_sha=? AND state='present'", (skipped_commit,)).fetchone()[0] == 1
+            releases = [dict(row) for row in conn.execute(
+                "SELECT bundle_sha256,commit_sha,rule FROM state_git_bundle_releases")]
+            assert [(row["bundle_sha256"], row["commit_sha"]) for row in releases] == [
+                (control_digest, control_commit)]
+            assert releases[0]["rule"] == "no-live-consumer@2/retention=unbounded"
+            with pytest.raises(StateConflict, match="released"):
+                state_git_artifacts.load_stored_bundle(conn, control_digest)
+            assert state_git_artifacts.release_plan(conn)["digests"] == []
         finally:
             conn.close()
 

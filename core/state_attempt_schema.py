@@ -251,6 +251,17 @@ CREATE TABLE IF NOT EXISTS state_git_custody_migration_marker (
     CHECK((active=1 AND cleared_at IS NULL AND cleared_by IS NULL)
           OR (active=0 AND cleared_at IS NOT NULL AND cleared_by IS NOT NULL))
 );
+CREATE TABLE IF NOT EXISTS state_git_custody_maintenance_gate (
+    gate_id INTEGER PRIMARY KEY CHECK(gate_id = 1),
+    active INTEGER NOT NULL CHECK(active IN (0,1)),
+    set_at TEXT NOT NULL,
+    set_by TEXT NOT NULL,
+    set_reason TEXT NOT NULL,
+    cleared_at TEXT,
+    cleared_by TEXT,
+    CHECK((active=1 AND cleared_at IS NULL AND cleared_by IS NULL)
+          OR (active=0 AND cleared_at IS NOT NULL AND cleared_by IS NOT NULL))
+);
 CREATE TABLE IF NOT EXISTS state_git_custody_releases (
     bundle_sha256 TEXT PRIMARY KEY
         CHECK(length(bundle_sha256)=64 AND bundle_sha256 NOT GLOB '*[^0-9a-f]*'),

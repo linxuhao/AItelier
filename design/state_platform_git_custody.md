@@ -177,6 +177,20 @@ add:
   by a bare `StateDatabase()` connection; on switch day the backend must be
   restarted once (or `StateService` initialized once) before the marker CLI can
   be used (section 6).
+- Private single-row `state_git_custody_maintenance_gate(gate_id INTEGER PRIMARY
+  KEY CHECK(gate_id = 1), active INTEGER NOT NULL CHECK(active IN (0,1)), set_at
+  TEXT NOT NULL, set_by TEXT NOT NULL, set_reason TEXT NOT NULL, cleared_at TEXT,
+  cleared_by TEXT)` with the same active/cleared audit CHECK pairing as the
+  migration marker (and no public projection). It is the durable release/GC pause
+  gate used by the backup pair (section 7): while active, old-store release
+  (`release_plan`/`release_bundles`) and per-project GC/repack maintenance
+  (`core.state_git_custody_backup.require_gc_maintenance_allowed`) are paused,
+  while custody intake and materialization continue. `core.state_git_custody_backup`
+  exposes the read/set/clear lifecycle and `tools/backup_platform_custody.py`
+  acquires and releases it around a backup; a crash leaves it active fail-closed
+  and `--clear-gate` clears it explicitly. Like the marker table, it is created
+  only when `StateService` initializes the State schema, not by a bare
+  `StateDatabase()` opener.
 - Private append-only ledger `state_git_custody_releases(bundle_sha256 PK,
   commit_sha, tree_sha, released_at, actor, rule)` with no-update/no-delete
   triggers, mirroring the old ledger's shape. Old `state_git_bundle_releases` is
@@ -848,6 +862,24 @@ paused, while deliveries may continue:
 4. Resume release/GC; record DB snapshot time, per-repo snapshot times, refs and
    digests in the backup manifest.
 
+Implementation (`core/state_git_custody_backup.py`, CLI
+`tools/backup_platform_custody.py`): the gate is the single-row private table
+`state_git_custody_maintenance_gate`; `state_git_artifacts.release_plan`/
+`release_bundles` return an explicit empty plan while it is active (carrying
+`paused_by_maintenance_gate` and the gate row) and the GC guard helper refuses
+maintenance while paused. The database snapshot uses
+`sqlite3.Connection.backup` to a standalone DELETE-journal file verified with
+`PRAGMA integrity_check` (never a raw copy of the live DB). Each per-project
+repository snapshot is `git bundle create --all` into the backup set,
+recording its refs (from the bundle header), SHA-256, size and start/end
+timestamps; the manifest also records the DB snapshot digest/times, the gate
+audit fields and the restore restart requirement. The gate is released in a
+`finally` block (a crash leaves the durable row active for explicit clearing).
+`tools/backup_platform_custody.py --restore` verifies the backup set digests,
+copies the static DB snapshot, clears the backup's own active gate row inside
+that snapshot, restores each project repository from its bundle and runs restore
+verification; `--verify-restore` runs the read-only verification alone.
+
 Ordering rationale: a DB present row is committed only after its Git objects/ref
 are durable, so DB snapshot first then repo snapshot guarantees every present row
 in the DB snapshot has its ref and objects in the repo snapshot as long as release
@@ -855,10 +887,18 @@ and GC are paused. (A quiesced full-stop backup is also valid.) Restore
 verification: open the restored DB, for every present custody row verify the
 project repo/ref exists, commit/tree match, closure is complete (missing check;
 full fsck on restore) and closure checksum matches; a missing/corrupt ref refuses
-that commit by name and never silently falls back. Historical old rows remain
-self-contained in the DB backup (inline bytes or old store). `core/state_schema_setup.py`
-requires a backend restart after replacing a DB file in place; the restore runbook
-says so. The retention reaper's delete patterns must exclude the custody root.
+that commit by name and never silently falls back. A DB backup without the
+matching repository snapshot in the manifest refuses the affected commits by
+name (never falls back to the old store or a bound source repository). Historical
+old rows remain self-contained in the DB backup (inline bytes or old store) and
+their store bytes are never modified by backup. `core/state_schema_setup.py`
+caches schema setup per file identity, so replacing a DB file in place
+(`cp`/`sqlite3 .restore` over the live path) requires a backend restart; restore
+to a fresh path and point the backend at it, or replace the file and restart the
+backend. The restore runbook states this on the manifest, module/CLI help and
+here. The retention reaper's `IMMUNE_PATTERNS` names `state-git-custody` and
+`state-git-custody/*` so no managed class or delete branch can touch the custody
+root.
 
 ## 8. Measurable acceptance (implementation must witness, not claim)
 
@@ -975,7 +1015,9 @@ performance number is frozen before measurement.
 9. **Backup/restore**: with release and GC paused (backend running, deliveries
    continuing), DB backup first then per-project repo snapshots; restore all
    present rows and materialize one; a DB backup missing the repo snapshot refuses
-   affected commits by name; ordering rule tested; restore requires restart.
+   affected commits by name; ordering rule tested; restore requires restart
+   (in-place DB file replacement is not re-initialized while the backend runs
+   because `core/state_schema_setup` caches schema setup per file identity).
 
 ## 9. Staged rollout and reversibility
 

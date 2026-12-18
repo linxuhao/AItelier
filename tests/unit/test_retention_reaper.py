@@ -12,10 +12,11 @@ Four criteria, one group each:
      candidate when nothing under ``release-watch/outcomes/`` mentions the run
      directory name; a referenced run is kept as ``referenced-by-outcome``.
   c4 IMMUNE SET — ``state-report-evidence/``, ``aitelier.db*``, ``artifacts/``,
-     ``dsh-drivers/*/sessions`` and ``dsh-drivers/*/todo`` never become
-     candidates. The witness is a live deletion run with every retention forced
-     to zero: the immune entries are still there, and every path handed to the
-     single deletion primitive was enumerated under a managed root.
+     ``state-git-custody/``, ``dsh-drivers/*/sessions`` and
+     ``dsh-drivers/*/todo`` never become candidates. The witness is a live
+     deletion run with every retention forced to zero: the immune entries are
+     still there, and every path handed to the single deletion primitive was
+     enumerated under a managed root.
   c5 CITED SUBTREES — an outcome that cites ``runs/<id>/<segment>/demo`` keeps that
      subtree and makes the REST of the run reclaimable (``uncited-remainder``); a
      run cited only at its own directory keeps every byte. The class report states
@@ -171,6 +172,8 @@ def _independent(path: str) -> bool:
     if rel == "state-report-evidence" or rel.startswith("state-report-evidence/"):
         return True
     if rel == "artifacts" or rel.startswith("artifacts/"):
+        return True
+    if rel == "state-git-custody" or rel.startswith("state-git-custody/"):
         return True
     if len(top) >= 3 and top[0] == "dsh-drivers" and top[2] in ("sessions", "todo"):
         return True
@@ -683,6 +686,9 @@ IMMUNE_FIXTURES = (
     "aitelier.db",
     "aitelier.db-wal",
     "artifacts/old-artifact",
+    "state-git-custody",
+    "state-git-custody/p-" + "a" * 64 + ".git",
+    "state-git-custody/quarantine",
     "dsh-drivers/dsh-aaaaaaaaaaaa/sessions/old-session",
     "dsh-drivers/dsh-aaaaaaaaaaaa/todo/old-plan",
 )
@@ -751,6 +757,85 @@ def test_the_only_deletions_are_under_a_managed_root(home: Path, monkeypatch) ->
         assert not _independent(rel), rel
 
 
+def test_custody_root_survives_dry_run_and_delete_and_is_never_reported(
+        home: Path, tmp_path: Path) -> None:
+    """Platform Git custody root and its contents are immune, stale mtimes or not."""
+    now = time.time()
+    root = home / "state-git-custody"
+    repo = root / ("p-" + "b" * 64 + ".git")
+    custody_ref = repo / "refs" / "aitelier" / "custody"
+    custody_ref.mkdir(parents=True)
+    ref_file = custody_ref / ("c" * 40)
+    ref_file.write_text("d" * 40 + "\n")
+    (repo / "objects" / "pack").mkdir(parents=True)
+    (repo / "objects" / "pack" / "pack-1.pack").write_bytes(b"PACK" * 256)
+    (root / "quarantine" / "intake-1").mkdir(parents=True)
+    (root / "quarantine" / "intake-1" / "intake.lock").write_bytes(b"")
+    (root / ".init.lock").write_bytes(b"")
+    # Age the custody root and every entry far past every retention window.
+    for path in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True) + [root]:
+        _set_age(path, FAR_PAST, now)
+    assert reaper.is_immune("state-git-custody")
+    assert reaper.is_immune("state-git-custody/" + repo.name)
+    assert reaper.is_immune(f"state-git-custody/{repo.name}/objects/pack/pack-1.pack")
+    assert reaper.is_immune("state-git-custody/quarantine/intake-1/intake.lock")
+    assert not any(reaper.is_immune(cls.rel_root) for cls in reaper.MANAGED_CLASSES)
+
+    control = _make_dir(home / "scratch", "old-work", now=now, days=FAR_PAST)
+    recent = _make_dir(home / "scratch", "recent-work", now=now, days=INSIDE)
+    custody_before = _snapshot(root)
+    home_before = _snapshot(home)
+
+    zero = {cls.name: 0.0 for cls in reaper.MANAGED_CLASSES}
+    dry = reaper.run(home, now=now, delete=False, retention=zero)
+    assert _snapshot(home) == home_before, "dry run must not touch custody or anything else"
+    assert dry["mode"] == "dry-run"
+    assert "state-git-custody" not in dry["classes"]
+    reported = [
+        record["path"]
+        for class_report in dry["classes"].values()
+        for record in _records(class_report)
+    ]
+    assert reported and not any(path.startswith("state-git-custody") for path in reported)
+
+    # The literal --delete CLI path, with stale entries in the custody root.
+    report_path = tmp_path / "reports" / "reaper-custody.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "deploy.retention_reaper",
+            "--home",
+            str(home),
+            "--json",
+            str(report_path),
+            "--delete",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert _snapshot(root) == custody_before, "custody root contents must survive --delete"
+    assert ref_file.read_text() == "d" * 40 + "\n"
+    assert (repo / "objects" / "pack" / "pack-1.pack").read_bytes() == b"PACK" * 256
+    assert not control.exists(), "the expired scratch entry is the control and must go"
+    assert recent.is_dir()
+    payload = json.loads(report_path.read_text())
+    assert payload["mode"] == "delete"
+    assert "state-git-custody" not in payload["classes"]
+    assert "state-git-custody" in payload["immune"]
+    assert "state-git-custody/*" in payload["immune"]
+    all_reported = [
+        record["path"]
+        for class_report in payload["classes"].values()
+        for record in _records(class_report)
+    ]
+    assert all_reported and not any(path.startswith("state-git-custody") for path in all_reported)
+    assert sorted(all_reported) == ["scratch/old-work", "scratch/recent-work"]
+
+
 def test_the_immune_set_is_out_of_reach_not_switched_off() -> None:
     """Structural half of c4: no managed root and no import can reach the immune set."""
     for cls in reaper.MANAGED_CLASSES:
@@ -758,7 +843,9 @@ def test_the_immune_set_is_out_of_reach_not_switched_off() -> None:
         assert not reaper.is_immune(cls.rel_root), cls.name
 
     # The module's own pattern list and an independent spelling must agree.
-    for rel in IMMUNE_FIXTURES + ("dsh-drivers/dsh-1/sessions/s-1", "dsh-drivers/dsh-1/todo/t-1"):
+    for rel in IMMUNE_FIXTURES + (
+            "dsh-drivers/dsh-1/sessions/s-1", "dsh-drivers/dsh-1/todo/t-1",
+            "state-git-custody/child", "state-git-custody/p-" + "f" * 64 + ".git/objects"):
         assert reaper.is_immune(rel), rel
         assert _independent(rel), rel
     for rel in ("scratch/old", "godot-control/evidence/" + "a" * 32):

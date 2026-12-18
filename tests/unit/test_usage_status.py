@@ -532,9 +532,9 @@ def test_t19_scheduler_mount(monkeypatch):
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     import core.scheduler as sc
 
-    def ids(**kw):
+    def ids():
         s = AsyncIOScheduler()
-        sc._add_scheduler_job(s, {"scheduler_type": "interval", "scheduler_interval": 5}, **kw)
+        sc._add_scheduler_job(s, {"scheduler_type": "interval", "scheduler_interval": 5})
         return s, [j.id for j in s.get_jobs()]
 
     async def run():

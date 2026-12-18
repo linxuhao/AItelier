@@ -303,7 +303,7 @@ async def test_the_sweep_is_bounded_and_not_run_on_every_tick(live, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_every_scheduler_entry_sweeps(live, monkeypatch):
+async def test_the_poller_sweeps(live, monkeypatch):
     import core.scheduler as sc
     monkeypatch.setattr(sc, "db", live["db"])
     monkeypatch.setattr(sc, "get_skillflow", lambda: live["sf"])

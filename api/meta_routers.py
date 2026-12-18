@@ -333,15 +333,6 @@ def _replay_task_agent(history: list[HistoryTurn],
     return agent
 
 
-def _check_task_owner(user: CurrentUser | None, db: DBManager, task_id: int):
-    """Raise 404 if user is authenticated and does not own the task. No-op for CLI."""
-    if user is not None:
-        with db.get_connection() as conn:
-            row = conn.execute("SELECT owner_email FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        if not row or row["owner_email"] != user.email:
-            raise HTTPException(status_code=404, detail="Task not found")
-
-
 @router.post("/task/start", response_model=TaskMetaResponse)
 def task_meta_start(
     request: TaskMetaStartRequest,
@@ -408,7 +399,6 @@ def task_meta_next(
     db: DBManager = Depends(get_db_manager),
 ):
     """Continue task meta conversation."""
-    _check_task_owner(user, db, request.task_id)
 
     try:
         agent = _replay_task_agent(request.history, user_lang=user.lang if user else None)
@@ -445,7 +435,6 @@ def task_meta_force(
     db: DBManager = Depends(get_db_manager),
 ):
     """Force task meta completion."""
-    _check_task_owner(user, db, request.task_id)
 
     try:
         agent = _replay_task_agent(request.history, user_lang=user.lang if user else None)
@@ -851,7 +840,6 @@ def approve_checkpoint(
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(404, "Project not found")
-    checkpoint_phase("ownership")
 
     # skillflow's approve_checkpoint(run_id) has NO feedback parameter; only
     # reject_checkpoint(run_id, step_id, feedback) does. This handler accepted

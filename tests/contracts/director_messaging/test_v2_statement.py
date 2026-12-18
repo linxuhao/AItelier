@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 import json
 
 import jsonschema
@@ -42,6 +43,19 @@ def test_v1_vectors_with_only_version_expectations_changed_pass_v2_fake():
     expected = sum(len(scenario["steps"]) for scenario in vectors["scenarios"])
     assert run_vectors(FakeHarness(), vectors) == expected
     assert expected >= 25
+
+
+def test_v1_vector_scenarios_are_preserved_before_v2_delta_vectors():
+    # Pinned values derived from v1's vectors.json at d170a0eed with only the
+    # wire/conformance version strings and the two `detail.message`
+    # explanations ("bad-mode", "bad-first") changed: v2 keeps those five
+    # scenarios verbatim, then adds exactly one delta scenario.
+    v2 = load_vectors()
+    assert v2["project_ids"] == ["alpha", "beta", "gamma"]
+    assert len(v2["scenarios"]) == 6
+    preserved = json.dumps(v2["scenarios"][:-1], sort_keys=True, separators=(",", ":"))
+    assert hashlib.sha256(preserved.encode()).hexdigest() == (
+        "174864a010117d06dc168982930ee8cabefd43c63f9310ff00196b0e37955e5c")
 
 
 def test_v2_schema_is_closed_and_declares_delta_fields():

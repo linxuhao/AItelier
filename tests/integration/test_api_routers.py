@@ -56,3 +56,23 @@ def test_create_task_with_brief(client: TestClient):
     assert response.status_code == 200
     data = response.json()
     assert data["project_id"] == "brief_proj"
+
+def test_create_task_requires_existing_project(client: TestClient):
+    """A task for a nonexistent project is refused (no auto-create)."""
+    response = client.post("/api/tasks", json={"project_id": "missing_proj", "prompt": "test"})
+    assert response.status_code == 404
+
+def test_list_tasks_with_limit_and_offset(client: TestClient):
+    """limit/offset page through the task list without overlap."""
+    for i in range(5):
+        client.post("/api/projects", json={"project_id": f"pag_proj_{i}"})
+        client.post("/api/tasks", json={"project_id": f"pag_proj_{i}", "prompt": f"task {i}"})
+    first = client.get("/api/tasks", params={"limit": 2, "offset": 0})
+    second = client.get("/api/tasks", params={"limit": 2, "offset": 2})
+    assert first.status_code == 200 and second.status_code == 200
+    assert len(first.json()) == 2 and len(second.json()) == 2
+    assert not {t["id"] for t in first.json()} & {t["id"] for t in second.json()}
+
+def test_step_output_nonexistent_task_404(client: TestClient):
+    response = client.get("/api/tasks/99999/steps/1/output")
+    assert response.status_code == 404

@@ -179,7 +179,8 @@ _scheduler_instance: AsyncIOScheduler | None = None
 # Run ids whose generated pipeline has already been registered on completion
 # (fire-once guard for the scheduler-owned generator registration hook).
 _registered_gen_runs: set[str] = set()
-# Per-user scheduler registry for wake support
+# Per-user scheduler registry for wake support. Its only production caller
+# (web_api) was removed 2026-12-18; kept with its tests pending a decision.
 _user_scheduler_map: dict[str, AsyncIOScheduler] = {}
 
 # SF-26 / tick serialization. The interval job and the wake-on-confirm 'date'

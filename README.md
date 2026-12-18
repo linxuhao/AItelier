@@ -33,11 +33,26 @@ run one ([Deterministic pipelines (SkillFlow)](docs/pipelines.md)).
 ## Three levels: steward, director, worker
 
 ```mermaid
-flowchart LR
-    you(["You"]) <-->|"dashboard, Slack, WeChat"| S["<b>Steward</b><br/>conversation, reads every project<br/><i>keeps:</i> memory (git repo, memory_search)<br/>+ profile in every snapshot<br/><i>context:</i> compacts at 0.5, 12k tail"]
-    S -->|"proposal / handoff"| D["<b>Director</b><br/>plans, dispatches, checks<br/><i>keeps:</i> State DAG + notes,<br/>re-sent after every compaction<br/><i>context:</i> compacts at 0.25, last step only"]
-    D -->|"one frozen plan"| W["<b>Worker</b><br/>edits, tests, commits<br/><i>keeps:</i> plan brief, re-sent after compaction<br/><i>context:</i> fresh session (spawned, not forked)<br/>compacts at 0.5, default tail"]
+flowchart TB
+    you(["You"]) <-->|"dashboard, Slack, WeChat"| S
+    S["<b>Steward</b><br/>conversation, reads every project"]
+    D["<b>Director</b><br/>plans, dispatches, checks"]
+    W["<b>Worker</b><br/>edits, tests, commits"]
+    S -->|"proposal / handoff"| D
+    D -->|"one frozen plan"| W
     W -->|"commit + report"| D
+
+    S -.- S1("<b>memory</b><br/>git repo per owner,<br/>found by memory_search")
+    S -.- S2("<b>profile</b><br/>in every snapshot")
+    S -.- S3("<b>context</b><br/>compacts at 0.5, 12k tail")
+    D -.- D1("<b>State DAG</b><br/>re-sent after every compaction")
+    D -.- D2("<b>notes</b><br/>re-sent after every compaction")
+    D -.- D3("<b>context</b><br/>compacts at 0.25, last step only")
+    W -.- W1("<b>plan brief</b><br/>re-sent after compaction")
+    W -.- W2("<b>context</b><br/>fresh session (spawned, not forked),<br/>compacts at 0.5, default tail")
+
+    classDef feature stroke-dasharray: 4 3
+    class S1,S2,S3,D1,D2,D3,W1,W2 feature
 ```
 
 Compaction points are shares of the 1M-token window the backend gives each session

@@ -368,11 +368,18 @@ hashing, normalization or quarantine work.
      row (if any) and add the custody row after promotion with the computed closure
      digest, leaving the artifact `bundle_sha256` untouched;
    - when a present `state_git_custody` row already exists for the commit
-     (repair re-delivery), read every closure object already stored in the
-     project repository and recompute its Git object hash (streaming
-     `cat-file --batch`); missing, unreadable, corrupt or hash-mismatched objects
-     refuse the re-delivery explicitly. Replacing damaged packs is deferred to a
-     maintenance candidate and is never reported as a successful repair;
+     (repair re-delivery), verify the delivered bundle's own verified closure
+     bytes independently of the project repository (for a full bundle, a
+     standalone quarantine repository with no project alternate) and read every
+     closure object stored in the project repository to recompute its Git object
+     hash (streaming `cat-file --batch`). Missing objects are promoted; corrupt
+     or hash-mismatched pack/object content is never reported as a successful
+     repair: under the exclusive project repository lock the damaged pack(s)/
+     loose objects are replaced atomically from the verified bundle bytes (see
+     5.2 recovery (c)). A re-delivery whose descriptor digest or closure digest
+     conflicts with the custody row refuses explicitly and leaves the project
+     repository unchanged. Replacement is a maintenance-candidate capability of
+     the repair re-delivery path, not a per-delivery full-repository `git fsck`;
    - **no per-delivery full-repository `git fsck`**: `git fsck <commit>` scans
      unrelated objects and would make every delivery cost grow with repository
      size (an unrelated corrupt loose object makes it fail); incoming-object
@@ -463,13 +470,16 @@ hashing, normalization or quarantine work.
      explicit `commit_released` refusal and no side effects. Released bytes never
      silently reappear and the old row is never returned as if present; the
      producer must submit a new commit. A **present** artifact whose project repo
-     lost objects may be repaired by an exact re-delivery of the same commit
-     (`intake_kind=repair`, verified tree/closure, missing objects promoted)
-     because it is not released. Before a repair of an existing present custody
-     row is reported successful, verification reads and content-hash verifies
-     closure contents already in the project repository; corrupted objects whose
-     ids still resolve are refused explicitly, and replacing damaged packs is
-     deferred to a maintenance candidate rather than claimed as repaired.
+     lost objects or has corrupt pack/object content may be repaired by an exact
+     re-delivery of the same commit (`intake_kind=repair`, verified tree/closure
+     from the admitted bundle bytes, missing objects promoted) because it is not
+     released. Before a repair of an existing present custody row is reported
+     successful, verification reads and content-hash verifies closure contents
+     already in the project repository. Corrupted pack/object content is
+     replaced atomically under the exclusive project repository lock from the
+     verified bundle bytes (first-launch maintenance-candidate pack replacement,
+     section 5.2 recovery (c)); mismatched content digest/closure refuses
+     explicitly and leaves the repository unchanged.
    - **Released ref deletion** uses the same exclusive lock ordering: re-check
      under the lock that the custody row is released, no present row exists and no
      live intake exists for (project, commit), then delete the custody ref; a
@@ -699,7 +709,15 @@ release continues unchanged, including the C1 skip rule for commits with a
 present custody row. Acceptance 8.6 and the destructive half of 8.5 gate any
 later enablement, not the first launch. C2 (keep each project's newest present
 commit when new-store release is enabled) stays in this design for that future
-enablement.
+enablement. Per-project maintenance (periodic `git fsck --strict --no-reflogs`
+recorded in `state_git_fsck_runs`, and first-launch pack consolidation recorded
+in `state_git_gc_runs`) is driven by `tools/maintain_platform_custody.py`: its
+default/no-action mode is a read-only inventory/plan that writes nothing and
+runs no Git command; explicit `--fsck`/`--repack` actions only write accounting
+records when combined with `--apply` and the feature flag is explicitly
+enabled. Consolidation verifies that every ref and every present custody closure
+survives before recording `result=ok`; fsck failure records `ok=0`/`errors>0`
+and logs/alerts naming the project.
 
 **Periodic full fsck (M9)**: because dedup leaves one stored object shared by many
 versions, one corrupt object can affect many commits. Run `git fsck --strict
@@ -712,11 +730,18 @@ corrupt/missing commit by name, never silently falling back. Recovery paths:
 (a) restore the consistent DB + project repository backup pair (section 7);
 (b) during the pre-M5 window, re-export the verified old stored bundle; (c) for a
 present (not released) artifact, an exact repair re-delivery of the same commit
-promotes missing objects, while corrupted content whose objects still resolve in
-the project repository is refused explicitly until the maintenance-candidate
-pack-replacement path exists; (d) released artifacts stay released (re-delivery
-refused; old ledger immutable). The old-store 30-day unit keeps running; its
-release pass calls both old and new release paths until the old store is empty.
+promotes missing objects and atomically replaces corrupted pack/object content
+under the exclusive project repository lock from the verified bundle bytes
+(replacement packs are built/indexed in a private staging repository, corrupt
+packs and corrupt loose objects are moved aside while verified replacements are
+installed, healthy objects in a corrupted pack are salvaged, a corrupt object
+outside the repaired closure refuses explicitly, and closure content/closure
+digest/refs/full `git fsck --strict --no-reflogs` must pass or everything is
+rolled back); a re-delivery whose content digest/closure mismatches the custody
+row refuses explicitly and leaves the repository unchanged; (d) released
+artifacts stay released (re-delivery refused; old ledger immutable). The
+old-store 30-day unit keeps running; its release pass calls both old and new
+release paths until the old store is empty.
 
 ## 6. Migration (separate owner approval)
 
@@ -1007,11 +1032,16 @@ performance number is frozen before measurement.
 8. **Periodic fsck and corruption**: inject corruption into an unrelated object:
    normal delivery and materialization of a healthy commit still succeed (no
    per-delivery full-repo fsck); scheduled `git fsck --strict --no-reflogs` detects
-   it, records failure/alerts; materialization of the corrupt commit refuses by
-   name; recovery from the backup pair restores it; an exact repair re-delivery
-   while present restores missing objects and refuses corrupted-content
-   re-delivery (damaged pack replacement is deferred to a maintenance candidate);
-   released commit remains refused.
+   it, records failure (`ok=0`, `errors>0`)/logs/alerts naming the project;
+   materialization of the corrupt commit refuses by name; recovery from the
+   backup pair restores it; an exact repair re-delivery while present restores
+   missing objects and atomically replaces corrupted pack/objects from the
+   verified bundle bytes (after repair materialization returns the exact tree
+   and `git fsck --strict --no-reflogs` is clean), while a re-delivery with
+   mismatched content digest/closure refuses explicitly with the repository
+   unchanged; released commit remains refused; first-launch pack consolidation
+   (`git repack -a -d` only) preserves every ref and present closure and records
+   before/after accounting in `state_git_gc_runs`.
 9. **Backup/restore**: with release and GC paused (backend running, deliveries
    continuing), DB backup first then per-project repo snapshots; restore all
    present rows and materialize one; a DB backup missing the repo snapshot refuses

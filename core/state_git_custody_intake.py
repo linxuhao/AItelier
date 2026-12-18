@@ -23,7 +23,11 @@ atomic rename, so a concurrent sweeper can never observe an unlocked published
 directory or touch a live staging creator.  Repair re-delivery performs the
 whole-closure content verification under the shared project repository lock and
 re-checks intake, released, closure and ref preconditions under the exclusive
-lock before mutating objects, refs or rows.
+lock before mutating objects, refs or rows. For a present (not released)
+custody commit, a full repair re-delivery is also indexed into a standalone
+quarantine repository (no project alternate) so its verified closure bytes can
+atomically replace corrupted pack/object content under the exclusive lock; a
+mismatched digest/closure refuses explicitly with the repository unchanged.
 """
 from __future__ import annotations
 
@@ -50,6 +54,7 @@ from core.state_graph import StateConflict, now
 __all__ = [
     "MAX_BUNDLE_BYTES",
     "QUARANTINE_DIRNAME", "INTAKE_LOCK_FILENAME", "QUARANTINE_REPO_DIRNAME",
+    "REPAIR_SOURCE_REPO_DIRNAME", "REPAIR_STAGING_PREFIX",
     "TEMP_QUARANTINE_PREFIX", "TOMBSTONE_PREFIX",
     "BUNDLE_COPY_NAME", "COPY_CHUNK_BYTES", "SCRATCH_REF",
     "BASE_REFUSAL_MESSAGE", "RELEASED_TOKEN",
@@ -64,6 +69,8 @@ QUARANTINE_DIRNAME = "quarantine"
 INTAKE_LOCK_FILENAME = "intake.lock"
 QUARANTINE_REPO_DIRNAME = "repo.git"
 QUARANTINE_HOOKS_DIRNAME = "aitelier-hooks"
+REPAIR_SOURCE_REPO_DIRNAME = "repair-source.git"
+REPAIR_STAGING_PREFIX = ".aitelier-repair-"
 BUNDLE_COPY_NAME = "input.bundle"
 # Bounded streaming copy chunk (1 MiB): the source bundle is never read whole
 # into Python memory.
@@ -416,6 +423,8 @@ class CustodyIntake:
     closure_sha256: str | None = None
     source_prereqs: tuple[str, ...] = ()
     verification: dict | None = None
+    repair_source_repo: Path | None = None
+    repair_source_complete: bool = False
     _lock_fd: int | None = field(default=None, repr=False)
     _closed: bool = field(default=False, repr=False)
 
@@ -1208,6 +1217,303 @@ def _fetch_bundle_into_quarantine(qrepo: Path, bundle_copy: Path, commit: str) -
         raise StateConflict(f"platform Git custody bundle fetch failed: {tail}") from exc
 
 
+def _run_git_with_files(cwd, args, *, stdin_path=None, stdout_path=None,
+                        capture=False, text=True):
+    """Run one Git plumbing command under closed_env() with file-backed pipes.
+
+    Bundle packs and pack-objects streams can be hundreds of MiB; they go
+    through temporary files or real file descriptors rather than Python memory.
+    """
+    argv = [custody._GIT, "--no-pager", "--no-replace-objects",
+            "-C", str(cwd), *[str(a) for a in args]]
+    stdin_fh = stdout_fh = None
+    kwargs = {"stderr": subprocess.PIPE, "env": closed_git.closed_env(),
+              "timeout": GIT_TIMEOUT_SEC}
+    try:
+        if stdin_path is not None:
+            stdin_fh = open(stdin_path, "rb")
+            kwargs["stdin"] = stdin_fh
+        if stdout_path is not None:
+            stdout_fh = open(stdout_path, "wb")
+            kwargs["stdout"] = stdout_fh
+        if capture:
+            kwargs["stdout"] = subprocess.PIPE
+            if text:
+                kwargs["text"] = True
+                kwargs["encoding"] = "utf-8"
+                kwargs["errors"] = "replace"
+        return subprocess.run(argv, **kwargs)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise StateConflict(
+            f"platform Git custody Git operation unavailable: {type(exc).__name__}") from exc
+    finally:
+        if stdin_fh is not None:
+            stdin_fh.close()
+        if stdout_fh is not None:
+            stdout_fh.close()
+
+
+def _bundle_pack_offset(bundle_path: Path) -> int:
+    """Offset of the PACK stream after the validated v2 bundle header."""
+    try:
+        fh = open(bundle_path, "rb")
+    except OSError as exc:
+        raise StateConflict("Git bundle quarantine copy is unreadable") from exc
+    with fh:
+        first = fh.readline(HEADER_LINE_MAX + 1)
+        if (len(first) > HEADER_LINE_MAX or first != b"# v2 git bundle\n"):
+            raise StateConflict("Git bundle header must be a standard v2 bundle")
+        total = len(first)
+        while True:
+            line = fh.readline(HEADER_LINE_MAX + 1)
+            if not line:
+                raise StateConflict("Git bundle header is truncated")
+            total += len(line)
+            if total > HEADER_MAX_BYTES:
+                raise StateConflict("Git bundle header is too large")
+            if len(line) > HEADER_LINE_MAX:
+                raise StateConflict("Git bundle header line is too large")
+            if not line.endswith(b"\n"):
+                raise StateConflict("Git bundle header is malformed")
+            if line == b"\n":
+                break
+            content = line[:-1]
+            if b"\r" in content:
+                raise StateConflict("Git bundle header is malformed")
+        return fh.tell()
+
+
+def _create_repair_source(intake: CustodyIntake) -> Path:
+    """Index the admitted bundle's pack into a standalone quarantine repository.
+
+    Unlike the ordinary quarantine repository this one has NO alternate to the
+    project repository: every byte it contains comes from the admitted bundle
+    copy, so a repair re-delivery can be verified and used as a pack-replacement
+    source even when the project repository's pack/object content is corrupt.
+    """
+    path = intake.quarantine_path / REPAIR_SOURCE_REPO_DIRNAME
+    if os.path.lexists(path):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+    custody._init_bare_repo(path)
+    os.chmod(path, 0o700)
+    offset = _bundle_pack_offset(intake.bundle_copy_path)
+    with open(intake.bundle_copy_path, "rb") as branch:
+        branch.seek(offset)
+        try:
+            finished = subprocess.run(
+                [custody._GIT, "--no-pager", "--no-replace-objects",
+                 "-C", str(path), "index-pack", "--stdin", "--fix-thin"],
+                stdin=branch, capture_output=True, env=closed_git.closed_env(),
+                timeout=GIT_TIMEOUT_SEC, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise StateConflict(
+                "repair re-delivery bundle pack could not be indexed: "
+                f"{type(exc).__name__}") from exc
+    if finished.returncode != 0:
+        detail = (finished.stderr or finished.stdout or b"").decode(
+            "utf-8", "replace").strip().splitlines()
+        tail = detail[-1][:300] if detail else f"exit {finished.returncode}"
+        raise StateConflict(
+            f"repair re-delivery bundle pack could not be indexed: {tail}")
+    return path
+
+
+def _local_object_ids(repo: Path) -> set[str]:
+    """Object ids physically stored in one repository's own object store."""
+    ids: set[str] = set()
+    objects = repo / "objects"
+    if not objects.is_dir():
+        return ids
+    for entry in objects.iterdir():
+        if (len(entry.name) != 2 or entry.is_symlink()
+                or not entry.is_dir()
+                or any(ch not in "0123456789abcdef" for ch in entry.name)):
+            continue
+        for child in entry.iterdir():
+            if (child.is_file() and not child.is_symlink()
+                    and len(child.name) == 38
+                    and all(ch in "0123456789abcdef" for ch in child.name)):
+                ids.add(entry.name + child.name)
+    pack_dir = objects / "pack"
+    if pack_dir.is_dir():
+        for idx in sorted(pack_dir.glob("*.idx")):
+            result = _run_git_with_files(
+                repo, ["show-index"], stdin_path=idx, capture=True, text=True)
+            if result.returncode != 0:
+                raise StateConflict(
+                    "platform Git custody pack index is unreadable: "
+                    + _checked(result, "pack index read"))
+            for line in (result.stdout or "").splitlines():
+                fields = line.split()
+                if len(fields) >= 2 and _COMMIT_RE.fullmatch(fields[1]):
+                    ids.add(fields[1])
+                elif line.strip():
+                    raise StateConflict(
+                        "platform Git custody pack index listing is malformed")
+    return ids
+
+
+def _scan_objects_segment(repo: Path, oids: list[str],
+                          expected: dict[str, tuple[str, int]] | None = None):
+    """Read and hash-verify a prefix of ``oids`` with one cat-file --batch.
+
+    Returns ``(valid, failure)`` where ``valid`` maps oid -> (type, size) for
+    every object verified before the first failure and ``failure`` is None or
+    ``(oid, reason)``.  Corrupt packs make Git's ``cat-file --batch`` exit
+    early; the caller restarts after the failed oid, so one corrupt object does
+    not hide other corrupt objects in the same closure.
+    """
+    if not oids:
+        return {}, None
+    git = custody._GIT
+    env = closed_git.closed_env()
+    argv = [git, "--no-pager", "--no-replace-objects", "-C", str(repo),
+            "cat-file", "--batch"]
+    with tempfile.TemporaryFile() as listing, \
+            tempfile.TemporaryFile() as err_file:
+        for oid in oids:
+            listing.write(oid.encode("ascii") + b"\n")
+        listing.seek(0)
+        process = subprocess.Popen(
+            argv, stdin=listing, stdout=subprocess.PIPE, stderr=err_file, env=env)
+        timed_out: list[bool] = []
+        lock = threading.Lock()
+
+        def expire():
+            with lock:
+                timed_out.append(True)
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(GIT_TIMEOUT_SEC, expire)
+        timer.daemon = True
+        timer.start()
+        valid: dict[str, tuple[str, int]] = {}
+        failure = None
+        returncode = None
+        try:
+            for oid in oids:
+                header = process.stdout.readline(4097)
+                if not header or len(header) > 4096:
+                    failure = (oid, f"object {oid} is missing or corrupt")
+                    break
+                line = header.decode("ascii", "replace").rstrip("\n")
+                fields = line.split(" ")
+                if len(fields) == 2 and fields[0] == oid and fields[1] == "missing":
+                    failure = (oid, f"object {oid} is missing or corrupt")
+                    break
+                if (len(fields) != 3 or fields[0] != oid
+                        or fields[1] not in ("commit", "tree", "blob")
+                        or not fields[2].isdigit()):
+                    failure = (oid, f"object {oid} is missing or corrupt")
+                    break
+                kind = fields[1]
+                size = int(fields[2])
+                if expected is not None:
+                    expected_kind, expected_size = expected[oid]
+                    if kind != expected_kind or size != expected_size:
+                        failure = (oid, f"object {oid} is missing or corrupt")
+                        break
+                digest = hashlib.sha1()
+                digest.update(f"{kind} {size}\0".encode("ascii"))
+                remaining = size
+                truncated = False
+                while remaining > 0:
+                    chunk = process.stdout.read(min(COPY_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        truncated = True
+                        break
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                if truncated:
+                    failure = (
+                        oid, f"object {oid} is missing or corrupt (truncated content)")
+                    break
+                if process.stdout.read(1) != b"\n":
+                    failure = (
+                        oid, f"object {oid} is missing or corrupt (malformed separator)")
+                    break
+                if digest.hexdigest() != oid:
+                    failure = (oid, f"object {oid} is corrupt (object hash mismatch)")
+                    break
+                valid[oid] = (kind, size)
+            if failure is None and process.stdout.read(1):
+                failure = (
+                    oids[-1], "unexpected trailing closure object output")
+        except Exception as exc:  # noqa: BLE001 - report as an unreadable object
+            current = oids[len(valid)] if len(valid) < len(oids) else oids[-1]
+            failure = (current, f"closure object read failed: {type(exc).__name__}")
+        finally:
+            timer.cancel()
+            if failure is not None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+            try:
+                returncode = process.wait(timeout=10)
+            except Exception:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    returncode = process.wait(timeout=5)
+                except Exception:
+                    returncode = -1
+        if timed_out:
+            raise StateConflict(
+                "platform Git custody closure content verification exceeded "
+                f"{GIT_TIMEOUT_SEC}s")
+        if failure is not None and returncode not in (0, None):
+            # Keep the object-level failure reason; the stderr tail only helps
+            # when Git exited before emitting any object header.
+            if len(valid) == 0:
+                err_file.seek(0)
+                detail = err_file.read(4096).decode("utf-8", "replace").strip()
+                if detail:
+                    failure = (failure[0], f"{failure[1]} ({detail[-200:]})")
+        return valid, failure
+
+
+def _scan_objects(repo: Path, oids, *,
+                  expected: dict[str, tuple[str, int]] | None = None):
+    """Hash-verify every oid; return ``(valid_metadata, failures)``."""
+    ordered = list(oids)
+    valid: dict[str, tuple[str, int]] = {}
+    failures: dict[str, str] = {}
+    remaining = ordered
+    while remaining:
+        segment_valid, failure = _scan_objects_segment(repo, remaining, expected)
+        valid.update(segment_valid)
+        if failure is None:
+            break
+        failed_oid, reason = failure
+        failures[failed_oid] = reason
+        if failed_oid not in remaining:
+            break
+        index = remaining.index(failed_oid)
+        remaining = remaining[index + 1:]
+    return valid, failures
+
+
+def _closure_content_failures(repo: Path, closure: dict[str, tuple[str, int]]):
+    if not isinstance(closure, dict) or not closure:
+        raise StateConflict(
+            "platform Git custody closure content verification has no objects")
+    _valid, failures = _scan_objects(repo, sorted(closure), expected=closure)
+    return [(oid, failures[oid]) for oid in sorted(closure) if oid in failures]
+
+
 def _closure_missing(repo: Path, commit: str) -> None:
     result = _closed_run(repo, "rev-list", "--objects", "--missing=print",
                          "--no-object-names", commit)
@@ -1336,22 +1642,38 @@ def verify_intake(intake: CustodyIntake, *, expected_tree: str | None = None,
                 is_delta=(intake.descriptor_kind == "delta"))
             if intake.base_commit_sha is not None:
                 _project_prereq_check(verified, prereqs, intake.base_commit_sha)
+            present_custody = (custody_row is not None
+                               and custody_row["state"] == "present")
+            # A repair re-delivery of a present custody commit with a full
+            # bundle is verified and stored from a standalone quarantine repo
+            # (NO project alternate): the project repository may have corrupt
+            # pack/object content and must not be trusted as verification input.
+            standalone_repair = present_custody and intake.descriptor_kind == "full"
             qdir = intake.quarantine_path
-            qrepo = qdir / QUARANTINE_REPO_DIRNAME
-            hooks = qdir / QUARANTINE_HOOKS_DIRNAME
-            _create_quarantine_repo(qrepo, verified, hooks)
-            _fetch_bundle_into_quarantine(qrepo, intake.bundle_copy_path, intake.commit_sha)
-            _verify_quarantine_repo(qrepo, verified, hooks)
-            if custody.ref_value(qrepo, SCRATCH_REF) != intake.commit_sha:
-                raise StateConflict("Git bundle fetch did not produce the candidate ref")
+            if standalone_repair:
+                repair_source = _create_repair_source(intake)
+                intake.repair_source_repo = repair_source
+                intake.repair_source_complete = True
+                check_repo = repair_source
+            else:
+                qrepo = qdir / QUARANTINE_REPO_DIRNAME
+                hooks = qdir / QUARANTINE_HOOKS_DIRNAME
+                _create_quarantine_repo(qrepo, verified, hooks)
+                _fetch_bundle_into_quarantine(
+                    qrepo, intake.bundle_copy_path, intake.commit_sha)
+                _verify_quarantine_repo(qrepo, verified, hooks)
+                if custody.ref_value(qrepo, SCRATCH_REF) != intake.commit_sha:
+                    raise StateConflict(
+                        "Git bundle fetch did not produce the candidate ref")
+                check_repo = qrepo
             resolved = _closed_run(
-                qrepo, "rev-parse", "--verify", "--quiet",
+                check_repo, "rev-parse", "--verify", "--quiet",
                 intake.commit_sha + "^{commit}")
             if resolved.returncode != 0 or resolved.stdout.strip() != intake.commit_sha:
                 raise StateConflict(
                     "Git bundle candidate commit does not match the reported artifact")
             tree_result = _closed_run(
-                qrepo, "rev-parse", "--verify", "--quiet",
+                check_repo, "rev-parse", "--verify", "--quiet",
                 intake.commit_sha + "^{tree}")
             tree = tree_result.stdout.strip()
             if tree_result.returncode != 0 or not _COMMIT_RE.fullmatch(tree):
@@ -1362,16 +1684,40 @@ def verify_intake(intake: CustodyIntake, *, expected_tree: str | None = None,
             if artifact is not None and artifact["tree_sha"] != tree:
                 raise StateConflict(
                     "delivered commit tree conflicts with the retained artifact row")
-            if custody_row is not None and custody_row["state"] == "present" \
-                    and custody_row["tree_sha"] != tree:
+            if present_custody and custody_row["tree_sha"] != tree:
                 raise StateConflict(
                     "delivered commit tree conflicts with the existing custody row")
-            _closure_missing(qrepo, intake.commit_sha)
-            closure = custody.closure_digest(qrepo, intake.commit_sha)
-            if custody_row is not None and custody_row["state"] == "present" \
-                    and custody_row["closure_sha256"] != closure:
+            _closure_missing(check_repo, intake.commit_sha)
+            closure = custody.closure_digest(check_repo, intake.commit_sha)
+            if present_custody and custody_row["closure_sha256"] != closure:
                 raise StateConflict(
                     "delivered commit closure digest conflicts with the custody row")
+            if standalone_repair:
+                verified_closure = custody.closure_objects(
+                    check_repo, intake.commit_sha)
+                content_failures = _closure_content_failures(
+                    check_repo, verified_closure)
+                if content_failures:
+                    raise StateConflict(
+                        "repair re-delivery bundle closure content is invalid: "
+                        + content_failures[0][1])
+            elif present_custody:
+                # Delta repair: index the admitted pack standalone as the
+                # replacement source and verify every closure object it carries.
+                repair_source = _create_repair_source(intake)
+                intake.repair_source_repo = repair_source
+                verified_closure = custody.closure_objects(qrepo, intake.commit_sha)
+                local_ids = _local_object_ids(repair_source)
+                subset = {oid: verified_closure[oid]
+                          for oid in verified_closure if oid in local_ids}
+                if subset:
+                    _valid, subset_failures = _scan_objects(
+                        repair_source, sorted(subset), expected=subset)
+                    if subset_failures:
+                        failed = sorted(subset_failures)[0]
+                        raise StateConflict(
+                            "repair re-delivery bundle closure content is invalid: "
+                            + subset_failures[failed])
             # Never compare the closure digest against artifact.bundle_sha256:
             # an old/migrated row's digest has the historical normalized-bundle
             # meaning and is deliberately left untouched.
@@ -1471,13 +1817,23 @@ def _missing_project_objects(repo: Path, oids: list[str]) -> list[str]:
     result = _closed_run(
         repo, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)",
         input=listing)
-    if result.returncode != 0:
-        lines = (result.stderr or result.stdout or "").strip().splitlines()
-        tail = lines[-1][:300] if lines else f"exit {result.returncode}"
-        raise StateConflict(
-            f"platform Git custody project object inspection failed: {tail}")
-    lines = result.stdout.splitlines()
-    if len(lines) != len(oids):
+    lines = (result.stdout or "").splitlines() if result.returncode == 0 else []
+    if result.returncode != 0 or len(lines) != len(oids):
+        # A corrupt pack/object can make cat-file abort before listing every
+        # closure object. Fall back to physical presence (loose file or pack
+        # index entry): a corrupt-but-present object is NOT missing and is
+        # handled by content verification / pack replacement instead.
+        try:
+            local = _local_object_ids(repo)
+        except StateConflict:
+            local = None
+        if local is not None:
+            return [oid for oid in oids if oid not in local]
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            tail = detail[-1][:300] if detail else f"exit {result.returncode}"
+            raise StateConflict(
+                f"platform Git custody project object inspection failed: {tail}")
         raise StateConflict(
             "platform Git custody project object inspection returned unexpected output")
     missing: list[str] = []
@@ -1489,8 +1845,24 @@ def _missing_project_objects(repo: Path, oids: list[str]) -> list[str]:
               and fields[1] in ("commit", "tree", "blob") and fields[2].isdigit()):
             continue
         else:
+            # Treat a malformed per-object reply like an abort: derive missing
+            # from physical presence rather than failing before corruption
+            # repair can inspect the closure contents.
+            try:
+                local = _local_object_ids(repo)
+            except StateConflict:
+                local = None
+            if local is not None:
+                return [x for x in oids if x not in local]
             raise StateConflict(
                 "platform Git custody project object inspection is malformed")
+    if missing:
+        try:
+            local = _local_object_ids(repo)
+        except StateConflict:
+            local = None
+        if local is not None:
+            missing = [oid for oid in missing if oid not in local]
     return missing
 
 
@@ -1622,113 +1994,15 @@ def _verify_closure_contents(repo: Path, closure: dict[str, tuple[str, int]]) ->
     Streams ``git cat-file --batch`` in bounded chunks under the closed backend
     environment with replace objects disabled. Any missing, unreadable,
     malformed, size/type-mismatched or hash-mismatched object refuses with
-    StateConflict instead of reporting a successful repair re-delivery.
+    StateConflict. Corrupt pack/object content of a present custody commit is
+    repaired from an exact verified repair re-delivery under the exclusive repo
+    lock; see ``_replace_corrupt_objects_locked``.
     """
-    if not isinstance(closure, dict) or not closure:
+    failures = _closure_content_failures(repo, closure)
+    if failures:
+        _oid, reason = failures[0]
         raise StateConflict(
-            "platform Git custody closure content verification has no objects")
-    oids = sorted(closure)
-    git = custody._GIT
-    env = closed_git.closed_env()
-    argv = [git, "--no-pager", "--no-replace-objects", "-C", str(repo),
-            "cat-file", "--batch"]
-    with tempfile.TemporaryFile() as listing, \
-            tempfile.TemporaryFile() as err_file:
-        for oid in oids:
-            listing.write(oid.encode("ascii") + b"\n")
-        listing.seek(0)
-        process = subprocess.Popen(
-            argv, stdin=listing, stdout=subprocess.PIPE, stderr=err_file, env=env)
-        timed_out: list[bool] = []
-        lock = threading.Lock()
-
-        def expire():
-            with lock:
-                timed_out.append(True)
-            try:
-                process.kill()
-            except OSError:
-                pass
-
-        timer = threading.Timer(GIT_TIMEOUT_SEC, expire)
-        timer.daemon = True
-        timer.start()
-        failure = None
-        returncode = None
-        try:
-            for oid in oids:
-                expected_kind, expected_size = closure[oid]
-                header = process.stdout.readline(4097)
-                if not header or len(header) > 4096:
-                    failure = f"object {oid} is missing or corrupt"
-                    break
-                line = header.decode("ascii", "replace").rstrip("\n")
-                fields = line.split(" ")
-                if (len(fields) != 3 or fields[0] != oid
-                        or fields[1] != expected_kind
-                        or fields[2] != str(expected_size)):
-                    failure = f"object {oid} is missing or corrupt"
-                    break
-                digest = hashlib.sha1()
-                digest.update(
-                    f"{expected_kind} {expected_size}\0".encode("ascii"))
-                remaining = expected_size
-                truncated = False
-                while remaining > 0:
-                    chunk = process.stdout.read(min(COPY_CHUNK_BYTES, remaining))
-                    if not chunk:
-                        truncated = True
-                        break
-                    digest.update(chunk)
-                    remaining -= len(chunk)
-                if truncated:
-                    failure = f"object {oid} is missing or corrupt (truncated content)"
-                    break
-                if process.stdout.read(1) != b"\n":
-                    failure = f"object {oid} is missing or corrupt (malformed separator)"
-                    break
-                if digest.hexdigest() != oid:
-                    failure = f"object {oid} is corrupt (object hash mismatch)"
-                    break
-            if failure is None and process.stdout.read(1):
-                failure = "unexpected trailing closure object output"
-        except Exception as exc:
-            failure = f"closure object read failed: {type(exc).__name__}"
-        finally:
-            timer.cancel()
-            if failure is not None:
-                try:
-                    process.kill()
-                except OSError:
-                    pass
-            try:
-                process.stdout.close()
-            except OSError:
-                pass
-            try:
-                returncode = process.wait(timeout=10)
-            except Exception:
-                try:
-                    process.kill()
-                except OSError:
-                    pass
-                try:
-                    returncode = process.wait(timeout=5)
-                except Exception:
-                    returncode = -1
-        if timed_out:
-            raise StateConflict(
-                "platform Git custody closure content verification exceeded "
-                f"{GIT_TIMEOUT_SEC}s")
-        if failure is not None:
-            raise StateConflict(
-                f"platform Git custody closure content verification failed: {failure}")
-        if returncode != 0:
-            err_file.seek(0)
-            detail = err_file.read(4096).decode("utf-8", "replace").strip()
-            tail = detail[-300:] if detail else f"exit {returncode}"
-            raise StateConflict(
-                "platform Git custody closure content verification failed: " + tail)
+            f"platform Git custody closure content verification failed: {reason}")
 
 
 def _cleanup_committed_intake(intake: CustodyIntake) -> list[str]:
@@ -1828,6 +2102,249 @@ def _verify_promoted_closure(repo: Path, intake: CustodyIntake) -> None:
     if project_digest != intake.closure_sha256:
         raise StateConflict(
             "promoted project closure digest differs from the verified closure")
+
+
+def _pack_members(repo: Path) -> dict[Path, set[str]]:
+    """Map each project pack file to the object ids listed in its index."""
+    pack_dir = repo / "objects" / "pack"
+    members: dict[Path, set[str]] = {}
+    if not pack_dir.is_dir():
+        return members
+    for pack in sorted(pack_dir.glob("*.pack")):
+        idx = pack.with_suffix(".idx")
+        if not idx.is_file():
+            raise StateConflict(
+                "platform Git custody project pack index is missing")
+        result = _run_git_with_files(
+            repo, ["show-index"], stdin_path=idx, capture=True, text=True)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            tail = detail[-1][:300] if detail else f"exit {result.returncode}"
+            raise StateConflict(
+                f"platform Git custody project pack index is unreadable: {tail}")
+        oids: set[str] = set()
+        for line in (result.stdout or "").splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and _COMMIT_RE.fullmatch(fields[1]):
+                oids.add(fields[1])
+            elif line.strip():
+                raise StateConflict(
+                    "platform Git custody project pack index is malformed")
+        members[pack] = oids
+    return members
+
+
+def _refs_snapshot(repo: Path) -> list[tuple[str, str]]:
+    result = _run_git_with_files(
+        repo, ["for-each-ref", "--format=%(objectname) %(refname)"],
+        capture=True, text=True)
+    if result.returncode != 0:
+        raise StateConflict(
+            "platform Git custody ref snapshot failed: "
+            + _checked(result, "ref snapshot"))
+    rows = []
+    for line in (result.stdout or "").splitlines():
+        target, sep, name = line.partition(" ")
+        if not sep:
+            raise StateConflict("platform Git custody ref snapshot is malformed")
+        rows.append((target.strip(), name.strip()))
+    return sorted(rows)
+
+
+def _build_pack_file(source_repo: Path, oids: list[str],
+                     work_dir: Path) -> Path:
+    """Build one pack file from exact object ids in ``source_repo``.
+
+    Output goes through files (bounded memory); the pack is indexed into a
+    fresh temporary index repository later, never into the project repository
+    while its corrupt pack still contains colliding object ids.
+    """
+    token = secrets.token_hex(8)
+    listing = work_dir / f"oids-{token}.txt"
+    pack_file = work_dir / f"pack-{token}.pack"
+    listing.write_text("\n".join(sorted(set(oids))) + "\n", encoding="ascii")
+    packed = _run_git_with_files(
+        source_repo,
+        ["-c", "pack.threads=1", "pack-objects", "--stdout"],
+        stdin_path=listing, stdout_path=pack_file, text=False)
+    if packed.returncode != 0:
+        detail = (packed.stderr or b"").decode("utf-8", "replace").strip()
+        tail = detail[-300:] if detail else f"exit {packed.returncode}"
+        raise StateConflict(
+            f"platform Git custody replacement pack creation failed: {tail}")
+    try:
+        listing.unlink()
+    except OSError:
+        pass
+    return pack_file
+
+
+def _index_replacement_packs(pack_files: list[Path],
+                             work_dir: Path) -> list[Path]:
+    """Index replacement pack files in a fresh repo and return .pack/.idx files."""
+    if not pack_files:
+        return []
+    index_repo = work_dir / "index.git"
+    custody._init_bare_repo(index_repo)
+    os.chmod(index_repo, 0o700)
+    for pack_file in pack_files:
+        indexed = _run_git_with_files(
+            index_repo, ["-c", "pack.threads=1", "index-pack", "--stdin"],
+            stdin_path=pack_file, capture=True, text=True)
+        if indexed.returncode != 0:
+            detail = (indexed.stderr or indexed.stdout or "").strip()
+            tail = detail[-300:] if detail else f"exit {indexed.returncode}"
+            raise StateConflict(
+                f"platform Git custody replacement pack indexing failed: {tail}")
+    pack_dir = index_repo / "objects" / "pack"
+    if not pack_dir.is_dir():
+        raise StateConflict(
+            "platform Git custody replacement pack indexing produced no pack")
+    return [path for path in sorted(pack_dir.iterdir()) if path.is_file()]
+
+
+def _replace_corrupt_objects_locked(intake: CustodyIntake, repo: Path,
+                                    closure: dict[str, tuple[str, int]],
+                                    corrupt_oids: set[str]) -> dict:
+    """Atomically replace corrupt pack/object content from verified bundle bytes.
+
+    Called under the project repository exclusive lock for an existing present
+    (not released) custody commit whose closure content verification failed.
+    The admitted bundle was independently indexed into
+    ``intake.repair_source_repo`` (no project alternate) and closure-verified;
+    every corrupted closure object must exist there with matching content.
+    Replacement packs are built and indexed in a private staging repository
+    (never while colliding with the corrupt project pack), then corrupt packs
+    and corrupt loose objects are moved aside and the new pack files are
+    installed with renames. The closure content, closure digest, refs and a
+    full ``git fsck --strict --no-reflogs`` must pass, otherwise every change
+    is rolled back and the repository is left untouched.
+
+    Healthy objects in a corrupted pack that are not part of the repaired
+    closure are salvaged into a replacement pack; a corrupt object outside the
+    repaired closure refuses explicitly before anything is changed.
+    """
+    source_repo = intake.repair_source_repo
+    if source_repo is None or not os.path.lexists(source_repo):
+        raise StateConflict(
+            "repair re-delivery cannot replace corrupted content: the bundle "
+            "carries no verified standalone copy of the commit closure")
+    corrupt_oids = set(corrupt_oids)
+    if not corrupt_oids:
+        return {}
+    source_local = _local_object_ids(source_repo)
+    missing_source = sorted(oid for oid in corrupt_oids if oid not in source_local)
+    if missing_source:
+        raise StateConflict(
+            "repair re-delivery bundle does not contain verified bytes for "
+            f"corrupt object {missing_source[0]}")
+    _source_valid, source_failures = _scan_objects(
+        source_repo, sorted(corrupt_oids),
+        expected={oid: closure[oid] for oid in corrupt_oids})
+    if source_failures:
+        failed = sorted(source_failures)[0]
+        raise StateConflict(
+            "repair re-delivery bundle closure content is invalid: "
+            + source_failures[failed])
+
+    pack_members = _pack_members(repo)
+    bad_pack_paths = {
+        pack for pack, members in pack_members.items() if members & corrupt_oids
+    }
+    bad_pack_members: set[str] = set()
+    for pack in bad_pack_paths:
+        bad_pack_members |= pack_members[pack]
+    salvage_candidates = sorted(
+        oid for oid in bad_pack_members if oid not in corrupt_oids)
+    salvage_valid, salvage_failures = _scan_objects(repo, salvage_candidates)
+    if salvage_failures:
+        failed = sorted(salvage_failures)[0]
+        raise StateConflict(
+            "platform Git custody cannot safely replace corrupted pack: object "
+            f"{failed} outside the verified repair content is corrupt "
+            f"({salvage_failures[failed]})")
+    salvage_oids = set(salvage_valid)
+    need_source = set(corrupt_oids)
+
+    refs_before = _refs_snapshot(repo)
+    pack_dir = repo / "objects" / "pack"
+    before_pack_files = (
+        {entry.name for entry in pack_dir.iterdir()} if pack_dir.is_dir() else set())
+    staging = Path(tempfile.mkdtemp(
+        prefix=REPAIR_STAGING_PREFIX, dir=str(repo)))
+    pack_stage: dict[Path, Path] = {}
+    loose_stage: dict[Path, Path] = {}
+    try:
+        os.chmod(staging, 0o700)
+        # Build and index replacement packs in staging (no project collision).
+        pack_files = [_build_pack_file(source_repo, sorted(need_source), staging)]
+        if salvage_oids:
+            pack_files.append(
+                _build_pack_file(repo, sorted(salvage_oids), staging))
+        replacement_files = _index_replacement_packs(pack_files, staging)
+        removed = staging / "removed"
+        os.mkdir(removed, 0o700)
+        # Move corrupt packs and corrupt loose objects out of the object store,
+        # then install the already-indexed replacement pack files by rename.
+        for pack_path in sorted(bad_pack_paths):
+            stem = pack_path.with_suffix("")
+            for related in sorted(pack_path.parent.glob(stem.name + ".*")):
+                destination = removed / related.name
+                os.rename(related, destination)
+                pack_stage[related] = destination
+        for oid in sorted(corrupt_oids):
+            loose = repo / "objects" / oid[:2] / oid[2:]
+            if os.path.lexists(loose):
+                destination = removed / ("loose-" + oid)
+                os.rename(loose, destination)
+                loose_stage[loose] = destination
+        if pack_dir.is_dir() is False:
+            os.mkdir(pack_dir, 0o700)
+        for built in replacement_files:
+            os.replace(built, pack_dir / built.name)
+        remaining = _closure_content_failures(repo, closure)
+        if remaining:
+            raise StateConflict(
+                f"repaired repository still has corrupt object {remaining[0][0]}: "
+                f"{remaining[0][1]}")
+        _verify_promoted_closure(repo, intake)
+        fsck = _run_git_with_files(
+            repo, ["fsck", "--strict", "--no-reflogs"], capture=True, text=True)
+        if fsck.returncode != 0:
+            lines = ((fsck.stderr or "") + "\n" + (fsck.stdout or "")).strip().splitlines()
+            detail = lines[0][:300] if lines else f"exit {fsck.returncode}"
+            raise StateConflict(
+                f"repaired repository fsck is not clean: {detail}")
+        if _refs_snapshot(repo) != refs_before:
+            raise StateConflict(
+                "repaired repository refs changed during pack replacement")
+    except BaseException:
+        if pack_dir.is_dir():
+            for entry in list(pack_dir.iterdir()):
+                if entry.name not in before_pack_files:
+                    try:
+                        entry.unlink()
+                    except OSError:
+                        pass
+        for original, staged in pack_stage.items():
+            if os.path.lexists(staged):
+                os.rename(staged, original)
+        for original, staged in loose_stage.items():
+            original.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(staged):
+                os.rename(staged, original)
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    new_pack_files = (
+        sorted(entry.name for entry in pack_dir.iterdir()
+               if entry.name not in before_pack_files)
+        if pack_dir.is_dir() else [])
+    shutil.rmtree(staging, ignore_errors=True)
+    return {
+        "repaired_objects": sorted(corrupt_oids),
+        "replaced_packs": sorted(pack.name for pack in bad_pack_paths),
+        "replacement_pack_files": new_pack_files,
+    }
 
 
 def _commit_promotion_locked(intake: CustodyIntake, repo: Path, *,
@@ -1981,7 +2498,11 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
     commits the final ref plus short SQLite transaction. If missing objects had
     to be packed before a repair content verification, the exclusive lock is
     released again for the content verification under the shared lock and then
-    re-acquired with a fresh precondition check before the mutation.
+    re-acquired with a fresh precondition check before the mutation. If that
+    verification finds corrupt pack/object content on a present commit, the
+    exclusive lock is re-acquired and the damaged pack/objects are replaced
+    atomically from the verified standalone repair bundle before the final
+    transaction.
     """
     _require_enabled("custody intake promotion")
     if not isinstance(intake, CustodyIntake):
@@ -1998,7 +2519,10 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
     expected_repo_key = custody.repo_key(intake.project_id)
     typed_closure_ref = custody.closure_ref(intake.closure_sha256)
     expected_ref_name = custody.custody_ref(intake.commit_sha)
-    qrepo = intake.quarantine_path / QUARANTINE_REPO_DIRNAME
+    source_repo = (intake.repair_source_repo
+                   if (intake.repair_source_repo is not None
+                       and intake.repair_source_complete)
+                   else intake.quarantine_path / QUARANTINE_REPO_DIRNAME)
 
     committed = False
     result = None
@@ -2011,17 +2535,24 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
             repo = custody.verified_project_repo(intake.project_id, intake.root)
             _assert_intake_live(intake)
             existing_present_custody = _read_promotion_preconditions(intake, repo)
-            closure = custody.closure_objects(qrepo, intake.commit_sha)
+            closure = custody.closure_objects(source_repo, intake.commit_sha)
             missing_oids = _missing_project_objects(repo, sorted(closure))
             if not missing_oids:
-                _verify_promoted_closure(repo, intake)
                 if existing_present_custody:
-                    # Repair re-delivery of a present custody commit must verify
-                    # actual contents/hashes of every closure object, refusing
-                    # a corrupt pack instead of reporting successful repair.
-                    # This read-only verification stays under the shared lock.
-                    _verify_closure_contents(repo, closure)
-                    content_verified = True
+                    # Repair re-delivery of a present custody commit verifies
+                    # actual contents/hashes of every closure object under the
+                    # shared lock. Corrupt pack/object content is not reported
+                    # as success; it is replaced under the exclusive lock below
+                    # from the verified standalone repair-source bundle bytes.
+                    try:
+                        _verify_closure_contents(repo, closure)
+                        _verify_promoted_closure(repo, intake)
+                        content_verified = True
+                    except StateConflict as exc:
+                        if "closure content verification failed" not in str(exc):
+                            raise
+                else:
+                    _verify_promoted_closure(repo, intake)
 
         needs_content_verify_after_exclusive = False
         # Phase 2: exclusive lock for re-checks and mutations.
@@ -2041,30 +2572,12 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
             if missing_oids:
                 _require_free_space(intake.root, intake.source_size,
                                     floor_override=free_floor)
-                _pack_missing_objects(qrepo, repo, missing_oids,
+                _pack_missing_objects(source_repo, repo, missing_oids,
                                       free_floor=free_floor)
                 content_verified = False
-            _verify_promoted_closure(repo, intake)
             if existing_present_custody and not content_verified:
                 needs_content_verify_after_exclusive = True
             else:
-                result = _commit_promotion_locked(
-                    intake, repo,
-                    expected_ref_name=expected_ref_name,
-                    typed_closure_ref=typed_closure_ref,
-                    expected_repo_key=expected_repo_key,
-                    missing_oids=missing_oids, finalize=finalize)
-                committed = True
-
-        if needs_content_verify_after_exclusive:
-            # Whole-closure content verification outside the exclusive lock.
-            with custody.shared_repo_lock(repo_path):
-                repo = custody.verified_project_repo(intake.project_id, intake.root)
-                _verify_closure_contents(repo, closure)
-            with custody.exclusive_repo_lock(repo_path):
-                repo = custody.verified_project_repo(intake.project_id, intake.root)
-                _assert_intake_live(intake)
-                _read_promotion_preconditions(intake, repo)
                 _verify_promoted_closure(repo, intake)
                 result = _commit_promotion_locked(
                     intake, repo,
@@ -2073,6 +2586,62 @@ def promote_intake(intake: CustodyIntake, *, finalize=None, free_floor=None) -> 
                     expected_repo_key=expected_repo_key,
                     missing_oids=missing_oids, finalize=finalize)
                 committed = True
+
+        repair_info = None
+        if needs_content_verify_after_exclusive:
+            # Whole-closure content verification outside the exclusive lock.
+            content_error = None
+            with custody.shared_repo_lock(repo_path):
+                repo = custody.verified_project_repo(intake.project_id, intake.root)
+                try:
+                    _verify_closure_contents(repo, closure)
+                except StateConflict as exc:
+                    if "closure content verification failed" not in str(exc):
+                        raise
+                    content_error = exc
+            if content_error is None:
+                with custody.exclusive_repo_lock(repo_path):
+                    repo = custody.verified_project_repo(intake.project_id, intake.root)
+                    _assert_intake_live(intake)
+                    _read_promotion_preconditions(intake, repo)
+                    _verify_promoted_closure(repo, intake)
+                    result = _commit_promotion_locked(
+                        intake, repo,
+                        expected_ref_name=expected_ref_name,
+                        typed_closure_ref=typed_closure_ref,
+                        expected_repo_key=expected_repo_key,
+                        missing_oids=missing_oids, finalize=finalize)
+                    committed = True
+            else:
+                # Corrupt pack/object content on a present (not released)
+                # custody commit: replace the damaged pack/objects atomically
+                # under the exclusive repo lock from the verified repair bundle.
+                with custody.exclusive_repo_lock(repo_path):
+                    repo = custody.verified_project_repo(intake.project_id, intake.root)
+                    _assert_intake_live(intake)
+                    _read_promotion_preconditions(intake, repo)
+                    failures = _closure_content_failures(repo, closure)
+                    if not failures:
+                        raise StateConflict(
+                            "repair re-delivery content verification changed "
+                            "state before pack replacement")
+                    repair_info = _replace_corrupt_objects_locked(
+                        intake, repo, closure,
+                        {oid for oid, _reason in failures})
+                    result = _commit_promotion_locked(
+                        intake, repo,
+                        expected_ref_name=expected_ref_name,
+                        typed_closure_ref=typed_closure_ref,
+                        expected_repo_key=expected_repo_key,
+                        missing_oids=missing_oids, finalize=finalize)
+                    committed = True
+        if repair_info:
+            result["pack_replaced"] = True
+            result["repaired_object_count"] = len(repair_info["repaired_objects"])
+            result["repaired_packs"] = len(repair_info["replaced_packs"])
+            result["repair"] = repair_info
+        else:
+            result["pack_replaced"] = False
 
         cleanup_errors: list[str] = []
         try:

@@ -6,7 +6,8 @@ Covers the two C2 non-author review defects and the cleanup observations:
   sweeper never races the mkdir-to-lock window;
 - repair re-delivery verifies whole-closure contents under the shared project
   repository lock, then re-checks intake/released/closure/ref preconditions
-  under the exclusive lock before mutation, preserving corrupt-pack refusal;
+  under the exclusive lock before mutation, and atomically replaces corrupt
+  pack/object content from the verified standalone repair bundle;
 - cleanup observations: no unused free_floor on sweep/recover, no dead
   sweep_dead_intakes alias, and the persistent lock-file inode is documented and
   tested as intentional lock state rather than delivery residue.
@@ -637,7 +638,7 @@ def test_repair_rechecks_preconditions_under_exclusive_lock_before_mutation(
         thread.join(timeout=5)
 
 
-def test_corrupt_packed_blob_repair_refusal_under_shared_lock(
+def test_corrupt_packed_blob_repair_replacement_under_shared_lock(
         service, tmp_path, monkeypatch):
     repo = tmp_path / "corrupt-src"
     repo.mkdir()
@@ -696,9 +697,9 @@ def test_corrupt_packed_blob_repair_refusal_under_shared_lock(
             "SELECT * FROM state_git_artifacts WHERE commit_sha=?",
             (commit,)).fetchone())
     refs_before = _git(project_repo, "for-each-ref").stdout
-    with pytest.raises(StateConflict) as raised:
-        _deliver(service, "project-a", commit, bundle)
-    assert "closure content verification" in str(raised.value)
+    repaired = _deliver(service, "project-a", commit, bundle)
+    assert repaired["kind"] == "repair"
+    assert repaired["pack_replaced"] is True
     assert observed == {
         "exclusive_free_inside_verify": False,
         "shared_reader_proceeds": True,
@@ -711,13 +712,20 @@ def test_corrupt_packed_blob_repair_refusal_under_shared_lock(
             "AND commit_sha=?", (commit,))]
         artifact_rows = [dict(r) for r in conn.execute(
             "SELECT * FROM state_git_artifacts WHERE commit_sha=?", (commit,))]
-        failed_rows = [dict(r) for r in conn.execute(
+        intake_rows = [dict(r) for r in conn.execute(
             "SELECT * FROM state_git_custody_intake WHERE commit_sha=?", (commit,))]
     assert present_rows == [custody_before]
     assert artifact_rows == [artifact_before]
-    assert failed_rows and all(r["state"] == "abandoned" for r in failed_rows)
+    assert intake_rows == []
     assert custody.ref_value(project_repo, custody.custody_ref(commit)) == commit
     assert _git(project_repo, "for-each-ref").stdout == refs_before
+    assert _git(project_repo, "fsck", "--strict", "--no-reflogs",
+                check=False).returncode == 0
+    raw_blob = subprocess.run(
+        ["git", "-C", str(project_repo), "cat-file", "blob", blob_oid],
+        capture_output=True, env=_git_env()).stdout
+    assert hashlib.sha1(
+        b"blob " + str(len(raw_blob)).encode() + b"\0" + raw_blob).hexdigest() == blob_oid
     intake.sweep_intakes(service.store, project_id="project-a")
     assert _project_rows(service) == {"intake": [], "pins": []}
     assert _quarantine_entries() == []

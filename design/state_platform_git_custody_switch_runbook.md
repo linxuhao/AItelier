@@ -57,6 +57,8 @@ export AITELIER_PORT="${AITELIER_PORT:-4444}"
 export OPERATOR="<operator-identifier>"        # e.g. owner-oncall; <=200 chars
 export MARKER_REASON="<switch-day M2-M4 reason>" # <=200 chars, never a secret
 export REVIEWED_COMMIT="<reviewed 40-hex commit>"
+export BACKUP_PARENT="<directory that will contain BACKUP_SET>" # from reviewed backup tool / owner
+export DRY_RUN_JSON="${DRY_RUN_JSON:-$HOME/.AItelier/custody-dry-run.json}"
 ```
 
 `core/datadir.py` resolves the default DB as `DPE_DB_PATH` or
@@ -70,13 +72,15 @@ before running anything.
 
 ### Timing and restart coordination
 
-- **Measured migration window**: a rehearsal on a copy of the database with
-  **102 targets took 298 s**. The 2026-12-17 baseline was 4,143 artifacts total
-  = 1,389 present + 2,754 released (1,390 present was read later that day).
-  Extrapolating the measured rehearsal to roughly 1,430 present rows gives an
-  estimate of **1–2 hours** for M0/M2/M4 export and verification, before backup
-  and restart overhead. The actual present-row count is measured at run time;
-  never treat 1,389, 1,390 or 4,143 as a fixed target.
+- **Measured migration window** (fixed migration tool at commit
+  `479d644a09b04415af96ba5701d970679fa975bf`, on the v3 database copy):
+  **102/102 targets exported in 298 s; verify took 179 s**. The 2026-12-17
+  baseline was 4,143 artifacts total = 1,389 present + 2,754 released (1,390
+  present was read later that day). Extrapolating the measured fixed-tool run
+  to roughly 1,430 present rows gives an estimate of **1–2 hours for M2
+  export plus ~1 hour for the two verify passes** (Step 7 and Step 10),
+  before backup and restart overhead. The actual present-row count is measured
+  at run time; never treat 1,389, 1,390 or 4,143 as a fixed target.
 - **Two backend restarts** are required: Step 2 restarts the backend so the
   new code is loaded and `StateService` initializes the State schema (creating
   `state_git_custody_migration_marker`); Step 8 recreates the backend so the
@@ -111,7 +115,9 @@ Each line must be true before starting the ordered steps:
       separate owner approval for M5 old-store deletion/offline compaction is
       **not** part of this runbook.
 - [ ] Other project directors have been notified and acknowledged the two
-      restart windows (Step 2 and Step 8) and the 1–2 h migration window.
+      restart windows (Step 2 and Step 8) and the migration window (Section 0:
+      ~1–2 h M2 export plus ~1 h for the two verify passes, before backup and
+      restart overhead).
 - [ ] No manual release, GC/repack, backup or `VACUUM` is running; the
       scheduled daily release/reaper unit is not due during the switch window
       (or its run has completed and is recorded).
@@ -162,17 +168,53 @@ Each line must be true before starting the ordered steps:
       ```
       Expected: empty output (or a non-truthy value such as `0`/`false`). The
       flag is enabled only at Step 8.
-- [ ] Check free space on the filesystem holding the custody root. The
-      migration hard floor is 5,120 MiB (`--free-floor-mib` cannot be set below
-      5,120); the tool needs `floor + 3 * bundle_size` free for the largest
-      bundle during admission/quarantine/pack. Use the dry-run projection in
-      Step 5 for the exact number; if the projection says `disk_floor_may_stop:
-      true`, free space before Step 6.
+- [ ] **Blocking disk budget gate** (DB/backup filesystem, before Step 3).
+      Step 3 takes a full `sqlite3.Connection.backup` snapshot of the ~134 GB
+      State DB; by default `BACKUP_SET`, `STATE_DB` and `$CUSTODY_ROOT` share
+      the `/home` filesystem. Free space on the DB/backup filesystem must be
+      at least:
+      `DB_BYTES + projected unique_object_bytes + 2 x disk floor (5 GiB floor
+      -> 10 GiB) + 30 GiB margin`. `unique_object_bytes` comes from the
+      read-only Step 5 dry-run (`projection.projected.unique_object_bytes`);
+      run that dry-run once now if needed (writes nothing; needs neither marker
+      nor flag), save its JSON to `$DRY_RUN_JSON`, and re-run it at Step 5 as
+      the recorded M0 readback. The migration floor remains 5,120 MiB
+      (`--free-floor-mib` cannot be set below 5,120) and the tool needs
+      `floor + 3 * bundle_size` free for the largest bundle during
+      admission/quarantine/pack (`projection.projected.disk_floor_may_stop`
+      must be `false` at Step 5).
       ```bash
-      df -Pm "$(dirname "$CUSTODY_ROOT")"
+      cd "$REPO"
+      python3 tools/migrate_platform_custody.py "$STATE_DB" --dry-run --rehearsal-sample 5 > "$DRY_RUN_JSON"
+      stat -c 'dev=%d %n' "$(dirname "$STATE_DB")" "$BACKUP_PARENT" "$(dirname "$CUSTODY_ROOT")"
+      df -PB1 "$(dirname "$STATE_DB")" "$BACKUP_PARENT"
+      DB_BYTES=$(( $(stat -c %s "$STATE_DB") + $(stat -c %s "${STATE_DB}-wal" 2>/dev/null || echo 0) ))
+      UNIQUE_OBJECT_BYTES=$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["projection"]["projected"]["unique_object_bytes"]))' "$DRY_RUN_JSON")
+      FLOOR_BYTES=$((5120 * 1024 * 1024))
+      MARGIN_BYTES=$((30 * 1024 * 1024 * 1024))
+      NEED_BYTES=$((DB_BYTES + UNIQUE_OBJECT_BYTES + 2 * FLOOR_BYTES + MARGIN_BYTES))
+      FREE_BYTES=$(df -PB1 "$(dirname "$STATE_DB")" | awk 'NR==2 {print $4}')
+      echo "db=$DB_BYTES unique_objects=$UNIQUE_OBJECT_BYTES floor_x2=$((2 * FLOOR_BYTES)) margin=$MARGIN_BYTES need=$NEED_BYTES free=$FREE_BYTES"
+      test "$FREE_BYTES" -ge "$NEED_BYTES"
       ```
-      Expected: available MiB clearly above 5,120 plus the Step 5 projected
-      requirement; if not, stop and add space.
+      Expected: dry-run exits 0 with `status == "ok"`; `unique_object_bytes`
+      is present and numeric; `dev=` matches for DB, `BACKUP_PARENT` and
+      custody root; both `df` rows show available bytes; `echo` shows
+      `free >= need`; `test` exits 0. **Stop
+      condition**: any non-zero exit, missing/non-numeric
+      `unique_object_bytes`, differing filesystem devices without an explicit
+      owner decision (option (a) below), or `free < need` -> **stop before
+      Step 3 and ask the owner**. Do not fill the disk down to the 5 GiB floor
+      and do not choose a mitigation yourself. Owner options (operator must
+      not choose autonomously):
+      - **(a)** place `BACKUP_SET` on another filesystem with enough free
+        space for the DB snapshot; verify that filesystem separately and
+        record the owner decision; or
+      - **(b)** do not take a full DB snapshot on switch day and use "M2 only
+        writes new additive tables, old tables immutable" as the rollback
+        basis. This deviates from design §7 (consistent DB + repo backup
+        pair) and requires explicit owner approval recorded in the switch
+        log.
 
 ## 2. Ordered switch-day steps (summary)
 
@@ -301,10 +343,50 @@ Rollback and boundary:
 **Owner/executor**: Backup executor, coordinated with operator; release/GC
 must be paused by the backup gate.
 **Preconditions**: Step 2 complete; `tools/backup_platform_custody.py` reviewed
-and merged; owner switch window approved; backup destination has room for the
-SQLite DB snapshot plus every per-project platform repository snapshot.
+and merged; owner switch window approved; the blocking disk budget gate below
+passed (if not, stop and ask the owner; do not choose a mitigation yourself).
 **Command source**: exact flags and output manifest format come from the
 reviewed backup tool's `--help` once merged. Do not invent flags.
+
+**Blocking disk budget gate (must pass immediately before taking BACKUP_SET)**:
+
+The full `sqlite3.Connection.backup` snapshot of the ~134 GB State DB,
+the Step 5 dry-run's projected `unique_object_bytes`, twice the 5 GiB disk
+floor (10 GiB) and a 30 GiB margin must fit in free space on the DB/backup
+filesystem. By default `BACKUP_PARENT`, `STATE_DB` and `$CUSTODY_ROOT` share
+the `/home` filesystem. Re-run this gate from the same shell immediately before
+backing up (free space can change):
+
+```bash
+cd "$REPO"
+stat -c 'dev=%d %n' "$(dirname "$STATE_DB")" "$BACKUP_PARENT" "$(dirname "$CUSTODY_ROOT")"
+df -PB1 "$(dirname "$STATE_DB")" "$BACKUP_PARENT"
+DB_BYTES=$(( $(stat -c %s "$STATE_DB") + $(stat -c %s "${STATE_DB}-wal" 2>/dev/null || echo 0) ))
+UNIQUE_OBJECT_BYTES=$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["projection"]["projected"]["unique_object_bytes"]))' "$DRY_RUN_JSON")
+FLOOR_BYTES=$((5120 * 1024 * 1024))
+MARGIN_BYTES=$((30 * 1024 * 1024 * 1024))
+NEED_BYTES=$((DB_BYTES + UNIQUE_OBJECT_BYTES + 2 * FLOOR_BYTES + MARGIN_BYTES))
+FREE_BYTES=$(df -PB1 "$(dirname "$STATE_DB")" | awk 'NR==2 {print $4}')
+echo "db=$DB_BYTES unique_objects=$UNIQUE_OBJECT_BYTES floor_x2=$((2 * FLOOR_BYTES)) margin=$MARGIN_BYTES need=$NEED_BYTES free=$FREE_BYTES"
+test "$FREE_BYTES" -ge "$NEED_BYTES"
+```
+
+Expected readback: `dev=` matches for DB, `BACKUP_PARENT` and custody root;
+both `df` rows show the checked filesystems' available bytes; the `echo` line
+shows `free >= need`; `test` exits 0. **Stop condition**: if
+`test` exits non-zero (`free < need`), any path is missing,
+`unique_object_bytes` is null/non-numeric, or the filesystem devices differ
+without an explicit owner decision (option (a) below) — **stop before running
+the backup tool and ask the owner**. Do not fill the disk down to the 5 GiB
+floor and do not choose a mitigation yourself. Owner options (operator must
+not choose autonomously):
+- **(a)** place `BACKUP_SET` on another filesystem with enough room for the DB
+  snapshot; verify that filesystem's free space separately and record the
+  owner decision; or
+- **(b)** do not take a full DB snapshot on switch day and use "M2 only writes
+  new additive tables, old tables immutable" as the rollback basis. This
+  deviates from design §7's consistent DB + repo backup pair and requires
+  explicit owner approval recorded in the switch log.
 
 Commands:
 
@@ -321,9 +403,17 @@ python3 tools/backup_platform_custody.py --help
 Required properties and readback (design §7; verify from the tool's output and
 manifest):
 
+- Blocking disk budget gate exited 0 immediately before the backup; record
+  `DB_BYTES`, `UNIQUE_OBJECT_BYTES`, `FLOOR_BYTES`, `MARGIN_BYTES`,
+  `NEED_BYTES`, `FREE_BYTES`, filesystem `dev=` values and any owner decision
+  (option (a) other filesystem, or option (b) no full DB snapshot) in the
+  switch log.
 - Tool exits **0**; `BACKUP_SET` exists and its manifest records: DB snapshot
   time, each per-repo snapshot time, refs and sha256 digests. Save the manifest
-  with the switch record.
+  with the switch record. (If the owner explicitly approved option (b), the
+  switch log records that design §7 deviation, the approval, and the
+  additive-M2/immutable-old-tables rollback basis; there is no full DB
+  snapshot in `BACKUP_SET`.)
 - The backup gate pauses **release and GC** during acquisition (not intake or
   materialization); the backend need not stop and deliveries may continue. The
   gate is released after the snapshots complete; record that release/GC were
@@ -342,14 +432,20 @@ manifest):
   timestamp, or release/GC could not be shown paused during acquisition, stop
   and fix before continuing. A DB-only backup is **not** complete once new
   custody rows exist; keep this pre-migration pair as the rollback anchor and
-  take pair backups (not DB-only) for any later restore point.
+  take pair backups (not DB-only) for any later restore point. If the budget
+  gate fails, do not start the backup and do not fill the disk to the floor:
+  stop and ask the owner to choose option (a) or (b); the operator must not
+  choose autonomously.
 
 Rollback and boundary:
 
 - The backup pair is not modified by later steps and is the restore anchor for
-  Step 6/8/9 rollback and M5. Do not delete the pre-migration DB file or
-  per-project repo snapshots until acceptance; deleting that backup is a
-  separate owner action (design §6 M5 and §10).
+  Step 6/8/9 rollback and M5. If the owner approved option (b), the rollback
+  basis is additive-M2/immutable-old-tables rather than a full DB snapshot;
+  record that design §7 deviation and do not claim a full backup pair. Do not
+  delete the pre-migration DB file or per-project repo snapshots until
+  acceptance; deleting that backup is a separate owner action (design §6 M5
+  and §10).
 - Restoring this pair is described in Section 3 below; replacing a DB file in
   place requires a backend restart (`core/state_schema_setup.py` caches schema
   setup per DB file/inode, so an in-place replacement does not rerun structural
@@ -496,6 +592,12 @@ the feature; unset/empty/`0`/`false`/`off`/other refuses before any write.
 `--catch-up`, `--project PROJECT_ID`, `--limit N`, and `--free-floor-mib N`
 (default 5,120; below 5,120 is a parser error) as needed; `--project`/`--limit`
 are not valid without `--apply`. Do not put the flag in `.env` yet.
+`--project PROJECT_ID` restricts an `--apply` pass to one State project and
+can be used to batch the M2 export into smaller runs: process small projects
+first and run the largest project (`wuxia-myth`) last, saving each pass's JSON
+summary. Batching does not relax the final readback: the per-project passes
+must together cover every owned present target from Step 5 (a final
+unrestricted `--apply` is idempotent and re-verifies existing targets).
 
 Expected readback (JSON stdout; exit 0 only when `status == "ok"`):
 
@@ -614,7 +716,9 @@ Rollback and boundary:
 **Owner/executor**: Operator; restart coordinated with other project directors.
 **Preconditions**: Step 7 exit 0 with `healthy == true`; owner approved M4;
 backup pair recorded; no concurrent release/GC/backup/VACUUM; know the `.env`
-location (repo root `.env`, gitignored; never commit it).
+location (repo root `.env`, gitignored; never commit it); running container
+image ID equals the current `aitelier:latest` image ID (checked before
+force-recreate below; if different, stop and confirm with the owner first).
 
 Why recreate, not just restart: `.env.example` and `core/dotenv_boot.py` show
 that compose reads `.env` when it **creates** the container (`env_file`).
@@ -629,6 +733,12 @@ Commands:
 
 ```bash
 cd "$REPO"
+# Stop here if the running container image differs from the current aitelier:latest image:
+# force-recreate would silently switch the container to a different image.
+RUNNING_IMAGE_ID=$(docker inspect --format '{{.Image}}' aitelier)
+LATEST_IMAGE_ID=$(docker image inspect --format '{{.Id}}' aitelier:latest)
+echo "running=$RUNNING_IMAGE_ID latest=$LATEST_IMAGE_ID"
+test "$RUNNING_IMAGE_ID" = "$LATEST_IMAGE_ID"
 grep -n '^AITELIER_STATE_GIT_CUSTODY=' .env || true
 # Edit .env so there is exactly one line: AITELIER_STATE_GIT_CUSTODY=true
 # (remove any conflicting/duplicate line). Do not commit .env.
@@ -641,6 +751,15 @@ sqlite3 "$STATE_DB" "SELECT marker_id,active,set_by,set_reason FROM state_git_cu
 
 Expected readback:
 
+- `RUNNING_IMAGE_ID` equals `LATEST_IMAGE_ID`: the running container's image ID
+  matches `docker image inspect aitelier:latest`. Re-read and record the full
+  current IDs on switch day (at runbook authoring time both resolved to
+  `sha256:b50720a8...`; do not hardcode that stale full ID). The equality
+  `test` exits 0. **If they differ, stop before editing `.env` or running
+  `--force-recreate` and confirm with the owner first**, because
+  `docker compose up -d --no-deps --force-recreate aitelier` would silently
+  switch the running container to a different `aitelier:latest` image; record
+  the owner's decision before proceeding.
 - `.env` contains exactly one `AITELIER_STATE_GIT_CUSTODY=true` line (accepted
   truthy values are `1`, `true`, `yes`, `on`; use `true`).
 - `docker compose up -d --no-deps --force-recreate aitelier` exits 0; service
@@ -865,6 +984,8 @@ Rollback and boundary:
 | Any command exits non-zero | Check `[exit code: N]`; inspect stderr and JSON summary; never chain with "continue if success" | Stop before the next step; fix the cause or take the owner-authorized rollback path; never force/continue |
 | `--apply` validation/export failure | Exit 1, `status == "failed"` or `{"status":"error",...}`, non-empty `failures`/failed `targets` | Stop before writer switch; marker stays active; inspect failed project/commit/reason; fix and rerun identical command (idempotent) or abort; old bytes untouched |
 | Disk floor crossed | Exit 2 with `status == "stopped_disk_floor"`, `stopped` naming project/commit/reason; pending checkpoint `last_error` starts `stopped_disk_floor` | Free space on the custody filesystem; rerun identical command to resume. Floor cannot be below 5,120 MiB. (Argparse usage errors also exit 2 without JSON — read stderr.) |
+| Disk budget gate fails (pre-switch or Step 3) | `test "$FREE_BYTES" -ge "$NEED_BYTES"` exits non-zero (`free < need`), `unique_object_bytes` missing/non-numeric, or DB/`BACKUP_PARENT`/custody root on different filesystems without owner decision | **Stop before Step 3 (or before invoking the backup tool) and ask the owner**; do not fill the disk to the 5 GiB floor and do not choose autonomously. Owner options: (a) place backup on another filesystem; (b) skip full DB snapshot, using "M2 only writes new additive tables, old tables immutable" as rollback basis (design §7 deviation, explicit owner approval required) |
+| Running container image differs from `aitelier:latest` before Step 8 recreate | `docker inspect --format '{{.Image}}' aitelier` != `docker image inspect --format '{{.Id}}' aitelier:latest` | Stop before editing `.env`/`--force-recreate` and confirm with the owner first: force-recreate would silently switch the running container to the different image; record the owner decision before proceeding |
 | Verify failure / digest, tree or closure mismatch | `--verify` exit non-zero, `healthy == false`, non-empty `failures` (`old_store`, `missing_store`, `missing_custody`, `platform_custody`, `reference`, `custody_conflict`, etc.) | Stop; preserve summary naming project/commit; do not enable flag or clear marker; repair via re-export/restore pair; never silently fall back |
 | Dry-run validation/digest/header failure | `--dry-run` exit 1, `status == "failed"`, non-empty `failures`/`priority`, or `disk_floor_may_stop == true` | Stop before any write; inspect listed rows/bundles; free space if projection says so; no old bytes mutated |
 | Marker table missing | `--set-migration-marker`/`--clear-migration-marker` exits non-zero with `no state_git_custody_migration_marker table; start the server once ...`; SQL count `0`; `StateConflict` text `state_git_custody_migration_marker is missing` | Restart backend once / initialize `StateService` (Step 2) so State schema upgrade runs; retry. Never create/drop the table by hand |
@@ -897,7 +1018,13 @@ Complete only after Step 10 (and Step 11 only under its gate):
 - [ ] Step 3 backup pair manifest is saved and complete (DB snapshot time,
       every per-repo snapshot time, refs, sha256 digests; release/GC paused;
       DB taken with `sqlite3.Connection.backup` before repo snapshots). The
-      pair is retained; no backup was deleted.
+      pair is retained; no backup was deleted. Exception only with explicit
+      owner approval of option (b): the switch log records the design §7
+      deviation, the additive-M2/immutable-old-tables rollback basis, and the
+      Step 3 disk budget gate readback (`free`, `need`, owner decision).
+- [ ] Step 8 pre-recreate image-id check matched and was recorded (running
+      container image ID == current `aitelier:latest` image ID); any mismatch
+      stopped and was confirmed with the owner before force-recreate.
 - [ ] Step 5 dry-run, Step 6 M2 apply, Step 9 catch-up and Step 7/Step 10
       verify summaries are saved; every exit was 0; `status == "ok"`,
       `failures == []`, `healthy == true` where applicable; no failed or
@@ -995,11 +1122,12 @@ Complete only after Step 10 (and Step 11 only under its gate):
   individual verification of those 62 commits, maintain that external list
   separately and check their rows in `items`/`targets`; do not assume the tool
   prints them as `priority`.
-- **Present-row counts are measured**: 1,389/1,390 present and 4,143 total
-  were point-in-time 2026-12-17 observations; the dry-run `watermark` and
-  `counts` are the authority on switch day. The 1–2 h estimate comes from the
-  102-target/298 s copy rehearsal (see Section 0); re-measure from the actual
-  dry-run projection and M2 elapsed time.
+- **Present-row counts and timing are measured**: 1,389/1,390 present and
+  4,143 total were point-in-time 2026-12-17 observations; the dry-run
+  `watermark` and `counts` are the authority on switch day. The 1–2 h M2
+  export / ~1 h two-verify estimate comes from the fixed-tool `479d644a09`
+  v3 copy rehearsal (102/102 exported in 298 s, verify 179 s; see Section 0);
+  re-measure from the actual dry-run projection and M2 elapsed time.
 - **Reader path detail**: with the new code deployed at Step 2, readers resolve
   a present same-project `state_git_custody` row first and old store second
   (`core/state_git_custody_reads.py`); this is not flag-gated, while the

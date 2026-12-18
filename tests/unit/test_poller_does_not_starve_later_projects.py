@@ -441,6 +441,33 @@ async def test_in_flight_ticks_never_exceed_the_cap_across_polls(env, monkeypatc
         f"peak in-flight {now['peak']} with cap {cap}")
 
 
+# The bounded wait for a claim handback to become OBSERVABLE: a cancellation is
+# the TRIGGER, and the handback it performs is a database write, so a row that
+# asserts a fact about the claim ROW must wait for the row to say so rather than
+# sampling the instant the trigger returned. Bounded, so a product that really
+# never releases still makes the row RED (after this long) instead of hanging.
+_RELEASE_TIMEOUT_S = 10.0
+_POLL_S = 0.02
+
+
+async def _awaited(read, predicate):
+    """Poll `read()` until `predicate(value)`, bounded; return the last value.
+
+    A witness waits for the observation it measures. The deadline is a ceiling,
+    never the verdict: what the caller asserts afterwards is still a fact about
+    the product, and when it never becomes true the row fails on the value the
+    poll last saw, naming the wait it gave up on.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _RELEASE_TIMEOUT_S
+    value = read()
+    while not predicate(value):
+        if loop.time() >= deadline:
+            break
+        await asyncio.sleep(_POLL_S)
+        value = read()
+    return value
+
 # ── criterion 3: shutdown cancels detached ticks and releases their claims ──
 
 async def test_shutdown_cancels_every_in_flight_tick_and_releases_its_claim(
@@ -481,11 +508,15 @@ async def test_shutdown_cancels_every_in_flight_tick_and_releases_its_claim(
             f"cancelled by the scheduler shutdown")
         assert all(t.cancelled() for t in done), \
             [t for t in done if not t.cancelled()]
-        after = rows()
+        after = await _awaited(
+            rows,
+            lambda seen: all(r["status"] == "pending" and r["release_count"] == 1
+                             for r in seen.values()))
         print(f"\nafter shutdown: {after}")
         for rid in runs.values():
             r = after[rid]
-            assert r["status"] == "pending", f"claim not handed back: {r}"
+            assert r["status"] == "pending", (
+                f"claim not handed back within {_RELEASE_TIMEOUT_S:g}s: {r}")
             assert r["retry_count"] == 0, f"retry budget charged: {r}"
             assert r["release_count"] == 1, f"not released via release_claim: {r}"
         assert not getattr(sc, "_detached_ticks", {}), "slots still held"

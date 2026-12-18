@@ -9,7 +9,7 @@ from models.schemas import TaskCreate, TaskResponse, TaskStatus
 from typing import List
 from core.db_manager import DBManager
 from core.workspace_manager import WorkspaceManager
-from api.dependencies import get_db_manager, get_workspace_manager, owner_filter, check_write_owner, check_read_owner
+from api.dependencies import get_db_manager, get_workspace_manager
 from api.auth import CurrentUser, get_optional_user, creator_email
 from api.authz import require_reader, execution_progress
 
@@ -90,7 +90,7 @@ def list_tasks(
     # Same private-body boundary as GET /api/tasks/{id}: an identity that may
     # not read private records gets the public progress projection only —
     # TaskResponse still carries last_error, which is a private execution body.
-    rows = db.list_tasks(limit, offset, owner_email=owner_filter(user, request))
+    rows = db.list_tasks(limit, offset)
     return [execution_progress(request, dict(row)) for row in rows]
 
 
@@ -107,7 +107,6 @@ def get_task(
         if not row:
             raise HTTPException(status_code=404, detail="Task not found")
         task = dict(row)
-    check_read_owner(user, request, task)
     # A private task's last_error is raw execution body. Trusted writer/admin
     # (may_read_private) gets the complete row unchanged; every other identity
     # gets the public status/progress fields only.
@@ -130,7 +129,6 @@ def rollback_task(
     if not row:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    check_write_owner(user, dict(row))
 
     success = ws.rollback(row["project_id"], req.commit_hash)
     if not success:
@@ -166,7 +164,6 @@ async def stream_task_logs(task_id: str):
 def get_step_output(
     task_id: int,
     step_id: str,
-    request: Request,
     user: CurrentUser | None = Depends(get_optional_user),
     db: DBManager = Depends(get_db_manager),
     ws: WorkspaceManager = Depends(get_workspace_manager)
@@ -180,7 +177,6 @@ def get_step_output(
     if not row:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    check_read_owner(user, request, dict(row))
 
     # `step_id` is interpolated into a filesystem path with no validation, so
     # "." walked out of the intended step directory into the workspace root
@@ -234,7 +230,6 @@ def retry_task(
         raise HTTPException(status_code=404, detail="Task not found")
 
     task = dict(row)
-    check_write_owner(user, task)
 
     if task["status"] != TaskStatus.FAILED.value:
         raise HTTPException(status_code=400, detail="Only failed tasks can be retried")
@@ -267,7 +262,6 @@ def patch_task(
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Task not found")
-    check_write_owner(user, dict(row))
 
     if status:
         db.update_task_status(task_id, status)

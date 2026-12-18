@@ -86,7 +86,7 @@ def test_slow_actual_sweep_allows_control_work_and_real_hung_claim_check(mainten
 def test_overlapping_scheduler_entries_share_one_actual_sweep(maintenance):
     async def scenario():
         sf,entered,release,finished,calls=maintenance
-        tasks=[asyncio.create_task(sc.poll_and_execute()),asyncio.create_task(sc.poll_and_execute_demo()),asyncio.create_task(sc.poll_and_execute_owner('owner'))]
+        tasks=[asyncio.create_task(sc.poll_and_execute()) for _ in range(3)]
         try:
             await _entered(entered);await asyncio.sleep(0.03)
             assert len(calls)==1 and not finished.is_set()

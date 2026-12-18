@@ -168,7 +168,6 @@ def create_app(db_path: str, token: str, *, with_mcp: bool = True) -> FastAPI:
     app = FastAPI(title='AItelier State DAG', lifespan=lifespan, docs_url=None, redoc_url=None)
     app.add_middleware(_BearerAuth,token=token,registry=registry)
     app.state.state_service = shared
-    app.state.mode = 'state-only'
     def access(request=None):
         # The outer middleware also protects discovery and OpenAPI. This is the
         # same route factory as the full host, without its runtime dependencies.

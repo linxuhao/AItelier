@@ -31,7 +31,7 @@ from typing import Optional
 from models.schemas import ProjectCreate, ProjectResponse, ProjectWithStats
 from core.db_manager import DBManager
 from core.workspace_manager import WorkspaceManager
-from api.dependencies import get_db_manager, get_workspace_manager, owner_filter, check_write_owner, check_read_owner, enrich_project_status
+from api.dependencies import get_db_manager, get_workspace_manager, enrich_project_status
 from api import _read_cache
 from api.auth import CurrentUser, get_optional_user, creator_email
 from api.authz import require_writer, require_reader, request_can_write, execution_progress
@@ -128,14 +128,13 @@ def _require_writer_for_external_repo(project: dict, request) -> None:
 def _resolve_workspace_target(project_id: str, path: str, root: str,
                               user, db: DBManager, ws: WorkspaceManager,
                               request=None) -> Path:
-    """Owner-checked, traversal-safe resolution of a workspace-relative path.
+    """Traversal-safe resolution of a workspace-relative path.
 
     ``root`` selects "dps" (pipeline staging) or "code" (project code repo).
     """
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    check_read_owner(user, None, project)
 
     if root == "code":
         _require_writer_for_external_repo(project, request)
@@ -218,7 +217,7 @@ def list_projects(
     SPA's own 10s client timeout, and the shared build collapses N waiting tabs
     onto one wait instead of N.
     """
-    owner = owner_filter(user, request)
+    owner = None
     rows = _read_cache.cached(
         ("projects", owner), lambda: _list_projects_uncached(db, owner))
     return [execution_progress(request, row) for row in rows]
@@ -287,10 +286,8 @@ def get_project(
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    check_read_owner(user, request, project)
 
-    owner_f = owner_filter(user, request)
-    all_projects = db.list_projects_with_stats(owner_email=owner_f)
+    all_projects = db.list_projects_with_stats()
     for p in all_projects:
         if p["project_id"] == project_id:
             p = enrich_project_status(p) or p
@@ -312,7 +309,6 @@ def patch_project(
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    check_write_owner(user, project)
     db.update_project(project_id, name=name, brief=brief, priority=priority, status=status)
     return db.get_project(project_id)
 
@@ -328,11 +324,10 @@ def list_project_tasks(
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    check_read_owner(user, request, project)
     # SELECT * here exposed the full private task prompt (execution body) to
     # any identity that could list a project's tasks. Trusted writer/admin
     # keeps the complete rows; everyone else gets the public progress fields.
-    rows = db.list_tasks_by_project(project_id, owner_email=owner_filter(user, request))
+    rows = db.list_tasks_by_project(project_id)
     return [execution_progress(request, dict(row)) for row in rows]
 
 
@@ -356,7 +351,6 @@ def workspace_tree(
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    check_read_owner(user, None, project)
 
     if root == "code":
         _require_writer_for_external_repo(project, request)
@@ -548,7 +542,6 @@ def repo_status(
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    check_read_owner(user, None, project)
     _require_writer_for_external_repo(project, request)
     return ws.repo_status(project_id)
 
@@ -606,7 +599,6 @@ def repo_archive(
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    check_read_owner(user, None, project)
 
     code_path = ws.get_code_path(project_id)
     if code_path is None:
@@ -674,11 +666,10 @@ class RepoPRBody(BaseModel):
 
 
 def _repo_write_project(project_id: str, user, db):
-    """Resolve + ownership-check a project for a repo write action."""
+    """Resolve a project for a repo write action (404 if missing)."""
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    check_write_owner(user, project)
     return project
 
 
@@ -824,7 +815,6 @@ def delete_project(
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    check_write_owner(user, project)
     if cascade:
         db.delete_project_cascade(project_id)
     else:
@@ -850,7 +840,6 @@ def retry_project(
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    check_write_owner(user, project)
 
     # Enrich with skillflow pipeline status (source of truth)
     from api.dependencies import enrich_project_status

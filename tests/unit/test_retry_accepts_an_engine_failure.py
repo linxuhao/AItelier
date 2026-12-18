@@ -24,7 +24,6 @@ def test_a_run_that_failed_on_its_first_tick_is_still_retryable(client, monkeypa
     pid = "sg-first-tick-failure"
     seen = {}
 
-    monkeypatch.setattr(project_routers, "check_write_owner", lambda user, p: None)
 
     # Scope detection uses the actual isolated DB, not a mocked binding answer.
     from api.main import app
@@ -55,7 +54,6 @@ def test_a_project_that_is_genuinely_running_is_still_refused(monkeypatch):
     """The gate must keep its job: this test fails if the fix removed it."""
     from fastapi import HTTPException
 
-    monkeypatch.setattr(project_routers, "check_write_owner", lambda user, p: None)
 
     class _DB:
         def get_project(self, project_id):

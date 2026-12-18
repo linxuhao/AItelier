@@ -57,7 +57,7 @@ async def test_real_db_concurrent_hungcheck_shared_then_new_invocation(env,monke
     def recover(*a,**k):seen.append(threading.get_ident());return real(*a,**k)
     monkeypatch.setattr(e.sf,'recover_stale_claims',recover)
     poll=asyncio.create_task(sc.poll_and_execute());await entered(e)
-    twin=asyncio.create_task(sc.poll_and_execute_owner('owned'))
+    twin=asyncio.create_task(sc.poll_and_execute())
     try:
         await asyncio.wait_for(sc._check_hung_claims(),.5)
         # One real reaper invocation, exactly one maintenance sweep — and the
@@ -75,7 +75,7 @@ async def test_real_db_concurrent_hungcheck_shared_then_new_invocation(env,monke
         print('actual shared-connection reads/recovery with claimed row preserved:',e.connections,mainconn,dict(row))
     finally:
         await cleanup(e,poll);await twin
-    await sc.poll_and_execute_demo()
+    await sc.poll_and_execute()
     await sc.settle_scheduler_maintenance()
     assert len(e.calls)==2 and sc._lease_sweep_future is None
     print('actual worker/main DB connections:',e.connections,mainconn,'hung recovery threads',seen)

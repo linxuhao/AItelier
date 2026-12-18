@@ -219,7 +219,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(sc, "_tick_last_stuck", {})
     monkeypatch.setattr(sc, "_tick_last_paused", {})
     monkeypatch.setattr(sc, "_detached_ticks", {})
-    monkeypatch.setattr(sc, "_detached_tick_owners", {})
     monkeypatch.setattr(sc, "_scheduler_instance", None)   # no wake date jobs
     # Lease maintenance is not what this measures, and a real sweep would add
     # its own worker thread to the loop-liveness picture.

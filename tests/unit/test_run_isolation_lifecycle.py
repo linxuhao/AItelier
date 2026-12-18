@@ -303,9 +303,7 @@ async def test_the_sweep_is_bounded_and_not_run_on_every_tick(live, monkeypatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["poll_and_execute", "poll_and_execute_demo",
-                                   "poll_and_execute_owner"])
-async def test_every_scheduler_entry_sweeps(live, monkeypatch, entry):
+async def test_the_poller_sweeps(live, monkeypatch):
     import core.scheduler as sc
     monkeypatch.setattr(sc, "db", live["db"])
     monkeypatch.setattr(sc, "get_skillflow", lambda: live["sf"])
@@ -318,10 +316,9 @@ async def test_every_scheduler_entry_sweeps(live, monkeypatch, entry):
     await _mcp_stop_async(rid, "done")
     ri._acquire_lease(live["db"], canonical, rid, "serial")
 
-    fn = getattr(sc, entry)
-    await (fn("someone@example.com") if entry.endswith("owner") else fn())
+    await sc.poll_and_execute()
     await sc.settle_scheduler_maintenance()
-    assert ri.lease_holder(live["db"], canonical) is None, entry
+    assert ri.lease_holder(live["db"], canonical) is None
 
 
 @pytest.mark.asyncio

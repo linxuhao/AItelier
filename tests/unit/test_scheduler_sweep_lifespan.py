@@ -106,30 +106,19 @@ class Endpoint:
     def close(self):self.closed=True
 
 def prepare_app(kind,e,monkeypatch):
-    if kind=='api':
-        import api.main as module
-        endpoint=Endpoint();monkeypatch.setattr(module,'_mcp_endpoint',endpoint)
-        monkeypatch.setattr(sc,'acquire_instance_lock',lambda:True)
-        monkeypatch.setattr(sc,'recover_claims_on_startup',lambda:None);monkeypatch.setattr(sc,'recover_leases_on_startup',lambda:None)
-        import api.sse_manager as sm
-        monkeypatch.setattr(sm,'set_main_loop',lambda x:None)
-    else:
-        import web_api.main as module
-        monkeypatch.setenv('AITELIER_MODE','normal' if kind=='web_normal' else 'demo')
+    import api.main as module
+    endpoint=Endpoint();monkeypatch.setattr(module,'_mcp_endpoint',endpoint)
+    monkeypatch.setattr(sc,'acquire_instance_lock',lambda:True)
+    monkeypatch.setattr(sc,'recover_claims_on_startup',lambda:None);monkeypatch.setattr(sc,'recover_leases_on_startup',lambda:None)
+    import api.sse_manager as sm
+    monkeypatch.setattr(sm,'set_main_loop',lambda x:None)
     scheduler=AsyncIOScheduler();sc._add_scheduler_job(scheduler,{'scheduler_type':'interval','scheduler_interval':30})
     def start(**kw):scheduler.start();return scheduler
     monkeypatch.setattr(module,'start_scheduler',start)
-    if kind=='web_normal':
-        import web_api.scheduler_manager as sm
-        real_manager=sm.UserSchedulerManager
-        monkeypatch.setattr(sm,'start_scheduler',start)
-        def manager():
-            result=real_manager();result.get_or_create('owned-normal');return result
-        monkeypatch.setattr(sm,'UserSchedulerManager',manager)
     return module,FastAPI(),scheduler
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind',['api','web','web_normal'])
+@pytest.mark.parametrize('kind',['api'])
 async def test_actual_lifespan_clean_exit_waits_and_repeated_cancel_settles(env,monkeypatch,kind):
     e=env;module,app,scheduler=prepare_app(kind,e,monkeypatch)
     cm=module.lifespan(app);await cm.__aenter__()
@@ -147,7 +136,7 @@ async def test_actual_lifespan_clean_exit_waits_and_repeated_cancel_settles(env,
         if scheduler.running:scheduler.shutdown(wait=False)
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind',['api','web','web_normal'])
+@pytest.mark.parametrize('kind',['api'])
 @pytest.mark.parametrize('exc_type',[RuntimeError,asyncio.CancelledError])
 async def test_actual_lifespan_exception_exit_must_settle_owned_worker(env,monkeypatch,kind,exc_type):
     e=env;module,app,scheduler=prepare_app(kind,e,monkeypatch)
@@ -169,7 +158,7 @@ async def test_actual_lifespan_exception_exit_must_settle_owned_worker(env,monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind',['api','web','web_normal'])
+@pytest.mark.parametrize('kind',['api'])
 async def test_lifespan_cancel_at_first_shutdown_yield_still_drains(env,monkeypatch,kind):
     e=env;module,app,scheduler=prepare_app(kind,e,monkeypatch)
     cm=module.lifespan(app);await cm.__aenter__()
@@ -189,7 +178,7 @@ async def test_lifespan_cancel_at_first_shutdown_yield_still_drains(env,monkeypa
         await cleanup(e,poll);await asyncio.gather(exiting,return_exceptions=True)
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind',['api','web','web_normal'])
+@pytest.mark.parametrize('kind',['api'])
 @pytest.mark.parametrize('exc_type',[RuntimeError,asyncio.CancelledError])
 async def test_original_body_error_retained_after_worker_error(env,monkeypatch,kind,exc_type,caplog):
     e=env;module,app,scheduler=prepare_app(kind,e,monkeypatch)
@@ -213,7 +202,7 @@ async def test_original_body_error_retained_after_worker_error(env,monkeypatch,k
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind',['api','web','web_normal'])
+@pytest.mark.parametrize('kind',['api'])
 async def test_shutdown_error_still_drains_before_error_propagates(env,monkeypatch,kind):
     e=env;module,app,scheduler=prepare_app(kind,e,monkeypatch)
     cm=module.lifespan(app);await cm.__aenter__()
@@ -229,7 +218,5 @@ async def test_shutdown_error_still_drains_before_error_propagates(env,monkeypat
         e.release.set()
         with pytest.raises(RuntimeError,match='owned-shutdown-error'):await exiting
         assert e.finished.is_set() and sc._lease_sweep_future is None
-        if kind=='web_normal':assert not app.state._reaper.running
     finally:
         await cleanup(e,poll);await asyncio.gather(exiting,return_exceptions=True)
-        if kind=='web_normal' and app.state._reaper.running:app.state._reaper.shutdown(wait=False)

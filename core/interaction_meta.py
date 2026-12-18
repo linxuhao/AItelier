@@ -1,6 +1,6 @@
 # core/interaction_meta.py
 # Factory functions for building InteractionMeta based on conversation phase.
-# Used by both api/meta_routers.py and web_api/meta_routers.py.
+# Used by api/meta_routers.py.
 
 from models.schemas import InteractionMeta
 

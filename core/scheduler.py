@@ -179,7 +179,7 @@ _scheduler_instance: AsyncIOScheduler | None = None
 # Run ids whose generated pipeline has already been registered on completion
 # (fire-once guard for the scheduler-owned generator registration hook).
 _registered_gen_runs: set[str] = set()
-# Per-user scheduler registry for web_api wake support
+# Per-user scheduler registry for wake support
 _user_scheduler_map: dict[str, AsyncIOScheduler] = {}
 
 # SF-26 / tick serialization. The interval job and the wake-on-confirm 'date'
@@ -3860,7 +3860,7 @@ class _NoopScheduler:
 
 
 def start_user_scheduler(owner_email: str, settings: dict):
-    """Start a per-user scheduler (web_api normal mode)."""
+    """Start a per-user scheduler."""
     sched = AsyncIOScheduler()
     _add_scheduler_job(sched, settings, owner_email=owner_email)
     sched.start()

@@ -86,9 +86,8 @@ class Backend:
         # AItelier with Access), the write gate correctly answers
         # "Not signed in" to a credential-less call — correct for the deployed
         # origin, but it would make THIS test about the write gate instead of
-        # about shutdown, claim recovery and stale-claim fencing. The auth
-        # boundary is asserted in test_web_api_auth.py; this fixture states the
-        # mode it needs and then establishes its OWN identity, so neither the
+        # about shutdown, claim recovery and stale-claim fencing. This fixture
+        # states the mode it needs and then establishes its OWN identity, so neither the
         # host environment nor the tree's `.env` decides what this test proves.
         for key in ("DPE_DB_PATH", "SKILLFLOW_DB_PATH", "DPE_WS_PATH",
                     "DPE_PROJECTS_PATH", "AITELIER_SCHEDULER_LOCK",

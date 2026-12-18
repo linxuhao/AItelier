@@ -15,7 +15,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Server-side code that must resolve paths via core.datadir only.
-SCANNED_DIRS = ["core", "api", "aitelier", "models", "web_api"]
+SCANNED_DIRS = ["core", "api", "aitelier", "models"]
 
 # The one module allowed to know where the data dir lives.
 ALLOWED = {"core/datadir.py"}

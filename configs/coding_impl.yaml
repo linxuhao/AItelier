@@ -339,8 +339,8 @@ steps:
       #                round_feedback.py:204, godot_playtest/impl.py:795.
       #   read by      THIS edge, plus tests and prose only —
       #                docs/scoped-gate-coverage.md:93 and
-      #                godot_playtest/tool.yaml:48. Nothing under core/, api/,
-      #                web_api/ or cli/ reads it, so this edge is its only
+      #                godot_playtest/tool.yaml:48. Nothing under core/, api/
+      #                or cli/ reads it, so this edge is its only
       #                routing consumer.
       #
       # `gate_coverage`:

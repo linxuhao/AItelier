@@ -65,7 +65,7 @@
 #     provisional round as a passing pre-change measurement.
 # `full_test_passed` is read by this edge, the tests and prose only
 # (`docs/scoped-gate-coverage.md:93`, `godot_playtest/tool.yaml:48`); nothing
-# under core/, api/, web_api/ or cli/ reads it. `gate_coverage` is read by
+# under core/, api/ or cli/ reads it. `gate_coverage` is read by
 # `run_tests` (`_retained_coverage` impl.py:1722, report folding :3375, baseline
 # decisions :3468/:3501) and, through `publication_scope_refusal`, by
 # `release_disposition` (:467-:468) and `_audit_one` (:655-:657).

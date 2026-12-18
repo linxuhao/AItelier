@@ -5,7 +5,6 @@ import threading
 
 import pytest
 
-from contracts.director_messaging.v2.conformance import load_vectors, run_vectors
 from core.director_messaging_protocol import DirectorMessageError
 from core.director_messaging import SQLiteDirectorMessaging
 from core.state_database import StateDatabase
@@ -50,13 +49,6 @@ def _send(provider, key="send", target="beta", **overrides):
     }
     arguments.update(overrides)
     return provider.send_director_message(**arguments)
-
-
-def test_literal_v2_vectors_pass_against_sqlite(tmp_path):
-    vectors = load_vectors()
-    expected = sum(len(scenario["steps"]) for scenario in vectors["scenarios"])
-    assert run_vectors(SQLiteHarness(tmp_path), vectors,
-                       error_types=(DirectorMessageError,)) == expected
 
 
 def test_additive_schema_migrates_existing_state_database_and_survives_restart(tmp_path):

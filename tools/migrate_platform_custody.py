@@ -23,11 +23,14 @@ Modes
   history links; ``run_isolation`` is never consulted), lists unowned commits
   separately, reports typed vs legacy ``retained_ref`` shapes, verifies stored
   bundle bytes/digests (all present rows by default; ``--sample N`` verifies
-  the first N rows in oldest-to-newest order), fails closed listing every bad
-  row (nonzero exit, nothing written), and reports a disk/time projection from
-  a sampled export rehearsal (``--rehearsal-sample N``, default 1, 0 disables;
-  rehearsal imports stored bytes into a throwaway empty temporary repository,
-  never the custody root). JSON output goes to stdout.
+  the first N rows in oldest-to-newest order), checks every verified bundle
+  header against the migration exportability rule, fails closed listing every
+  bad row (nonzero exit, nothing written), and reports a disk/time projection
+  from a sampled export rehearsal (``--rehearsal-sample N``, default 1, 0
+  disables; rehearsal imports stored bytes sequentially per project into a
+  throwaway empty temporary repository, never the custody root, and reports
+  measured incremental unique bytes so cross-version dedup is reflected). JSON
+  output goes to stdout.
 * ``--apply`` (M2 export / M4 catch-up): requires the feature flag
   ``AITELIER_STATE_GIT_CUSTODY`` to be explicitly enabled (the same
   ``core.state_git_custody.enabled()`` gate every custody write uses; unset,
@@ -40,13 +43,22 @@ Modes
   ``refs/aitelier/custody/<commit>``, then commits the mapping/custody/migration
   rows in a short transaction under the exclusive project repository lock;
   objects/ref are durable before the DB commit and the quarantine directory is
-  deleted immediately after each target and on failure. Old artifact/store rows
-  and both release ledgers are never modified. ``--catch-up`` runs a fresh pass
-  over all current present rows (including rows created or newly owned after
-  the earlier pass), skipping already-verified project+commit targets and
-  exporting missing ones. ``--project`` restricts the pass to one State project
-  id; ``--limit N`` bounds exports/recoveries performed this run (existing
-  targets re-verified only do not count).
+  deleted immediately after each target and on failure. Legacy multi-head
+  snapshot bundles (October whole-repository snapshots, no prerequisites,
+  candidate commit not necessarily a head) are accepted for MIGRATION ONLY:
+  they are unbundled in quarantine; the candidate commit must exist, its tree
+  must match the artifact row and its closure must be complete; no refs are
+  created for the other heads and only missing candidate-closure objects are
+  promoted, so other branches' objects never enter the project repository. New
+  custody intake keeps its strict single-head candidate rule. One failed target
+  is recorded failed and the pass continues with the remaining targets,
+  returning nonzero overall. Old artifact/store rows and both release ledgers
+  are never modified. ``--catch-up`` runs a fresh pass over all current present
+  rows (including rows created or newly owned after the earlier pass), skipping
+  already-verified project+commit targets and exporting missing ones.
+  ``--project`` restricts the pass to one State project id; ``--limit N`` bounds
+  exports/recoveries performed this run (existing targets re-verified only do
+  not count).
 * ``--verify`` (M4 read-only verification): re-verifies every present row in
   both stores without writing State or old rows: old artifact store bytes and
   digests (unreleased present rows), ownership coverage, and every present
@@ -65,6 +77,14 @@ writes through the intake helper. Crossing the floor stops the pass cleanly
 with ``status="stopped_disk_floor"``, a resumable ``pending`` checkpoint whose
 ``last_error`` starts with ``stopped_disk_floor``, and exit status 2; re-running
 after restoring free space resumes.
+
+Switch-day runbook precondition for the migration marker: the private
+``state_git_custody_migration_marker`` table is created when ``StateService``
+initializes the State schema, NOT by a bare ``StateDatabase()`` connection. On
+switch day restart the backend once (or initialize ``StateService`` once) so
+the schema upgrade creates the marker table before running
+``tools/release_bundle_store.py --set-migration-marker --actor NAME --reason
+TEXT``; a bare StateDatabase opener reports the marker table missing.
 
 Exit status: 0 healthy/success; 1 validation failure, export failure, disabled
 feature flag, or failed verification; 2 stopped on the disk-free floor.
@@ -97,14 +117,23 @@ def main(argv=None) -> int:
         description=__doc__.split("\n\n")[0],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Exit status: 0 ok; 1 failure; 2 stopped on the disk-free floor. "
-               "No mode flag is a read-only inventory/dry run. JSON summary on stdout.")
+               "No mode flag is a read-only inventory/dry run. JSON summary on stdout. "
+               "Runbook: restart the backend (or initialize StateService) once before "
+               "using tools/release_bundle_store.py --set-migration-marker, because the "
+               "migration marker table is created by StateService initialization, not "
+               "by a bare StateDatabase() connection.")
     parser.add_argument("db", help="path of the State SQLite database")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true",
-                      help="read-only inventory/dry run (the default; writes nothing)")
+                      help="read-only inventory/dry run (the default; writes nothing; "
+                           "checks bundle header shape against the migration "
+                           "exportability rule and reports dedup-aware projection)")
     mode.add_argument("--apply", "--export", dest="apply", action="store_true",
                       help="export present rows into per-project custody repositories "
-                           "(requires %s explicitly enabled)" % custody.FEATURE_ENV)
+                           "(requires %s explicitly enabled; legacy multi-head "
+                           "snapshot bundles accepted migration-only; one failed "
+                           "target does not stop remaining targets)"
+                           % custody.FEATURE_ENV)
     mode.add_argument("--verify", action="store_true",
                       help="read-only verification of every present row in both stores")
     parser.add_argument("--catch-up", action="store_true",

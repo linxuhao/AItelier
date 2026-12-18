@@ -18,11 +18,18 @@ Three operations:
   acceptances and history links; ``run_isolation`` run/project ids are never
   used), reports legacy vs typed ``retained_ref`` shapes, lists unowned commits
   separately, verifies stored-byte digests (all rows by default, or an explicit
-  prefix sample), and reports a disk/time projection from a sampled export
-  rehearsal. Malformed references, unreadable/missing stored bytes and digest
-  mismatches fail closed with the row listed. It opens the database read-only
-  and never creates the custody root or a project repository; the rehearsal
-  runs in a system temporary directory.
+  prefix sample), checks every verified bundle header against the migration
+  exportability rule, and reports a disk/time projection from a sampled export
+  rehearsal. Malformed references, unreadable/missing stored bytes, digest
+  mismatches, malformed/non-exportable bundle headers and rehearsal failures
+  fail closed with the row listed. The projection imports each project's
+  sampled bundles sequentially into one throwaway bare repository and reports
+  the measured incremental unique bytes, so cross-version object dedup within a
+  project is reflected instead of linear single-sample extrapolation; a bound
+  State source repository's object-store size caps the projected unique bytes
+  when a source binding is present. It opens the database read-only and never
+  creates the custody root or a project repository; the rehearsal runs in a
+  system temporary directory.
 * ``export`` (explicit ``--apply`` and feature flag enabled) exports, per
   owning project, present owned rows oldest to newest (by
   ``state_git_artifacts.created_at``, tie-break commit SHA). Each (project,
@@ -39,11 +46,14 @@ Three operations:
   computed ``closure_sha256``, ``base_commit_sha=NULL``, ``state='present'``)
   and the ``state_git_custody_migration`` checkpoint. Objects/ref are durable
   before the DB commit; the quarantine directory is deleted immediately after
-  each commit and also on failure. No SQLite write lock is held across Git,
-  hashing or copying work. A hard disk-free floor is checked before each
-  target's writes (three times the bundle size plus the configured floor, the
-  same admission conservatism as intake); crossing it stops the run with a
-  resumable pending checkpoint and status ``stopped_disk_floor``.
+  each commit and also on failure. A single failed target is recorded as
+  failed (checkpoint and summary) and the pass continues with the remaining
+  targets, returning overall ``failed`` (nonzero) at the end. No SQLite write
+  lock is held across Git, hashing or copying work. A hard disk-free floor is
+  checked before each target's writes (three times the bundle size plus the
+  configured floor, the same admission conservatism as intake); crossing it
+  stops the run with a resumable pending checkpoint and status
+  ``stopped_disk_floor``.
 * ``verify`` (read-only) re-verifies every present row in both stores: old
   artifact store bytes/digest load for unreleased present rows, and every
   present ``state_git_custody`` row is materialized through the reader
@@ -51,6 +61,27 @@ Three operations:
   empty temporary destination repository and its closure digest compared.
   Failures name the commit (and project where applicable). State is not
   written.
+
+Migration-only legacy multi-head snapshot rule: October legacy bundles are
+whole-repository snapshots whose v2 header may list many heads (for example
+``refs/retained/heads/main`` plus dozens of
+``refs/retained/remotes/origin/*``), carry no prerequisites, and whose
+candidate commit is not necessarily one of the heads. For migration only, the
+bundle is unbundled in its per-project quarantine and accepted when the
+candidate commit exists, its tree matches the recorded artifact tree, and the
+candidate commit's closure is complete; no refs are created for the other
+heads, and promotion copies only the missing objects reachable from the
+candidate commit's closure so objects reachable only from other heads never
+enter the project repository. New custody intake keeps its strict
+single-head-matching-candidate rule unchanged (this module never relaxes
+``core.state_git_custody_intake._validate_bundle_header``).
+
+Runbook precondition for the migration marker: the private
+``state_git_custody_migration_marker`` table is created when ``StateService``
+initializes the State schema, not by a bare ``StateDatabase()`` connection. On
+switch day the backend must be restarted once (or ``StateService`` initialized
+once) before ``tools/release_bundle_store.py --set-migration-marker`` can be
+used; that CLI reports the missing table until the schema upgrade has run.
 
 Safe choices for points left open by the design:
 
@@ -203,6 +234,40 @@ def _validate_digest(value, label: str) -> str:
     return value
 
 
+def _validate_migration_bundle_header(header: dict, *, commit_sha: str) -> tuple[str, ...]:
+    """Validate a bundle header under the MIGRATION-ONLY legacy snapshot rule.
+
+    Legacy migration bundles are whole-repository snapshots: one or more head
+    lines, no prerequisite lines, and the candidate commit need not appear as
+    one of the heads. Whether the candidate commit actually exists, matches the
+    artifact tree and has a complete closure is verified after unboundling it
+    into the per-project quarantine. New custody intake continues to use
+    ``core.state_git_custody_intake._validate_bundle_header`` with its strict
+    single-head-matching-candidate rule.
+    """
+    _validate_commit(commit_sha, "candidate commit")
+    if not isinstance(header, dict):
+        raise StateConflict("Git bundle header is malformed")
+    heads = header.get("heads")
+    prereqs = header.get("prereqs")
+    if not isinstance(heads, tuple) or not isinstance(prereqs, tuple):
+        raise StateConflict("Git bundle header is malformed")
+    if not heads:
+        raise StateConflict("Git bundle header contains no head lines")
+    if prereqs:
+        raise StateConflict(
+            "migration bundle cannot carry prerequisite lines; legacy migration "
+            "bundles are full snapshots")
+    for entry in heads:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise StateConflict("Git bundle header is malformed")
+        oid, ref = entry
+        if not isinstance(oid, str) or not _COMMIT_RE.fullmatch(oid) \
+                or not isinstance(ref, str) or not ref:
+            raise StateConflict("Git bundle header is malformed")
+    return prereqs
+
+
 def _root_path(root=None) -> Path:
     return Path(os.path.abspath(str(root))) if root is not None else custody.custody_root()
 
@@ -320,6 +385,54 @@ def _load_ownership(conn) -> dict:
             if row["kind"] == "commit" and row["ref"]:
                 add(row["ref"], row["project_id"])
     return {commit: sorted(projects) for commit, projects in owners.items()}
+
+
+def _load_source_bindings(conn) -> dict:
+    """Read State source bindings (if the table exists) for projection bounds."""
+    if not _table_exists(conn, "state_source_bindings"):
+        return {}
+    bindings: dict = {}
+    for row in conn.execute(
+            "SELECT project_id, repo_path, common_dir FROM state_source_bindings"):
+        bindings[row["project_id"]] = {
+            "repo_path": row["repo_path"],
+            "common_dir": row["common_dir"],
+        }
+    return bindings
+
+
+def _source_repo_object_bytes(binding: dict) -> int | None:
+    """On-disk size of a bound source repository's Git object store (read-only)."""
+    if not isinstance(binding, dict):
+        return None
+    candidates = []
+    common = binding.get("common_dir")
+    if isinstance(common, str) and common:
+        common_path = Path(common)
+        candidates.append(common_path if common_path.name == "objects"
+                          else common_path / "objects")
+    repo = binding.get("repo_path")
+    if isinstance(repo, str) and repo:
+        repo_path = Path(repo)
+        candidates.append(repo_path / ".git" / "objects")
+        candidates.append(repo_path / "objects")
+    for objects in candidates:
+        try:
+            if not objects.is_dir():
+                continue
+            total = 0
+            for directory, _subdirs, files in os.walk(objects, followlinks=False):
+                for name in files:
+                    try:
+                        st = os.lstat(os.path.join(directory, name))
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        total += int(st.st_size)
+            return total
+        except OSError:
+            continue
+    return None
 
 
 # --------------------------------------------------------------- analysis
@@ -678,91 +791,155 @@ def _rehearsal_git(root: Path, args: list[str], *, input_text=None) -> str:
     return result.stdout
 
 
-def _rehearse_bundle_import(raw: bytes, commit: str, tree: str,
-                            present_custody_rows: list[dict]) -> dict:
-    """Import stored bundle bytes in a throwaway empty repo and measure closure.
+def _write_bundle_copy(dest: Path, raw: bytes) -> None:
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    fd = os.open(dest, flags, 0o600)
+    try:
+        intake._write_all(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
-    This deliberately uses a plain temporary repository and a from-nothing Git
-    environment (no closed_git lock files under the AItelier home), so a
-    read-only inventory leaves the custody filesystem untouched.
+
+def _parse_bundle_header_prefix(raw: bytes, scratch: Path) -> dict:
+    """Parse a stored bundle's bounded header without writing the whole bundle."""
+    limit = intake.HEADER_MAX_BYTES + intake.HEADER_LINE_MAX + 16
+    path = scratch / ("header-" + secrets.token_hex(8) + ".bundle")
+    _write_bundle_copy(path, raw[:min(len(raw), limit)])
+    try:
+        return intake.parse_bundle_header(path)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _closed_bundle_git(cwd: Path, args: list[str]) -> subprocess.CompletedProcess:
+    """Run one bundle-only Git command in the closed backend environment."""
+    argv = [custody._GIT, "--no-pager", "--no-replace-objects",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false",
+            "-c", "core.pager=cat",
+            "-c", "gc.auto=0",
+            "-c", "maintenance.auto=false",
+            "-c", "protocol.allow=never",
+            *args]
+    try:
+        return subprocess.run(
+            argv, cwd=str(cwd), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", env=closed_git.closed_env(),
+            timeout=custody._GIT_TIMEOUT_SEC, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise StateConflict(
+            f"migration Git operation unavailable: {type(exc).__name__}") from exc
+
+
+def _unbundle_into_repo(repo: Path, bundle_copy: Path) -> None:
+    """Unbundle all objects into ``repo`` without creating refs for any head."""
+    result = _closed_bundle_git(
+        Path(repo).parent, ["-C", str(repo), "bundle", "unbundle", str(bundle_copy)])
+    if result.returncode != 0:
+        lines = (result.stderr or result.stdout or "").strip().splitlines()
+        tail = lines[-1][:300] if lines else f"exit {result.returncode}"
+        raise StateConflict(f"migration bundle unbundle failed: {tail}")
+
+
+def _rehearsal_repo_init(root: Path, repo: Path) -> None:
+    if repo.exists():
+        return
+    _rehearsal_git(root, ["init", "--bare", "--quiet", "--template=", str(repo)])
+
+
+def _rehearse_bundle_import_into(root: Path, repo: Path, raw: bytes, commit: str,
+                                 tree: str, present_custody_rows: list[dict],
+                                 seen_oids: set[str] | None = None, *,
+                                 bundle_name: str = intake.BUNDLE_COPY_NAME) -> dict:
+    """Import one stored bundle into a throwaway bare repo and measure closure.
+
+    The repository may accumulate earlier sampled versions of the same project
+    so ``incremental_unique_bytes`` measures only closure objects not already
+    seen in that project's throwaway repository (cross-version dedup).
     """
     started = time.monotonic()
     if not raw:
         raise StateConflict("stored bundle bytes are empty")
     if len(raw) > MAX_BUNDLE_BYTES:
         raise StateConflict("stored bundle bytes exceed MAX_BUNDLE_BYTES")
-    with tempfile.TemporaryDirectory(prefix="state-custody-rehearsal-") as tmp:
-        root = Path(tmp)
-        bundle_copy = root / intake.BUNDLE_COPY_NAME
-        fd = os.open(bundle_copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
-        try:
-            intake._write_all(fd, raw)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        header = intake.parse_bundle_header(bundle_copy)
-        intake._validate_bundle_header(header, commit_sha=commit, is_delta=False)
-        repo = root / "rehearsal.git"
-        _rehearsal_git(root, ["init", "--bare", "--quiet", "--template=", str(repo)])
-        _rehearsal_git(root, [
-            "-C", str(repo), "-c", "transfer.fsckObjects=true",
-            "-c", "fetch.fsckObjects=true", "fetch", "--no-tags",
-            "--no-recurse-submodules", "--no-write-fetch-head", str(bundle_copy),
-            f"{commit}:{intake.SCRATCH_REF}"])
+    if not isinstance(seen_oids, set):
+        seen_oids = set()
+    bundle_copy = root / bundle_name
+    if os.path.lexists(bundle_copy):
+        bundle_copy = root / (bundle_name + "-" + secrets.token_hex(8))
+    _write_bundle_copy(bundle_copy, raw)
+    header = intake.parse_bundle_header(bundle_copy)
+    _validate_migration_bundle_header(header, commit_sha=commit)
+    _rehearsal_repo_init(root, repo)
+    _rehearsal_git(root, ["-C", str(repo), "bundle", "unbundle", str(bundle_copy)])
+    try:
         actual = _rehearsal_git(
-            root, ["-C", str(repo), "rev-parse", "--verify", intake.SCRATCH_REF + "^{commit}"]
-        ).strip()
-        if actual != commit:
-            raise StateConflict("rehearsal bundle fetch did not produce the candidate commit")
+            root, ["-C", str(repo), "rev-parse", "--verify", "--quiet",
+                   commit + "^{commit}"]).strip()
+    except StateConflict as exc:
+        raise StateConflict("candidate commit is not present as a commit object") from exc
+    if actual != commit:
+        raise StateConflict("candidate commit is not present as a commit object")
+    try:
         actual_tree = _rehearsal_git(
-            root, ["-C", str(repo), "rev-parse", "--verify", commit + "^{tree}"]).strip()
-        if actual_tree != tree:
-            raise StateConflict("rehearsal commit tree does not match the verified tree")
-        listing = _rehearsal_git(
-            root, ["-C", str(repo), "rev-list", "--objects", "--missing=print",
-                   "--no-object-names", commit])
-        oids: list[str] = []
-        for line in listing.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith("?"):
-                raise StateConflict("rehearsal bundle closure has a missing object")
-            if not _COMMIT_RE.fullmatch(line):
-                raise StateConflict("rehearsal bundle closure listing is malformed")
-            oids.append(line)
-        if not oids:
-            raise StateConflict("rehearsal bundle closure has no objects")
-        batch = _rehearsal_git(
-            root, ["-C", str(repo), "cat-file",
-                   "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
-            input_text="\n".join(oids) + "\n")
-        closure: dict[str, tuple[str, int]] = {}
-        for line in batch.splitlines():
-            fields = line.split(" ")
-            if len(fields) != 3 or fields[0] not in oids or fields[1] not in (
-                    "commit", "tree", "blob") or not fields[2].isdigit():
-                raise StateConflict("rehearsal bundle closure metadata is malformed")
-            oid, kind, size = fields[0], fields[1], int(fields[2])
-            if oid in closure:
-                raise StateConflict("rehearsal bundle closure repeats an object id")
-            closure[oid] = (kind, size)
-        if len(closure) != len(set(oids)):
-            raise StateConflict("rehearsal bundle closure metadata is incomplete")
-        manifest = custody.CLOSURE_MANIFEST_PREFIX + b"".join(
-            f"{oid} {closure[oid][0]} {closure[oid][1]}\n".encode("ascii")
-            for oid in sorted(closure))
-        closure_digest = hashlib.sha256(manifest).hexdigest()
-        for crow in present_custody_rows:
-            if crow.get("state") != "present":
-                continue
-            if crow.get("tree_sha") != tree:
-                raise StateConflict(
-                    "existing present custody row tree differs from artifact tree")
-            if crow.get("closure_sha256") != closure_digest:
-                raise StateConflict(
-                    "existing present custody row closure digest differs from bundle closure")
+            root, ["-C", str(repo), "rev-parse", "--verify", "--quiet",
+                   commit + "^{tree}"]).strip()
+    except StateConflict as exc:
+        raise StateConflict("candidate tree is not present") from exc
+    if actual_tree != tree:
+        raise StateConflict("candidate commit tree does not match the verified tree")
+    listing = _rehearsal_git(
+        root, ["-C", str(repo), "rev-list", "--objects", "--missing=print",
+               "--no-object-names", commit])
+    oids: list[str] = []
+    for line in listing.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("?"):
+            raise StateConflict("rehearsal bundle closure has a missing object")
+        if not _COMMIT_RE.fullmatch(line):
+            raise StateConflict("rehearsal bundle closure listing is malformed")
+        oids.append(line)
+    if not oids:
+        raise StateConflict("rehearsal bundle closure has no objects")
+    batch = _rehearsal_git(
+        root, ["-C", str(repo), "cat-file",
+               "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+        input_text="\n".join(oids) + "\n")
+    closure: dict[str, tuple[str, int]] = {}
+    for line in batch.splitlines():
+        fields = line.split(" ")
+        if len(fields) != 3 or fields[0] not in oids or fields[1] not in (
+                "commit", "tree", "blob") or not fields[2].isdigit():
+            raise StateConflict("rehearsal bundle closure metadata is malformed")
+        oid, kind, size = fields[0], fields[1], int(fields[2])
+        if oid in closure:
+            raise StateConflict("rehearsal bundle closure repeats an object id")
+        closure[oid] = (kind, size)
+    if len(closure) != len(set(oids)):
+        raise StateConflict("rehearsal bundle closure metadata is incomplete")
+    manifest = custody.CLOSURE_MANIFEST_PREFIX + b"".join(
+        f"{oid} {closure[oid][0]} {closure[oid][1]}\n".encode("ascii")
+        for oid in sorted(closure))
+    closure_digest = hashlib.sha256(manifest).hexdigest()
+    for crow in present_custody_rows:
+        if crow.get("state") != "present":
+            continue
+        if crow.get("tree_sha") != tree:
+            raise StateConflict(
+                "existing present custody row tree differs from artifact tree")
+        if crow.get("closure_sha256") != closure_digest:
+            raise StateConflict(
+                "existing present custody row closure digest differs from bundle closure")
+    incremental = {oid: size for oid, (_kind, size) in closure.items()
+                   if oid not in seen_oids}
+    seen_oids.update(closure)
     wall = max(0.0, time.monotonic() - started)
     logical = sum(int(size) for _kind, size in closure.values())
     return {
@@ -770,9 +947,21 @@ def _rehearse_bundle_import(raw: bytes, commit: str, tree: str,
         "closure_object_count": len(closure),
         "closure_logical_bytes": logical,
         "closure_objects": {oid: int(size) for oid, (_kind, size) in closure.items()},
+        "incremental_unique_bytes": sum(int(size) for size in incremental.values()),
+        "incremental_unique_object_count": len(incremental),
         "raw_bundle_bytes": len(raw),
         "wall_seconds": round(wall, 6),
     }
+
+
+def _rehearse_bundle_import(raw: bytes, commit: str, tree: str,
+                            present_custody_rows: list[dict]) -> dict:
+    """Import stored bundle bytes in a throwaway empty repo and measure closure."""
+    with tempfile.TemporaryDirectory(prefix="state-custody-rehearsal-") as tmp:
+        root = Path(tmp)
+        return _rehearse_bundle_import_into(
+            root, root / "rehearsal.git", raw, commit, tree, present_custody_rows,
+            set(), bundle_name=intake.BUNDLE_COPY_NAME)
 
 
 # --------------------------------------------------------------- inventory
@@ -846,6 +1035,7 @@ def inventory(db_path, *, sample=None, rehearsal_sample: int = 1, free_floor=Non
         failures = list(collected["failures"])
         counts = _partition_counts(items)
         ref_shapes = _ref_shape_counts(items)
+        source_bindings = _load_source_bindings(conn)
         per_project: dict = {}
         for item in items:
             for target in item["target_statuses"]:
@@ -889,67 +1079,105 @@ def inventory(db_path, *, sample=None, rehearsal_sample: int = 1, free_floor=Non
         measured_rows: list[dict] = []
         sample_objects: dict = {}
         sample_summed_closure = 0
+        sample_incremental_unique = 0
         sample_raw_total = 0
         sample_wall_total = 0.0
-        for item in items:
-            commit = item["commit_sha"]
-            digest = item["bundle_sha256"]
-            if item["release"] is None and item["inline_legacy"] and item["status"] != "released":
-                try:
-                    inline_row = conn.execute(
-                        "SELECT bundle_bytes FROM state_git_artifacts WHERE commit_sha=?",
-                        (commit,)).fetchone()
-                    inline_raw = bytes(inline_row["bundle_bytes"]) if inline_row else b""
-                    actual = hashlib.sha256(inline_raw).hexdigest()
-                    if not inline_raw or actual != digest:
+        rehearsal_counter = 0
+        rehearsal_groups: dict = {}
+        with tempfile.TemporaryDirectory(prefix="state-custody-rehearsal-") as rehearsal_tmp, \
+                tempfile.TemporaryDirectory(prefix="state-custody-header-") as header_tmp:
+            rehearsal_root = Path(rehearsal_tmp)
+            header_scratch = Path(header_tmp)
+            for item in items:
+                commit = item["commit_sha"]
+                digest = item["bundle_sha256"]
+                if item["release"] is None and item["inline_legacy"] \
+                        and item["status"] != "released":
+                    try:
+                        inline_row = conn.execute(
+                            "SELECT bundle_bytes FROM state_git_artifacts WHERE commit_sha=?",
+                            (commit,)).fetchone()
+                        inline_raw = bytes(inline_row["bundle_bytes"]) if inline_row else b""
+                        actual = hashlib.sha256(inline_raw).hexdigest()
+                        if not inline_raw or actual != digest:
+                            failures.append({
+                                "commit_sha": commit, "kind": "inline_digest",
+                                "reason": "legacy inline bundle_bytes do not match bundle_sha256",
+                            })
+                    except sqlite3.Error as exc:
                         failures.append({
                             "commit_sha": commit, "kind": "inline_digest",
-                            "reason": "legacy inline bundle_bytes do not match bundle_sha256",
+                            "reason": f"legacy inline bundle_bytes unreadable: {type(exc).__name__}",
                         })
-                except sqlite3.Error as exc:
-                    failures.append({
-                        "commit_sha": commit, "kind": "inline_digest",
-                        "reason": f"legacy inline bundle_bytes unreadable: {type(exc).__name__}",
-                    })
-            if id(item) not in verified_ids:
-                continue
-            try:
-                raw = artifacts.load_stored_bundle(conn, digest)
-                actual = hashlib.sha256(raw).hexdigest()
-                if actual != digest:
-                    raise StateConflict(
-                        f"stored bundle bytes hash {actual} does not match bundle_sha256 {digest}")
-                verified_count += 1
-            except StateConflict as exc:
-                failures.append({
-                    "commit_sha": commit, "kind": "verification",
-                    "reason": _bounded_error(exc),
-                })
-                continue
-            if id(item) in rehearsal_ids:
+                if id(item) not in verified_ids:
+                    continue
                 try:
-                    measured = _rehearse_bundle_import(
-                        raw, commit, item["tree_sha"],
-                        [c for c in item["custody_rows"] if c.get("state") == "present"])
-                except Exception as exc:  # noqa: BLE001
+                    raw = artifacts.load_stored_bundle(conn, digest)
+                    actual = hashlib.sha256(raw).hexdigest()
+                    if actual != digest:
+                        raise StateConflict(
+                            f"stored bundle bytes hash {actual} does not match bundle_sha256 {digest}")
+                    verified_count += 1
+                except StateConflict as exc:
                     failures.append({
-                        "commit_sha": commit, "kind": "rehearsal",
+                        "commit_sha": commit, "kind": "verification",
                         "reason": _bounded_error(exc),
                     })
                     continue
-                objects = measured.pop("closure_objects")
-                sample_objects.update(objects)
-                sample_summed_closure += measured["closure_logical_bytes"]
-                sample_raw_total += measured["raw_bundle_bytes"]
-                sample_wall_total += measured["wall_seconds"]
-                measured_rows.append({
-                    "commit_sha": commit,
-                    "raw_bundle_bytes": measured["raw_bundle_bytes"],
-                    "closure_object_count": measured["closure_object_count"],
-                    "closure_logical_bytes": measured["closure_logical_bytes"],
-                    "closure_digest": measured["closure_digest"],
-                    "wall_seconds": measured["wall_seconds"],
-                })
+                # Migration exportability preflight: every verified bundle's
+                # header must satisfy the migration-only legacy snapshot rule
+                # (one or many heads, no prerequisites, valid bounded v2 shape).
+                try:
+                    header = _parse_bundle_header_prefix(raw, header_scratch)
+                    _validate_migration_bundle_header(header, commit_sha=commit)
+                except Exception as exc:  # noqa: BLE001
+                    failures.append({
+                        "commit_sha": commit, "kind": "bundle_header",
+                        "reason": _bounded_error(exc),
+                    })
+                    continue
+                if id(item) in rehearsal_ids:
+                    owning = item["owning_projects"]
+                    group_key = owning[0] if owning else "__unowned__"
+                    group = rehearsal_groups.get(group_key)
+                    if group is None:
+                        group = {
+                            "repo": rehearsal_root / (
+                                f"rehearsal-{len(rehearsal_groups)}.git"),
+                            "seen": set(),
+                        }
+                        rehearsal_groups[group_key] = group
+                    rehearsal_counter += 1
+                    try:
+                        measured = _rehearse_bundle_import_into(
+                            rehearsal_root, group["repo"], raw, commit, item["tree_sha"],
+                            [c for c in item["custody_rows"] if c.get("state") == "present"],
+                            group["seen"],
+                            bundle_name=f"bundle-{rehearsal_counter}.bundle")
+                    except Exception as exc:  # noqa: BLE001
+                        failures.append({
+                            "commit_sha": commit, "kind": "rehearsal",
+                            "reason": _bounded_error(exc),
+                        })
+                        continue
+                    objects = measured.pop("closure_objects")
+                    sample_objects.update(objects)
+                    sample_summed_closure += measured["closure_logical_bytes"]
+                    sample_incremental_unique += measured["incremental_unique_bytes"]
+                    sample_raw_total += measured["raw_bundle_bytes"]
+                    sample_wall_total += measured["wall_seconds"]
+                    measured_rows.append({
+                        "commit_sha": commit,
+                        "project_id": None if group_key == "__unowned__" else group_key,
+                        "raw_bundle_bytes": measured["raw_bundle_bytes"],
+                        "closure_object_count": measured["closure_object_count"],
+                        "closure_logical_bytes": measured["closure_logical_bytes"],
+                        "incremental_unique_bytes": measured["incremental_unique_bytes"],
+                        "incremental_unique_object_count": measured[
+                            "incremental_unique_object_count"],
+                        "closure_digest": measured["closure_digest"],
+                        "wall_seconds": measured["wall_seconds"],
+                    })
 
         present_export = [item for item in items if item["status"] == "present"]
         raw_total = sum(int(item["store_info"]["raw_size"]) for item in present_export)
@@ -960,7 +1188,32 @@ def inventory(db_path, *, sample=None, rehearsal_sample: int = 1, free_floor=Non
         sample_unique = sum(int(size) for size in sample_objects.values())
         ratio = (sample_summed_closure / sample_raw_total) if sample_raw_total else None
         unique_ratio = (sample_unique / sample_raw_total) if sample_raw_total else None
+        incremental_ratio = (
+            sample_incremental_unique / sample_raw_total) if sample_raw_total else None
         wall_per_byte = (sample_wall_total / sample_raw_total) if sample_raw_total else None
+        present_export_projects = sorted({
+            pid for item in present_export for pid in item["owning_projects"]})
+        bound_by_project: dict = {}
+        for pid in present_export_projects:
+            binding = source_bindings.get(pid)
+            if binding is None:
+                continue
+            bound = _source_repo_object_bytes(binding)
+            if bound is not None:
+                bound_by_project[pid] = bound
+        source_bound = sum(bound_by_project.values()) if bound_by_project else None
+        projected_closure = int(raw_total * ratio) if ratio is not None else None
+        linear_unique = (
+            int(raw_total * incremental_ratio)
+            if incremental_ratio is not None else None)
+        projected_unique = None
+        if linear_unique is not None:
+            projected_unique = linear_unique
+            if projected_closure is not None:
+                projected_unique = min(projected_unique, projected_closure)
+            if source_bound is not None:
+                projected_unique = min(projected_unique, source_bound)
+            projected_unique = max(0, projected_unique)
         projected_required = floor + 3 * max_raw
         projection = {
             "measured": {
@@ -969,29 +1222,48 @@ def inventory(db_path, *, sample=None, rehearsal_sample: int = 1, free_floor=Non
                 "sample_raw_bundle_bytes": sample_raw_total,
                 "sample_closure_logical_bytes": sample_summed_closure,
                 "sample_unique_object_bytes": sample_unique,
-                "sample_duplicate_object_bytes": max(0, sample_summed_closure - sample_unique),
+                "sample_incremental_unique_bytes": sample_incremental_unique,
+                "incremental_unique_bytes": sample_incremental_unique,
+                "sample_duplicate_object_bytes": max(
+                    0, sample_summed_closure - sample_unique),
+                "sample_incremental_duplicate_bytes": max(
+                    0, sample_summed_closure - sample_incremental_unique),
+                "sample_incremental_unique_to_closure_ratio": (
+                    round(sample_incremental_unique / sample_summed_closure, 6)
+                    if sample_summed_closure else None),
                 "sample_wall_seconds": round(sample_wall_total, 6),
                 "sample_closure_to_bundle_ratio": round(ratio, 6) if ratio is not None else None,
+                "source_repo_object_bytes_bound": source_bound,
                 "free_bytes_at_inventory": free_now,
                 "free_floor_bytes": floor,
                 "rehearsal_method": (
-                    "stored bytes imported into a throwaway empty bare repository "
-                    "(commit/tree/closure verified; no custody root or project repo touched)"),
+                    "stored bytes imported sequentially per project into a throwaway "
+                    "bare repository under the migration legacy-snapshot rule "
+                    "(commit/tree/closure verified; incremental unique closure bytes "
+                    "measured across versions; no custody root or project repo touched)"),
             },
             "from_db_metadata": {
                 "present_export_rows": len(present_export),
                 "raw_bundle_bytes_total": raw_total,
                 "stored_payload_bytes_total": payload_total,
                 "max_bundle_bytes": max_raw,
+                "source_repo_bounds_by_project": bound_by_project,
             },
             "projected": {
-                "basis": "scaled from the measured sample and present-row metadata; "
-                         "estimates only",
+                "basis": "scaled from the measured sequential per-project sample and "
+                         "present-row metadata; unique bytes use measured incremental "
+                         "unique bytes (dedup across versions) and are capped by the "
+                         "projected closure bytes and any bound State source repository "
+                         "object-store size; estimates only",
                 "export_rows": len(present_export),
-                "closure_logical_bytes": (
-                    int(raw_total * ratio) if ratio is not None else None),
-                "unique_object_bytes": (
-                    int(raw_total * unique_ratio) if unique_ratio is not None else None),
+                "closure_logical_bytes": projected_closure,
+                "unique_object_bytes": projected_unique,
+                "dedup_applied": bool(
+                    sample_incremental_unique < sample_summed_closure),
+                "source_repo_object_bytes_bound": source_bound,
+                "capped_by_source_repo_bound": bool(
+                    source_bound is not None and linear_unique is not None
+                    and linear_unique > source_bound),
                 "wall_seconds": (
                     round(raw_total * wall_per_byte, 6) if wall_per_byte is not None else None),
                 "quarantine_peak_bytes_at_max_bundle": 3 * max_raw,
@@ -1001,7 +1273,7 @@ def inventory(db_path, *, sample=None, rehearsal_sample: int = 1, free_floor=Non
             },
         }
         failures.sort(key=lambda entry: 0 if entry.get("kind") in (
-            "reference", "verification", "missing_store", "legacy_inline",
+            "reference", "verification", "bundle_header", "missing_store", "legacy_inline",
             "inline_digest", "custody_conflict", "missing_custody") else 1)
         status = STATUS_OK if not failures else STATUS_FAILED
         priority = [
@@ -1318,25 +1590,17 @@ def _export_target(conn, project_id: str, artifact: dict, root: Path, floor: int
                 intake_id = MIGRATION_INTAKE_PREFIX + secrets.token_hex(12)
                 _base, qdir, lock_fd = intake._create_quarantine_dir(intake_id, root)
                 bundle_copy = qdir / intake.BUNDLE_COPY_NAME
-                fd = os.open(
-                    bundle_copy,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_CLOEXEC", 0), 0o600)
-                try:
-                    intake._write_all(fd, raw)
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                _write_bundle_copy(bundle_copy, raw)
                 header = intake.parse_bundle_header(bundle_copy)
-                intake._validate_bundle_header(header, commit_sha=commit, is_delta=False)
+                _validate_migration_bundle_header(header, commit_sha=commit)
                 qrepo = qdir / intake.QUARANTINE_REPO_DIRNAME
                 hooks = qdir / intake.QUARANTINE_HOOKS_DIRNAME
                 _create_quarantine_repo_compat(qrepo, project_repo, hooks)
-                intake._fetch_bundle_into_quarantine(qrepo, bundle_copy, commit)
+                # Migration-only legacy snapshot rule: unbundle into quarantine
+                # (no refs for the other heads), then verify the candidate
+                # commit exists, its tree matches and its closure is complete.
+                _unbundle_into_repo(qrepo, bundle_copy)
                 intake._verify_quarantine_repo(qrepo, project_repo, hooks)
-                if custody.ref_value(qrepo, intake.SCRATCH_REF) != commit:
-                    raise StateConflict(
-                        "migrated bundle fetch did not produce the candidate commit ref")
                 intake._verify_commit_tree(qrepo, commit, tree)
                 intake._closure_missing(qrepo, commit)
                 closure = custody.closure_objects(qrepo, commit)
@@ -1466,7 +1730,8 @@ def export(db_path, *, apply: bool = False, project=None, limit=None, free_floor
         collected = _collect(conn)
         items = collected["items"]
         migration_rows = _load_migration_rows(conn)
-        # Metadata validation failures are fail-closed before any write.
+        # Metadata/inline validation failures are recorded per target and do not
+        # stop the remaining targets from being exported (overall pass fails).
         preflight_failures = list(collected["failures"])
         for item in items:
             if item["release"] is not None or not item["inline_legacy"]:
@@ -1487,15 +1752,42 @@ def export(db_path, *, apply: bool = False, project=None, limit=None, free_floor
                     "commit_sha": item["commit_sha"], "kind": "inline_digest",
                     "reason": f"legacy inline bundle_bytes unreadable: {type(exc).__name__}",
                 })
+        summary["failures"] = preflight_failures
         if preflight_failures:
-            summary["failures"] = preflight_failures
             summary["status"] = STATUS_FAILED
-            summary["finished_at"] = _state_now()
-            summary["counts_before"] = _partition_counts(items)
-            return summary
+        preflight_reason_by_commit: dict = {}
+        for entry in preflight_failures:
+            commit_value = entry.get("commit_sha")
+            if isinstance(commit_value, str) and commit_value not in preflight_reason_by_commit:
+                preflight_reason_by_commit[commit_value] = (
+                    entry.get("reason") or entry.get("kind") or "preflight validation failed")
+
         # Build work items grouped by project; each project oldest -> newest.
         work_by_project: dict = {}
+
+        def artifact_entry(item: dict) -> dict:
+            return {
+                "commit_sha": item["commit_sha"],
+                "tree_sha": item["tree_sha"],
+                "bundle_sha256": item["bundle_sha256"],
+                "retained_ref": item["retained_ref"],
+                "created_at": item["created_at"],
+            }
+
+        def add_work(pid: str, item: dict, action: str, reason: str | None = None) -> None:
+            entry = {
+                "project_id": pid,
+                "artifact": artifact_entry(item),
+                "created_at": item["created_at"],
+                "commit_sha": item["commit_sha"],
+                "action": action,
+            }
+            if reason is not None:
+                entry["reason"] = reason
+            work_by_project.setdefault(pid, []).append(entry)
+
         for item in items:
+            commit = item["commit_sha"]
             if item["status"] == "released":
                 for target in item["target_statuses"]:
                     if target["status"] == "released":
@@ -1503,21 +1795,34 @@ def export(db_path, *, apply: bool = False, project=None, limit=None, free_floor
                 continue
             if item["status"] == "unowned":
                 continue
+            projects = set(item["owning_projects"]) | set(item["present_custody_projects"])
             if item["status"] == "failed":
-                summary["failures"] = list(collected["failures"]) or [{
-                    "commit_sha": item["commit_sha"], "reason": item["failure_reason"]}]
-                summary["status"] = STATUS_FAILED
-                summary["finished_at"] = _state_now()
-                return summary
+                reason = (preflight_reason_by_commit.get(commit)
+                          or item["failure_reason"] or "preflight validation failed")
+                for pid in sorted(projects):
+                    crow = collected["custody_by_project"].get((pid, commit))
+                    if crow is not None and crow.get("state") == "released":
+                        summary["skipped_released"] += 1
+                        continue
+                    add_work(pid, item, "preflight_failed", reason)
+                continue
+            if commit in preflight_reason_by_commit:
+                reason = preflight_reason_by_commit[commit]
+                for pid in sorted(projects):
+                    crow = collected["custody_by_project"].get((pid, commit))
+                    if crow is not None and crow.get("state") == "released":
+                        summary["skipped_released"] += 1
+                        continue
+                    add_work(pid, item, "preflight_failed", reason)
+                continue
             if item["is_new_platform"] or item["release"] is not None:
                 if item["release"] is not None and not item["present_custody_projects"]:
                     for target in item["target_statuses"]:
                         if target["status"] == "released":
                             summary["skipped_released"] += 1
                     continue
-            projects = set(item["owning_projects"]) | set(item["present_custody_projects"])
             for pid in sorted(projects):
-                crow = collected["custody_by_project"].get((pid, item["commit_sha"]))
+                crow = collected["custody_by_project"].get((pid, commit))
                 if crow is not None and crow.get("state") == "present":
                     action = "verify_existing"
                 elif crow is not None and crow.get("state") == "released":
@@ -1528,22 +1833,11 @@ def export(db_path, *, apply: bool = False, project=None, limit=None, free_floor
                     continue
                 else:
                     action = "export"
-                work_by_project.setdefault(pid, []).append({
-                    "project_id": pid,
-                    "artifact": {
-                        "commit_sha": item["commit_sha"],
-                        "tree_sha": item["tree_sha"],
-                        "bundle_sha256": item["bundle_sha256"],
-                        "retained_ref": item["retained_ref"],
-                        "created_at": item["created_at"],
-                    },
-                    "created_at": item["created_at"],
-                    "commit_sha": item["commit_sha"],
-                    "action": action,
-                })
+                add_work(pid, item, action)
         summary["counts_before"] = _partition_counts(items)
         if project is not None and project not in work_by_project:
-            # Nothing for the requested project; still report an ok empty pass.
+            # Nothing for the requested project; still report an ok empty pass
+            # unless preflight failures were already recorded.
             work_by_project = {}
         elif project is not None:
             work_by_project = {project: work_by_project[project]}
@@ -1556,7 +1850,7 @@ def export(db_path, *, apply: bool = False, project=None, limit=None, free_floor
         for pid, entries in work_by_project.items():
             entries.sort(key=lambda entry: (entry["created_at"] or "", entry["commit_sha"]))
             bucket(pid)
-        stopped = False
+        stop_pass = False
         for pid in sorted(work_by_project):
             entries = work_by_project[pid]
             for entry in entries:
@@ -1565,8 +1859,28 @@ def export(db_path, *, apply: bool = False, project=None, limit=None, free_floor
                 if action == "export" and limit is not None \
                         and (summary["exported"] + summary["recovered"]) >= limit:
                     summary["limit_reached"] = True
-                    stopped = True
+                    stop_pass = True
                     break
+                if action == "preflight_failed":
+                    reason = entry.get("reason") or "preflight validation failed"
+                    summary["status"] = STATUS_FAILED
+                    summary["targets"].append({
+                        "project_id": pid, "commit_sha": commit,
+                        "status": "failed", "reason": reason})
+                    bucket(pid)["failed"] += 1
+                    if isinstance(commit, str) and _COMMIT_RE.fullmatch(commit):
+                        attempts = int(
+                            (migration_rows.get((pid, commit)) or {}).get("attempts", 0)) + 1
+                        try:
+                            _write_migration_row(
+                                conn, pid, commit, PHASE_FAILED, attempts, reason)
+                            migration_rows[(pid, commit)] = {
+                                "attempts": attempts, "phase": PHASE_FAILED,
+                                "last_error": _bounded_error(reason)}
+                        except sqlite3.Error:
+                            pass
+                    report(f"migration failed: {pid} {commit}")
+                    continue
                 try:
                     target = _export_target(
                         conn, pid, entry["artifact"], root_path, floor,
@@ -1579,7 +1893,7 @@ def export(db_path, *, apply: bool = False, project=None, limit=None, free_floor
                     summary["targets"].append({
                         "project_id": pid, "commit_sha": commit,
                         "status": "stopped_disk_floor", "reason": _bounded_error(exc)})
-                    stopped = True
+                    stop_pass = True
                     break
                 except Exception as exc:  # noqa: BLE001
                     reason = _bounded_error(exc)
@@ -1590,8 +1904,9 @@ def export(db_path, *, apply: bool = False, project=None, limit=None, free_floor
                         "status": "failed", "reason": reason})
                     summary["status"] = STATUS_FAILED
                     bucket(pid)["failed"] += 1
-                    stopped = True
-                    break
+                    report(f"migration failed: {pid} {commit}")
+                    # Per-target isolation: continue with the remaining targets.
+                    continue
                 status = target.get("status")
                 summary["targets"].append(target)
                 if status == "already_migrated":
@@ -1616,13 +1931,11 @@ def export(db_path, *, apply: bool = False, project=None, limit=None, free_floor
                         summary["cleanup_pending"] = True
                 report(f"migration {status}: {pid} {commit}")
                 if summary["limit_reached"]:
-                    stopped = True
+                    stop_pass = True
                     break
-            if stopped:
+            if stop_pass:
                 break
-        if summary["status"] == STATUS_OK:
-            summary["finished_at"] = _state_now()
-        summary["finished_at"] = summary.get("finished_at") or _state_now()
+        summary["finished_at"] = _state_now()
         summary["counts_after"] = {
             "custody_rows": conn.execute(
                 "SELECT count(*) FROM state_git_custody").fetchone()[0],

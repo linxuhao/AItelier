@@ -149,6 +149,43 @@ def _make_single_commit_repo(tmp_path, name="single", payload=None):
     return {"repo": repo, "commit": commit, "tree": tree, "raw": raw, "digest": digest}
 
 
+def _make_legacy_multi_head_bundle(tmp_path, name="legacy-src"):
+    """October-shaped snapshot: many heads, no prereqs, candidate not a head."""
+    repo = tmp_path / name
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "Custody Migration Test")
+    _git(repo, "config", "user.email", "custody-migration@example.invalid")
+    base = _commit_file(repo, "base.txt", b"base-content\n" * 32, "base", offset=0)
+    _git(repo, "checkout", "-q", "-b", "other", base)
+    other_head = _commit_file(
+        repo, "other-only.bin", b"other-branch-only-blob\n" * 128, "other", offset=1)
+    other_blob_oid = _git(repo, "rev-parse", other_head + ":other-only.bin").stdout.strip()
+    _git(repo, "checkout", "-q", "main")
+    candidate = _commit_file(repo, "candidate.txt", "candidate-content\n", "candidate",
+                             offset=2)
+    tree = _tree_of(repo, candidate)
+    main_head = _commit_file(repo, "head-only.txt", "head-only-content\n", "head",
+                             offset=3)
+    main_head_only_blob = _git(
+        repo, "rev-parse", main_head + ":head-only.txt").stdout.strip()
+    _git(repo, "update-ref", "refs/retained/heads/main", main_head)
+    _git(repo, "update-ref", "refs/retained/remotes/origin/main", main_head)
+    _git(repo, "update-ref", "refs/retained/remotes/origin/other", other_head)
+    raw, digest = _bundle_bytes(
+        repo, tmp_path / f"{name}.bundle",
+        "refs/retained/heads/main",
+        "refs/retained/remotes/origin/main",
+        "refs/retained/remotes/origin/other")
+    return {
+        "repo": repo, "candidate": candidate, "tree": tree,
+        "main_head": main_head, "other_head": other_head,
+        "main_head_only_blob": main_head_only_blob,
+        "other_blob_oid": other_blob_oid,
+        "raw": raw, "digest": digest,
+    }
+
+
 def _all_objects(repo):
     result = _git(repo, "cat-file", "--batch-all-objects",
                   "--batch-check=%(objectname)", check=True)
@@ -859,3 +896,158 @@ def test_verify_reports_corrupt_old_store_bytes_by_commit_name(service, env, dis
                     if failure.get("commit_sha") == src["commit"]
                     and failure.get("kind") == "old_store"]
     assert old_failures and old_failures[0]["reason"]
+
+# ---------------------------------------- legacy multi-head and isolation fixes
+def test_export_legacy_multi_head_bundle_candidate_not_head_excludes_other_branches(
+        service, env, disk):
+    legacy = _make_legacy_multi_head_bundle(env)
+    header_path = env / "legacy-header-check.bundle"
+    header_path.write_bytes(legacy["raw"])
+    header = intake.parse_bundle_header(header_path)
+    assert len(header["heads"]) >= 3
+    assert all(oid != legacy["candidate"] for oid, _ref in header["heads"])
+    assert header["prereqs"] == ()
+    _add_old_artifact(service, legacy["candidate"], legacy["tree"], legacy["raw"])
+    _add_attempt(
+        service, "project-a", "att-legacy-multi", commit=legacy["candidate"])
+    before_old = _old_store_snapshot(service)
+    summary = migration.export(service.db.db_path, apply=True)
+    assert summary["status"] == "ok"
+    assert summary["exported"] == 1
+    assert summary["failures"] == []
+    row = _custody_row(service, "project-a", legacy["candidate"])
+    assert row is not None and row["state"] == "present"
+    repo = custody.project_repo_path("project-a")
+    expected_ref = custody.custody_ref(legacy["candidate"])
+    assert custody.ref_value(repo, expected_ref) == legacy["candidate"]
+    assert _git(repo, "show-ref").stdout.splitlines() == [
+        f"{legacy['candidate']} {expected_ref}"]
+    candidate_closure = _closure_oids(legacy["repo"], legacy["candidate"])
+    assert _all_objects(repo) == candidate_closure
+    repo_objects = _all_objects(repo)
+    assert legacy["other_blob_oid"] not in repo_objects
+    assert legacy["main_head_only_blob"] not in repo_objects
+    assert legacy["other_head"] not in repo_objects
+    assert legacy["main_head"] not in repo_objects
+    assert _old_store_snapshot(service) == before_old
+    assert _quarantine_entries(env) == []
+
+
+def test_dry_run_accepts_valid_legacy_multi_head_and_flags_bad_header_with_zero_writes(
+        service, env, disk, capsys):
+    legacy = _make_legacy_multi_head_bundle(env)
+    _add_old_artifact(service, legacy["candidate"], legacy["tree"], legacy["raw"])
+    _add_attempt(
+        service, "project-a", "att-legacy-dry", commit=legacy["candidate"])
+    def _snapshot_without_sqlite_sidecars():
+        return {
+            name: data for name, data in _tree_snapshot(env).items()
+            if not name.endswith((".sqlite-wal", ".sqlite-shm"))
+        }
+
+    before_tree = _snapshot_without_sqlite_sidecars()
+    before_tables = _tables_snapshot(service.db.db_path, (
+        "state_git_artifacts", "state_git_bundle_store", "state_git_custody",
+        "state_git_projects", "state_git_custody_migration"))
+    code, summary = _run_tool([str(service.db.db_path), "--dry-run"], capsys)
+    assert code == 0
+    assert summary["status"] == "ok"
+    assert summary["failures"] == []
+    assert summary["counts"]["present"] == 1
+    assert summary["projection"]["measured"]["sample_row_count"] == 1
+    assert _snapshot_without_sqlite_sidecars() == before_tree
+    assert _tables_snapshot(service.db.db_path, (
+        "state_git_artifacts", "state_git_bundle_store", "state_git_custody",
+        "state_git_projects", "state_git_custody_migration")) == before_tables
+    assert not (env / "aitelier-home" / "state-git-custody").exists()
+
+    bad = _make_single_commit_repo(env, "bad-header-src")
+    _add_old_artifact(
+        service, bad["commit"], bad["tree"], b"# v0 malformed bundle header\n\n",
+        created_at=NOW2)
+    _add_attempt(service, "project-b", "att-bad-header", commit=bad["commit"])
+    before_tree2 = _snapshot_without_sqlite_sidecars()
+    code2, summary2 = _run_tool([str(service.db.db_path), "--dry-run"], capsys)
+    assert code2 == 1
+    assert summary2["status"] == "failed"
+    bad_failures = [
+        entry for entry in summary2["failures"]
+        if entry.get("commit_sha") == bad["commit"]]
+    assert bad_failures and bad_failures[0]["kind"] == "bundle_header"
+    assert legacy["candidate"] not in {
+        entry.get("commit_sha") for entry in summary2["failures"]}
+    assert _snapshot_without_sqlite_sidecars() == before_tree2
+    assert not (env / "aitelier-home" / "state-git-custody").exists()
+    assert _query_rows(service, "SELECT * FROM state_git_custody") == []
+    assert _query_rows(service, "SELECT * FROM state_git_custody_migration") == []
+
+
+def test_export_isolates_bad_target_and_continues_good_targets_overall_nonzero(
+        service, env, disk, capsys):
+    legacy = _make_legacy_multi_head_bundle(env)
+    absent = _make_single_commit_repo(env, "absent-candidate-src")
+    good = _make_single_commit_repo(env, "good-mixed-src")
+    # Bad target first (oldest): valid multi-head bundle, candidate absent.
+    _add_old_artifact(
+        service, absent["commit"], absent["tree"], legacy["raw"], created_at=NOW1)
+    _add_attempt(service, "project-a", "att-bad-missing", commit=absent["commit"])
+    _add_old_artifact(
+        service, good["commit"], good["tree"], good["raw"], created_at=NOW2)
+    _add_attempt(service, "project-a", "att-good-mixed", commit=good["commit"])
+    before_old = _old_store_snapshot(service)
+    code, summary = _run_tool([str(service.db.db_path), "--apply"], capsys)
+    assert code == 1
+    assert summary["status"] == "failed"
+    assert summary["exported"] == 1
+    assert any(
+        entry.get("commit_sha") == absent["commit"] for entry in summary["failures"])
+    failed_targets = [
+        target for target in summary["targets"] if target["status"] == "failed"]
+    assert failed_targets and failed_targets[0]["commit_sha"] == absent["commit"]
+    assert any(
+        target["status"] == "exported" and target["commit_sha"] == good["commit"]
+        for target in summary["targets"])
+    assert _custody_row(service, "project-a", absent["commit"]) is None
+    assert _custody_row(service, "project-a", good["commit"]) is not None
+    repo = custody.project_repo_path("project-a")
+    assert custody.ref_value(repo, custody.custody_ref(good["commit"])) == good["commit"]
+    assert _all_objects(repo) == _closure_oids(good["repo"], good["commit"])
+    assert _git(repo, "cat-file", "-e", absent["commit"], check=False).returncode != 0
+    mig = {
+        row["commit_sha"]: row for row in _query_rows(
+            service,
+            "SELECT * FROM state_git_custody_migration WHERE project_id='project-a'")}
+    assert mig[absent["commit"]]["phase"] == "failed"
+    assert mig[absent["commit"]]["attempts"] == 1
+    assert mig[absent["commit"]]["last_error"]
+    assert mig[good["commit"]]["phase"] == "done"
+    assert _old_store_snapshot(service) == before_old
+    assert _quarantine_entries(env) == []
+
+
+def test_inventory_projection_measures_incremental_unique_bytes_for_overlapping_bundles(
+        service, env, disk):
+    src = _make_two_commit_repo(env, "overlap-src", shared_size=64 * 1024)
+    _add_old_artifact(service, src["commit1"], src["tree1"], src["raw1"], created_at=NOW1)
+    _add_old_artifact(service, src["commit2"], src["tree2"], src["raw2"], created_at=NOW2)
+    _add_attempt(service, "project-a", "att-overlap-c1", commit=src["commit1"])
+    _add_attempt(service, "project-a", "att-overlap-c2", commit=src["commit2"])
+    summary = migration.inventory(
+        service.db.db_path, rehearsal_sample=2)
+    assert summary["status"] == "ok"
+    projection = summary["projection"]
+    measured = projection["measured"]
+    assert measured["sample_row_count"] == 2
+    rows = measured["sample_rows"]
+    assert [row["project_id"] for row in rows] == ["project-a", "project-a"]
+    assert rows[0]["incremental_unique_bytes"] == rows[0]["closure_logical_bytes"]
+    assert 0 < rows[1]["incremental_unique_bytes"] < rows[1]["closure_logical_bytes"]
+    assert measured["sample_incremental_unique_bytes"] == sum(
+        row["incremental_unique_bytes"] for row in rows)
+    assert measured["sample_incremental_unique_bytes"] < measured[
+        "sample_closure_logical_bytes"]
+    projected = projection["projected"]
+    assert projected["dedup_applied"] is True
+    assert projected["unique_object_bytes"] <= measured["sample_incremental_unique_bytes"]
+    assert projected["unique_object_bytes"] <= projected["closure_logical_bytes"]
+

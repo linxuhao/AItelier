@@ -172,7 +172,11 @@ add:
   private (no public projection). It is the durable migration safety brake: while
   active, old-store release selection is paused (section 5.2). `core.state_git_custody`
   exposes `migration_marker`, `set_migration_marker` and `clear_migration_marker`;
-  `tools/release_bundle_store.py` sets and clears it explicitly.
+  `tools/release_bundle_store.py` sets and clears it explicitly. The marker
+  table is created only when `StateService` initializes the State schema, not
+  by a bare `StateDatabase()` connection; on switch day the backend must be
+  restarted once (or `StateService` initialized once) before the marker CLI can
+  be used (section 6).
 - Private append-only ledger `state_git_custody_releases(bundle_sha256 PK,
   commit_sha, tree_sha, released_at, actor, rule)` with no-update/no-delete
   triggers, mirroring the old ledger's shape. Old `state_git_bundle_releases` is
@@ -720,8 +724,17 @@ stays in the old store (not deleted at M5) until mapped.
   priority list, and
   a disk/time projection from a sampled export rehearsal. Verify
   `load_stored_bundle` succeeds and old digest matches for sampled rows; fail
-  closed on any digest mismatch (list the row, do not export corrupt bytes). Measure
-  the migration disk peak on a copy.
+  closed on any digest mismatch (list the row, do not export corrupt bytes).
+  Inspect every verified bundle header against the migration exportability rule
+  so malformed/non-exportable bundles surface in inventory (failure with nonzero
+  exit, zero writes) instead of first appearing in `--apply`; valid multi-head
+  legacy snapshots satisfying the rule are exportable. The projection imports
+  each project's sampled bundles sequentially into one throwaway bare
+  repository and reports the measured incremental unique bytes (so cross-version
+  object dedup within a project is reflected rather than linear single-sample
+  extrapolation), and caps projected unique bytes by a bound State source
+  repository's object-store size when a source binding exists. Measure the
+  migration disk peak on a copy.
 - **M1 — additive prep (reversible)**: deploy code with new tables/per-project
   repository support behind a disabled flag; initialize new tables and lazily
   create per-project repositories; old reads/writes unchanged. Rollback: disable
@@ -747,6 +760,30 @@ stays in the old store (not deleted at M5) until mapped.
   catch-up and re-verification. Exit criterion: every owned
   present row has verified per-project protected ref/closure/custody; previously
   released rows need no export; unowned rows are listed for manual mapping.
+- **Migration-only legacy multi-head snapshot rule**: the October legacy bundles
+  are whole-repository snapshots whose v2 bundle header lists multiple heads
+  (for example `refs/retained/heads/main` plus dozens of
+  `refs/retained/remotes/origin/*`), carries no prerequisites, and whose
+  candidate commit is not necessarily one of the heads. Migration accepts these
+  bundles (and only migration; new custody intake keeps the strict
+  single-head-matching-candidate rule of section 3.1): in the per-project
+  quarantine the bundle is unbundled with no refs created for the other heads,
+  and the target is accepted only when the candidate commit exists, its tree
+  matches the recorded artifact tree, and the candidate commit's closure is
+  complete. Promotion copies only the missing objects reachable from the
+  candidate commit's closure; objects reachable only from other heads are never
+  copied into the project repository. One failed target is recorded `failed` and
+  the pass continues with the remaining targets, returning overall nonzero at
+  the end (never aborting the whole pass on one target).
+- **Switch-day runbook note**: the migration marker table
+  `state_git_custody_migration_marker` is only created when `StateService`
+  initializes the State schema, not by a bare `StateDatabase()` opener. Before
+  setting the marker on switch day, restart the backend once (or initialize
+  `StateService` once against the database) so the schema upgrade creates the
+  marker table; only then can
+  `tools/release_bundle_store.py --set-migration-marker --actor NAME --reason
+  TEXT` be used. A bare `StateDatabase()` process reports the marker table
+  missing until that initialization has run.
 - **M3 — read switch/verification (reversible)**: readers resolve per-project
   platform custody first, old store second; verify every present row by
   incremental materialization into an empty destination repo and compare

@@ -44,7 +44,7 @@ flowchart LR
 |---|---|---|---|
 | **Steward** | one per person, for good | talk with you, remember, read every project, propose actions for you to approve; with the backend, hand your words to a project's director and use the connections you add (a connection tool marked outward - every new tool is, unless its server declares it read-only - runs only after the person who asked confirms it) | touch any project's files: no `bash`, `read`, `write`, `edit`, no workers, no plans |
 | **Director** | one per project or goal | take work items, pick a reviewed template and freeze a plan, dispatch a worker, re-run the plan's checks, ask you, sleep when idle | — (by protocol it plans and checks rather than doing the task) |
-| **Worker** | one per task, until its plan is finished | edit files in scope, run commands, commit, report each item | start workers, create or finish plans, ask you, go dormant |
+| **Worker** | one per task, until its plan is finished | edit files in scope, run commands, commit, report each item | start subagents (`subagent`), create or finish plans, ask you, go dormant |
 
 The limits are enforced by the role's tool set (`roles.json`), not by asking nicely. The full
 diagram, with several projects and the plan's checks, is in
@@ -64,23 +64,27 @@ diagram, with several projects and the plan's checks, is in
   project only through a proposal you approve or a handoff to its director, and a connection tool
   marked outward (every new tool is, unless its server declares it read-only; the owner can untick
   it) runs only after the person who asked confirms it. A worker sees one plan and
-  cannot start more workers.
+  is refused DSH's `subagent`.
 - **Each level gets the tools its job needs, and is refused the rest.** A guard on every call
-  refuses what the role's `roles.json` entry does not allow, however it is called: a worker has the
-  shell and files but not `subagent`, `todo_plan`, `todo_finish`, `ask_owner` or `idle_dormant`;
-  the steward has only its listed tools (memory, proposals, `handoff`, connections), none of
-  `bash`, `read`, `write`, `edit` or the plan tools. With the backend, only the steward reaches the
-  connection gateway (`api/steward_gateway.py`), and only directors get the deployment's shared
-  MCP servers.
+  refuses what the role's entry in `roles.json` (with the backend, plus AItelier's State rules in
+  `integrations/dsh-driver/aitelier-roles.mjs`) does not allow, whether called directly or through
+  `call_tool`: a worker has the shell and files but not `subagent`, `todo_plan`, `todo_finish`,
+  `ask_owner` or `idle_dormant`; the steward has only its listed tools (memory, portfolio reads,
+  proposals, `handoff`, lists and reminders, documents and media, its connections). With the
+  backend, only the steward reaches the connection gateway (`api/steward_gateway.py`, which admits
+  only a steward driver's token). The deployment's shared MCP servers (devmcp, zvec, agentmcp, the
+  browser) are registered only in directors' processes, where their workers can call them too; the
+  steward's process gets none.
 - **Each level runs where it fits.** With the backend, the steward and each director are resident
   DSH processes on the host, under the `aitelier-dsh-host` user service, while the backend stays in
-  Docker; workers are native DSH subagents of their director, each writer in its own checkout
-  ([Runtime and configuration](docs/dsh-driver.md#runtime-and-configuration)).
-  [Standalone](docs/steward-and-director-in-dsh.md), one DSH process holds the director or steward
-  and its workers, on plain files.
+  Docker; workers are native DSH subagents of their director, which gives each writer its own
+  checkout ([Runtime and configuration](docs/dsh-driver.md#runtime-and-configuration)).
+  [Standalone](docs/steward-and-director-in-dsh.md), one DSH process holds a director and its
+  workers, or a steward, on plain files.
 - **The right model at each level.** Each level has its own model route (`driver`, `worker`,
   `steward`) and reasoning effort (the director `max`, the others `high`), so workers can run a
-  cheaper, faster model, or rotate over several plans' keys, while the director keeps its own.
+  cheaper, faster model, or rotate over several providers' subscription keys, while the director
+  keeps its own.
 - **Idle costs nothing, failures stay small.** A director with nothing to do sleeps until a task or
   an answer arrives; a crashed worker leaves its plan and the project's state behind, and a
   restarted director or steward resumes its session and memory.

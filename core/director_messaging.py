@@ -811,7 +811,18 @@ class SQLiteDirectorMessaging:
             row = conn.execute("SELECT * FROM state_director_deliveries WHERE delivery_id=?",
                                (delivery_id,)).fetchone()
             if row is None or row["target_project_id"] != project_id:
-                raise DirectorMessageError("unknown_delivery")
+                if self._cited_driver_delivery(conn, delivery_id) is None:
+                    raise DirectorMessageError("unknown_delivery")
+                # The delivery is addressed to THIS driver's private inbox, not to
+                # this project's mailbox. The hint names the two operations that
+                # settle it, and that they take no project_id. A delivery in any
+                # other inbox (or none) stays indistinguishable from an unknown id.
+                raise DirectorMessageError(
+                    "unknown_delivery", message=(
+                        "unknown_delivery: this delivery_id is in your private driver inbox; "
+                        "acknowledge it with acknowledge_driver_message or resolve it with "
+                        "resolve_driver_message(delivery_id, expected_version, request_key) "
+                        "WITHOUT project_id (the message's project_id is context only)"))
             delivery = _row_delivery(row)
             if self.v3:
                 from core.director_messaging_quorum import details

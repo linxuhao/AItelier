@@ -80,10 +80,10 @@ describe('driver records and realtime conversation', () => {
     await view.findByText('Total: 4 · Online: 2');
     await fireEvent.click(view.getByRole('button', {name: 'Run history'}));
     await view.findByText('dsh-alpha · root-alpha');
-    expect(api.dshDriverHistory).toHaveBeenCalledWith('alpha', undefined);
+    expect(api.dshDriverHistory).toHaveBeenCalledWith('alpha', undefined, undefined);
     expect(view.getByText('saved result')).toBeTruthy();
     await fireEvent.click(view.getByRole('button', {name: 'Older records'}));
-    await waitFor(() => expect(api.dshDriverHistory).toHaveBeenCalledWith('alpha', 5));
+    await waitFor(() => expect(api.dshDriverHistory).toHaveBeenCalledWith('alpha', 5, 'root-alpha'));
     await fireEvent.input(view.getByRole('textbox', {name: 'Message driver'}), {target: {value: 'Please summarize progress'}});
     await fireEvent.click(view.getByRole('button', {name: 'Send'}));
     await waitFor(() => expect(api.messageDshDriver).toHaveBeenCalledWith('alpha', 'dsh-alpha', 'Please summarize progress'));

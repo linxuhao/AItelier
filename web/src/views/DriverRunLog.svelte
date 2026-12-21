@@ -20,6 +20,7 @@
   let live = $state(false), stream: EventSource | undefined;
   let latest = $state(true);
   let pendingLive: DriverHistoryEntry[] = [];
+  let pendingSession: string | undefined;  // the session pendingLive's records belong to
   let message = $state(''), sending = $state(false), messageError = $state('');
   let mounted = false;
   function mergeEntries(entries: DriverHistoryEntry[], updates: DriverHistoryEntry[]) {
@@ -38,7 +39,9 @@
         const version = historyGeneration;
         void dshDriverHistory(projectId).then(page => {
           if (stream === connection && version === historyGeneration && history) {
-            const entries = mergeEntries(page.entries, history.entries.filter(e => e.seq > (page.entries.at(-1)?.seq ?? -1)));
+            // Seqs count per session: records of another session are never merged in.
+            const kept = page.session_id === history.session_id ? history.entries : [];
+            const entries = mergeEntries(page.entries, kept.filter(e => e.seq > (page.entries.at(-1)?.seq ?? -1)));
             history = {...page, entries, has_more: page.has_more || entries.length === 100, next_before_seq: entries[0]?.seq ?? null};
           }
         }).catch(() => {});
@@ -52,27 +55,35 @@
         const data = JSON.parse(JSON.parse(event.data).log);
         if (data.type !== 'driver_activity') return;
         onactivity(data.phase, Array.isArray(data.subagents) ? data.subagents.length : 0);
+        // The driver continued in a new root session: show that one from its start.
+        if (history && data.session_id && data.session_id !== history.session_id) { void load(); return; }
         if (data.entry) {
           if (history) {
             if (data.entry.seq < (history.entries[0]?.seq ?? -1)) return;
             const entries = mergeEntries(history.entries, [data.entry]);
             history = {...history, entries, has_more: history.has_more || entries.length === 100, next_before_seq: entries[0]?.seq ?? null};
-          } else pendingLive = mergeEntries(pendingLive, [data.entry]);
+          } else {
+            if (data.session_id !== pendingSession) { pendingLive = []; pendingSession = data.session_id; }
+            pendingLive = mergeEntries(pendingLive, [data.entry]);
+          }
         }
       } catch { /* Keep the stream open after an unrelated or malformed event. */ }
     };
   }
   async function load(older = false) {
-    const before = older ? history?.next_before_seq ?? undefined : undefined;
+    // Older records continue in the same session, then in the one before it.
+    const previous = older && history && !history.has_more ? history.previous_session_id ?? undefined : undefined;
+    const session = older ? previous ?? history?.session_id : undefined;
+    const before = older && !previous ? history?.next_before_seq ?? undefined : undefined;
     const version = ++historyGeneration;
     if (!older) { message = ''; messageError = ''; }
     historyLoading = true; historyError = ''; latest = !older;
     if (!older) { history = null; pendingLive = []; connectLive(); }
     else { stream?.close(); stream = undefined; live = false; }
     try {
-      const page = await dshDriverHistory(projectId, before);
+      const page = await dshDriverHistory(projectId, before, session);
       if (mounted && version === historyGeneration) {
-        const entries = latest ? mergeEntries(page.entries, pendingLive.filter(e => e.seq > (page.entries.at(-1)?.seq ?? -1))) : page.entries;
+        const entries = latest && pendingSession === page.session_id ? mergeEntries(page.entries, pendingLive.filter(e => e.seq > (page.entries.at(-1)?.seq ?? -1))) : page.entries;
         history = {...page, entries, has_more: page.has_more || entries.length === 100, next_before_seq: entries[0]?.seq ?? null};
         pendingLive = [];
       }
@@ -121,7 +132,7 @@
   {#if historyLoading}<p role="status">{st('loading')}</p>{/if}
   {#if history}
     <p class="identity">{history.driver_id} · {history.session_id}</p>
-    {#if history.has_more}<button class="outline" type="button" disabled={historyLoading} onclick={() => void load(true)}>{st('driverHistoryOlder')}</button>{/if}
+    {#if history.has_more || history.previous_session_id}<button class="outline" type="button" disabled={historyLoading} onclick={() => void load(true)}>{st('driverHistoryOlder')}</button>{/if}
     {#if !history.entries.length}<p>{st('driverHistoryEmpty')}</p>{/if}
     {#each [...history.entries].reverse() as entry (entry.seq)}
       <details class="record"><summary>#{entry.seq} · {entry.type}{entry.name ? ' · ' + entry.name : ''}{entry.timestamp ? ' · ' + new Date(entry.timestamp).toLocaleString() : ''}{entry.truncated ? ' …' : ''}</summary><pre>{recordText(entry.text)}</pre></details>

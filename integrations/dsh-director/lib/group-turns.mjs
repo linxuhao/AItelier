@@ -114,6 +114,26 @@ export function groupSeqs(events) {
 /** The raw log without anything a group turn said (grep_chat_history). */
 export const withoutGroupTurns = events => { const inGroup = groupSeqs(events); return events.filter(e => !inGroup.has(e.seq)); };
 
+/** `withoutGroupTurns` over a stream of events (a log read from disk), holding one turn at a
+ *  time: a turn's events are let through at its end, once its audience is known. A group turn
+ *  that never ends covers everything after it, as in `groupSeqs`. */
+export async function* streamWithoutGroupTurns(events) {
+  let turn, group = false;
+  for await (const event of events) {
+    if (event.type === 'turn/start') {
+      if (turn && group) return;
+      if (turn) yield* turn;
+      turn = [event]; group = false;
+      continue;
+    }
+    if (!turn) { yield event; continue; }
+    turn.push(event);
+    if (event.type === 'user/message' && (!readable(event.data) || isGroup(event.data))) group = true;
+    else if (event.type === 'turn/end') { if (!group) yield* turn; turn = undefined; }
+  }
+  if (turn && !group) yield* turn;
+}
+
 /** The one line a folded group turn leaves (7.7.6a one): fixed, without the group's name, the
  *  time or how many questions (step 23.1, 7.7.24 item 3: another group's turn reads this surface).
  *  The named lines written before step 23.1 stay as they are (accepted, review P4). */

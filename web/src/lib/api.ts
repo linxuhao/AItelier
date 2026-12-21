@@ -690,11 +690,18 @@ export function driverStatus(): Promise<DriverStatusResponse> { return _get('/ap
 export interface DriverHistoryEntry {seq: number; type: string; name: string | null; timestamp: number | null; text: string; truncated: boolean}
 export interface DriverHistory {
   driver_id: string; session_id: string;
+  /** The root session before this one, where older records continue; null for the first. */
+  previous_session_id: string | null;
   entries: DriverHistoryEntry[];
   has_more: boolean; next_before_seq: number | null;
 }
-export function dshDriverHistory(projectId: string, beforeSeq?: number): Promise<DriverHistory> {
-  return _get('/api/dsh-drivers/' + encodeURIComponent(projectId) + '/history' + (beforeSeq === undefined ? '' : '?before_seq=' + beforeSeq));
+/** One page of the driver's live root session, or of `sessionId` (one of its earlier ones). */
+export function dshDriverHistory(projectId: string, beforeSeq?: number, sessionId?: string): Promise<DriverHistory> {
+  const query = new URLSearchParams();
+  if (beforeSeq !== undefined) query.set('before_seq', String(beforeSeq));
+  if (sessionId !== undefined) query.set('session_id', sessionId);
+  const suffix = query.toString();
+  return _get('/api/dsh-drivers/' + encodeURIComponent(projectId) + '/history' + (suffix ? '?' + suffix : ''));
 }
 export function messageDshDriver(projectId: string, driverId: string, body: string): Promise<unknown> {
   return _post('/api/state/commands/send_driver_message', {

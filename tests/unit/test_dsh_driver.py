@@ -498,7 +498,7 @@ async def test_history_is_bounded_private_and_live_events_use_existing_private_c
         row = runtime.get('alpha')
         assert runtime.history('alpha')['entries'] == []
         root = runtime.root / row['driver_id'] / 'home/sessions'
-        root.mkdir()
+        (root / '--workspace--' / row['session_id']).mkdir(parents=True)
         seen = []
         def read(command, **kwargs):
             seen.append((command, kwargs))

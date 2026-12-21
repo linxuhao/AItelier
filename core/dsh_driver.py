@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS dsh_drivers (
     phase TEXT NOT NULL DEFAULT 'stopped',
     provider TEXT NOT NULL, model TEXT NOT NULL,
     session_id TEXT NOT NULL,
+    previous_sessions TEXT NOT NULL DEFAULT '[]',
     subagents_json TEXT NOT NULL DEFAULT '[]',
     last_error TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
@@ -79,6 +80,44 @@ CREATE TABLE IF NOT EXISTS dsh_driver_session_models (
 # list anybody reads. The FIRST endpoints are kept (that is the order the column
 # promises) even after the cap; `served_by` still names the latest one.
 SERVED_BY_SEEN_LIMIT = 8
+
+# A driver's root session is a chain of segments: `session_id` is the live one,
+# `previous_sessions` (JSON, oldest first) the retired ones. DSH loads the WHOLE
+# log of the session it resumes into memory, so a log only ever grows until the
+# process cannot start: measured 2026-12-21, wuxia-myth's 638 MiB zstd log (2.7 GB
+# of JSON, 783k events) ran out of its ~4 GB heap on every start; the aitelier
+# director peaked at 3.7 GB resident on 431 MiB, novel-xia at 620 MB on 56 MiB
+# (9-11x the compressed size). The host moves a dormant driver whose log reached
+# SESSION_ROTATE_BYTES to a fresh segment (`rotate_session`), which keeps a resident
+# driver under about 1.5 GB. A start rotates only at SESSION_START_ROTATE_BYTES: a
+# start (crash, deploy, fallback restart) can find native workers mid-task, and
+# the new segment resumes none of them, so it keeps resuming the live segment until
+# its log nears what one process can load (~2.8 GB at 256 MiB). Retired logs stay on
+# disk unchanged: grep_chat_history and the run log read them there, and the new
+# segment's first snapshot carries the old one's last compaction summary and the
+# conversation after it.
+SESSION_ROTATE_BYTES = 128 * 1024 * 1024
+SESSION_START_ROTATE_BYTES = 256 * 1024 * 1024
+
+
+def session_log(root, driver_id, session_id):
+    """This driver's zstd log of `session_id`, or None.
+
+    The sessions root holds one directory per workspace and one per session id, so
+    the session asked for is looked for - never merely the newest file under
+    there, which can belong to another segment of this driver.
+    """
+    sessions = Path(root) / driver_id / "home" / "sessions"
+    for workspace in sessions.glob("*"):
+        candidate = workspace / str(session_id) / "session.v4.jsonl.zstd"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def session_segments(row):
+    """Every root session of a driver row, oldest first, the live one last."""
+    return [*json.loads(row["previous_sessions"]), row["session_id"]]
 
 # How long the driver's own stamp write waits for a busy database, counted in
 # ATTEMPTS rather than in one longer wait. Each attempt opens a fresh connection
@@ -537,6 +576,7 @@ class DshDrivers:
             # (repro/probe_alias_cleanup_boundary.py, kept with the delivery).
             conn.execute("UPDATE dsh_driver_session_models SET served_by=NULL "
                          "WHERE served_by=route")
+            add_column_if_missing(conn, "dsh_drivers", "previous_sessions", "TEXT NOT NULL DEFAULT '[]'")
             conn.commit()
 
     @property
@@ -691,6 +731,41 @@ class DshDrivers:
             return row
         return self.get(project_id)
 
+    def session_size(self, row):
+        """Bytes of the live segment's zstd log; 0 while it has none."""
+        log = session_log(self.root, row["driver_id"], row["session_id"])
+        return log.stat().st_size if log is not None else 0
+
+    def session_outgrown(self, row, *, start=False):
+        """Whether the live segment's log reached SESSION_ROTATE_BYTES (a start:
+        SESSION_START_ROTATE_BYTES). Returns the log's size when it did, else 0."""
+        size = self.session_size(row)
+        return size if size >= (SESSION_START_ROTATE_BYTES if start else SESSION_ROTATE_BYTES) else 0
+
+    def rotate_session(self, row, *, start=False):
+        """Open a new root segment when the live one's log has outgrown its limit.
+
+        Called only for a driver with no process (right before its spawn, or by the
+        host right after its stop), so no DSH holds the retired log. The new id is
+        the base id with the segment's ordinal (`aitelier-<driver>-2`, `-3`, ...).
+        Returns the row to spawn from.
+        """
+        size = self.session_outgrown(row, start=start)
+        if not size:
+            return row
+        segments = session_segments(row)
+        new = f"aitelier-{row['driver_id']}-{len(segments) + 1}"
+        with self.db.get_connection() as conn:
+            conn.execute("UPDATE dsh_drivers SET session_id=?, previous_sessions=?, updated_at=? "
+                         "WHERE project_id=? AND session_id=?",
+                         (new, json.dumps(segments), now(), row["project_id"], row["session_id"]))
+            conn.commit()
+        import logging
+        logging.getLogger(__name__).warning(
+            "DSH %s: session %s log is %d bytes; continuing in new session %s",
+            row["project_id"], row["session_id"], size, new)
+        return self.get(row["project_id"])
+
     def _environment(self, row):
         directory = self.root / row["driver_id"]
         token = directory / "token"
@@ -832,7 +907,9 @@ class DshDrivers:
         env.update(DSH_HOME=str(directory / "home"), AITELIER_DRIVER_ID=row["driver_id"],
                    AITELIER_DRIVER_TOKEN=read_token_file(token),
                    AITELIER_DRIVER_TOKEN_FILE=str(token), AITELIER_DSH_PROJECT=row["project_id"],
-                   AITELIER_DSH_SESSION=row["session_id"], AITELIER_DSH_PROVIDER=row["provider"],
+                   AITELIER_DSH_SESSION=row["session_id"],
+                   AITELIER_DSH_PREVIOUS_SESSIONS=row["previous_sessions"],
+                   AITELIER_DSH_PROVIDER=row["provider"],
                    AITELIER_DSH_MODEL=row["model"], AITELIER_URL=self.base_url,
                    AITELIER_DSH_STATE_DIR=str(directory),
                    AITELIER_DSH_ENTRY=str(Path(self.command[0]).resolve()),
@@ -895,6 +972,7 @@ class DshDrivers:
             if proc is not None and proc.returncode is None:
                 return self.public(self.get(project_id))
             row = self._provision(project_id, provider, model, actor)
+            row = await asyncio.to_thread(self.rotate_session, row, start=True)
             directory = self.root / row["driver_id"]
             try:
                 env = self._environment(row)
@@ -1019,25 +1097,37 @@ class DshDrivers:
         if self.monitors:
             await asyncio.gather(*self.monitors)
 
-    def history(self, project_id, *, before_seq=9007199254740991, limit=50):
+    def history(self, project_id, *, session_id=None, before_seq=9007199254740991, limit=50):
+        """One page of a root segment's records (default: the live one).
+
+        `previous_session_id` names the segment before the one read, where older
+        records continue once this one has no more.
+        """
         import subprocess
         row = self.get(project_id)
         if row is None:
             raise ValueError("this project has no managed DSH driver")
+        segments = session_segments(row)
+        session_id = session_id or row["session_id"]
+        if session_id not in segments:
+            raise ValueError(f"session {session_id} is not a root session of this driver")
+        index = segments.index(session_id)
+        page = {"driver_id": row["driver_id"], "session_id": session_id,
+                "previous_session_id": segments[index - 1] if index else None}
         root = self.root / row["driver_id"] / "home" / "sessions"
-        if not root.exists():
-            return {"driver_id": row["driver_id"], "session_id": row["session_id"],
-                    "entries": [], "has_more": False, "next_before_seq": None}
+        # No directory yet: a driver before its first event, or a segment just opened.
+        if not any((workspace / session_id).is_dir() for workspace in root.glob("*")):
+            return {**page, "entries": [], "has_more": False, "next_before_seq": None}
         script = Path(__file__).resolve().parents[1] / "integrations" / "dsh-driver" / "history.mjs"
         env = dict(os.environ, AITELIER_DSH_ENTRY=str(Path(self.command[0]).resolve()))
         try:
-            result = subprocess.run(["node", str(script), str(root), row["session_id"], str(before_seq), str(limit)],
+            result = subprocess.run(["node", str(script), str(root), session_id, str(before_seq), str(limit)],
                                     env=env, capture_output=True, text=True, timeout=25)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ValueError("DSH history unavailable: " + str(exc)) from exc
         if result.returncode:
             raise ValueError("DSH history unavailable: " + result.stderr[-1000:])
-        return {"driver_id": row["driver_id"], **json.loads(result.stdout)}
+        return {**page, **json.loads(result.stdout)}
 
     @staticmethod
     def _named_endpoint(served_by, route):

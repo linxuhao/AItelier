@@ -14,6 +14,13 @@ export type WorkState = 'working' | 'input_required' | 'completed' | 'failed' | 
 export interface HostConfig {
   /** The director's DSH session id (its native children are workers). */
   sessionId: string;
+  /** The earlier root sessions this conversation continues, oldest first (default none): a host
+   *  that moves its root to a new session once a log outgrows what DSH can load lists the old
+   *  ones here. grep_chat_history searches their logs, and a new session's first snapshot carries
+   *  the last one's final compaction summary. Requires `sessionsRoot`. */
+  previousSessions?: string[];
+  /** DSH's sessions root (`<DSH_HOME>/sessions`), where `previousSessions`' logs are read. */
+  sessionsRoot?: string;
   provider: string;
   model: string;
   /** Directory for the director's own state (todo plans, finish candidates). */

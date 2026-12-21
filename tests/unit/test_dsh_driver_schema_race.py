@@ -74,7 +74,8 @@ def test_loser_whose_check_says_missing_constructs_without_raising(tmp_path, mon
     monkeypatch.setattr(migration, "column_names", stale_check)
     DshDrivers(db, None, tmp_path / "drivers", command=COMMAND)
 
-    assert checks == [TABLE], "the stale pre-check was never consulted, so nothing was tested"
+    # Both additive columns are checked: served_by_seen first, then dsh_drivers.previous_sessions.
+    assert checks == [TABLE, "dsh_drivers"], "the stale pre-check was never consulted, so nothing was tested"
     assert COLUMN in _columns(db)
 
 

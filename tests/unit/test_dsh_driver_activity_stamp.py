@@ -50,8 +50,8 @@ class _BlockingRuntime:
     """A runtime whose stamp write blocks the CALLING thread for `delay` seconds.
 
     Only the three members the handler reaches are modelled (`get`, `running`,
-    `update`); the point of arm (a) is which thread the write runs on, so the
-    write is a plain `time.sleep` - a database lock wait is exactly that shape:
+    `update`), and of the row only the fields it reads; the point of arm (a) is
+    which thread the write runs on, so the write is a plain `time.sleep` - a database lock wait is exactly that shape:
     a synchronous call that does not return until the lock is gone.
     """
 
@@ -61,7 +61,8 @@ class _BlockingRuntime:
         self.writes = []
 
     def get(self, project_id):
-        return {"project_id": project_id, "driver_id": self.driver_id, "enabled": 1}
+        return {"project_id": project_id, "driver_id": self.driver_id, "enabled": 1,
+                "session_id": "aitelier-" + self.driver_id}
 
     def running(self, project_id):
         return True

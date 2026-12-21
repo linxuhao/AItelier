@@ -13,7 +13,7 @@
  *  used to be a backend call. Order of registration is kept, because the order of
  *  tools in a request is part of the request (design §9 MF2). */
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
+import { readFileSync, openSync, closeSync, fstatSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { installToolDiscovery } from './lib/tool-discovery.mjs';
 import { nestedToolCaller } from './lib/nested-call.mjs';
@@ -32,7 +32,8 @@ import { defaultLabels, defaultTexts, Clock, ContextInjection, contextHeader, co
   Continuation, processSession, processAlive, backgroundProcesses, watchRefusal, dormancyRefusal, DORMANT_MIN_MINUTES,
   DORMANT_MAX_MINUTES, wakeAfterRefusal, LiveChildren, phaseReport, continuationWaitKey, DORMANT_COMPACT_MIN_TOKENS,
   IdleReview, TodoCli, settledAttempts, batchRedispatchRows, todoSummary, unfinishedWithoutChild, rebindRefusal,
-  grepHistory, historyPage, statusError } from './lib/core.mjs';
+  HistoryGrep, historyPage, statusError } from './lib/core.mjs';
+import { sessionLog, logEvents, sessionHandoff as readHandoff, grepSessions } from './lib/session-log.mjs';
 import { Outbox } from './lib/outbox.mjs';
 import { pumpFailure, startupFailure } from './lib/exit-cause.mjs';
 import { capacityLimits, describeDispatch, isDshLimitRefusal, RefusedDispatches } from './lib/capacity.mjs';
@@ -45,7 +46,8 @@ import { registerPortfolioTools } from './lib/portfolio.mjs';
 import { registerProposalTools } from './lib/proposals.mjs';
 import { CHANNEL_LIMITS, createOwnerChannels, GROUP_LIMITS, GROUP_WAKE_IMAGE_LIMIT, trimRecent } from './lib/channels.mjs';
 import { ownerTexts } from './lib/owner-text.mjs';
-import { GroupTurns, GROUP_SOURCE, createGroupSetup, groupReplies, filterCompactionRequest, withoutGroupTurns, groupWakeName } from './lib/group-turns.mjs';
+import { GroupTurns, GROUP_SOURCE, createGroupSetup, groupReplies, filterCompactionRequest, withoutGroupTurns,
+  streamWithoutGroupTurns, groupWakeName } from './lib/group-turns.mjs';
 import { registerChannelTools } from './lib/channel-tools.mjs';
 import { registerGroupTools } from './lib/group-tools.mjs';
 
@@ -166,6 +168,7 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
   const startedAt = Date.now();
   validateHost(host);
   const config = host.config;
+  const previousSessions = config.previousSessions ?? [], sessionsRoot = config.sessionsRoot;
   const { texts, labels } = hostWording(host);
   const op = name => host[name] ? host[name].bind(host) : optionalDefaults[name];
   const sessionEnv = config.sessionEnv;
@@ -615,6 +618,30 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
   const contextSource = { refresh: async () => {
     contextText = await host.context(rootRole) + (memory ? await profileSection(memory) : '') + await heavyRuleSection({ ...rules, texts, log: line => ctx.logger.warn(line) }); },
     render: () => contextText };
+  // A root that continues earlier sessions (config.previousSessions) opens with the last one's
+  // final compaction summary; their full logs stay searchable with grep_chat_history.
+  const sessionHandoff = async () => {
+    const previous = previousSessions.at(-1);
+    if (previous === undefined) return undefined;
+    const intro = `This conversation continues your earlier session ${previous}: its log grew past what one process can load, so this new session took over. The logs of all earlier sessions (${previousSessions.join(', ')}) are kept unchanged, and grep_chat_history searches them together with this one.`;
+    let handoff;
+    try {
+      const file = sessionLog(sessionsRoot, previous);
+      if (!file) throw new Error(`no session log under ${sessionsRoot}`);
+      const fd = openSync(file, 'r');
+      try { handoff = readHandoff(fd, fstatSync(fd).size); } finally { closeSync(fd); }
+    } catch (error) {
+      // The snapshot still goes out (a throw would leave it unset and throw on every step).
+      ctx.logger.warn(`session handoff: cannot read session ${previous}: ${error?.message ?? error}`);
+      return `${intro}\nIts log could not be read: ${String(error?.message ?? error).slice(0, 500)}`;
+    }
+    const { summary, recent, omitted } = handoff;
+    const text = summary ? (summary.data?.summary ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n\n') : '';
+    return [intro,
+      summary ? `Its last compaction summary (seq ${summary.seq}${summary.time ? ', ' + new Date(summary.time).toISOString() : ''}):\n\n${text}` : 'It recorded no compaction summary.',
+      ...(recent.length ? [`Its newest conversation after ${summary ? 'that summary' : 'its start'}${omitted ? ' (older lines omitted: grep_chat_history finds them)' : ''}:\n${recent.join('\n')}`] : []),
+    ].join('\n\n');
+  };
   const setup = async (scope, subject) => {
     agentCtx = scope;
     // The host's director-scope pieces come first: its sections, model selection,
@@ -628,6 +655,7 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
       ...(Number(config.clockToolGapMs) > 0 ? { gapMs: Number(config.clockToolGapMs) } : {}) });
     const injection = new ContextInjection(subject.session, contextSource, createUserMessage,
       { kind: labels.context, section: labels.contextSection, header: texts.contextHeader ?? contextHeader(rootRole), clock,
+        bootstrap: sessionHandoff,
         // Step 23: never in a group turn (7.7.6).
         ...(groupTurns ? { audience: () => groupTurns.audience().kind } : {}) });
     // Boundary (director, 2026-11-21, iss-9edcdf8c664640fe): the CLOCK LINE is not suppressed
@@ -885,16 +913,27 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
       },
     }));
     scope.tools.register(defineTool({ name: 'grep_chat_history',
-      description: 'Search this driver’s complete chat log, including before compaction. Literal search by default; optional JavaScript regex. Results cite event seq and line. Page with after_seq.',
+      description: 'Search this driver’s complete chat log: every earlier session of this conversation, oldest first, then this one, including what compaction shadowed. Literal search by default; optional JavaScript regex. Results cite session_id, event seq and line. Page with after_session and after_seq (next_after_session / next_after_seq).',
       parameters: { pattern: { type: 'string', required: true }, regex: { type: 'boolean' },
-        ignore_case: { type: 'boolean' }, after_seq: { type: 'integer' }, limit: { type: 'integer' } },
+        ignore_case: { type: 'boolean' }, after_session: { type: 'string' }, after_seq: { type: 'integer' }, limit: { type: 'integer' } },
       output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       async execute(args, exec) {
-        const observation = await ctx.sessionQuery.observeSession(subject.session.id, { signal: exec.signal, projectionMode: 'none' });
+        const grep = new HistoryGrep(args.pattern, args, { clockKind: labels.clock });
         // Step 23: nothing a group turn said is found here (7.7.6a three).
-        const events = groupTurns ? withoutGroupTurns(observation.events) : observation.events;
-        try { return { session_id: subject.session.id, ...grepHistory(events, args.pattern, args, { clockKind: labels.clock }) }; }
-        finally { observation[Symbol.dispose](); }
+        const open = async session => {
+          if (session !== subject.session.id) {
+            // An earlier session is read from its log on disk, one frame at a time.
+            const file = sessionLog(sessionsRoot, session);
+            if (!file) return { unreadable: `no session log under ${sessionsRoot}` };
+            const raw = logEvents(file, { signal: exec.signal });
+            return { events: groupTurns ? streamWithoutGroupTurns(raw) : raw };
+          }
+          const observation = await ctx.sessionQuery.observeSession(session, { signal: exec.signal, projectionMode: 'none' });
+          return { events: groupTurns ? withoutGroupTurns(observation.events) : observation.events,
+            close: () => observation[Symbol.dispose]() };
+        };
+        return grepSessions(grep, [...previousSessions, subject.session.id],
+          { after_session: args.after_session, after_seq: args.after_seq, open });
       },
     }));
     if (memory) registerMemoryTools(scope, { defineTool, jsonOutput, memory, language: config.ownerLanguage,

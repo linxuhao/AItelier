@@ -84,9 +84,11 @@ def status(runtime=Depends(manager)):
 
 @router.get("/{project_id}/history", dependencies=[Depends(authz.require_reader)])
 def history(project_id: str, before_seq: int = Query(default=9007199254740991, ge=0, le=9007199254740991),
-            limit: int = Query(default=50, ge=1, le=100), runtime=Depends(manager)):
+            limit: int = Query(default=50, ge=1, le=100),
+            session_id: str | None = Query(default=None, min_length=1, max_length=200, pattern=r"^[A-Za-z0-9._-]+$"),
+            runtime=Depends(manager)):
     try:
-        return runtime.history(project_id, before_seq=before_seq, limit=limit)
+        return runtime.history(project_id, session_id=session_id, before_seq=before_seq, limit=limit)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -412,6 +414,7 @@ async def activity(project_id: str, body: Activity, request: Request, runtime=De
     from api.sse_manager import stream_manager
     await stream_manager.push_log("dsh:" + row["driver_id"], json.dumps({
         "type": "driver_activity", "phase": body.phase, "subagents": body.subagents,
+        "session_id": row["session_id"],
         "entry": body.event.model_dump() if body.event else None}))
     return {"ok": True}
 

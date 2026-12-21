@@ -2,7 +2,8 @@
 
 Each State DAG can run one resident DSH process. Start/stop it from **Driver
 status** on the dashboard or project catalog. Repeated starts reuse the same
-process, driver token, private notebook and persisted session. In the production
+process, driver token, private notebook and persisted session (a new session
+segment once its log outgrows its limit, "Root session segments" below). In the production
 host runtime, backend restarts leave drivers running; the independent host
 service resumes enabled drivers after its own restart and retries failed
 processes with a delay. Starting a driver authorizes work within that project's
@@ -46,11 +47,37 @@ retries that do not run another pre-step. Normal event notifications continue;
 query live State explicitly when needed between snapshots.
 
 Note bodies stay addressable through State reads. `grep_chat_history(pattern)`
-searches this driver's complete native raw session log, including messages
-shadowed by compaction. It returns event sequence numbers, event types, matching
+searches this driver's complete native raw session logs, oldest first: every
+earlier root session (see "Root session segments" below), then the live one,
+including messages shadowed by compaction. It returns the searched `sessions`
+and, per match, its `session_id`, event sequence number, event type, matching
 lines and excerpts. Literal search is the default; `regex`, `ignore_case`,
-`after_seq` and `limit` support focused follow-up searches. There is no second
-chat-history store or search index.
+`after_session` + `after_seq` (from `next_after_session` / `next_after_seq`;
+`after_seq` counts within `after_session` and needs it once there are earlier
+sessions) and `limit` support focused follow-up searches. An earlier session
+whose log cannot be found is listed in `unreadable_sessions`. There is no second
+chat-history store or search index: each search decompresses the earlier logs it
+reaches from their start, about 7 s per 128 MiB segment.
+
+### Root session segments
+
+DSH loads the whole log of the session it resumes into memory, about 9-11x its
+zstd size (measured 2026-12-21: a 638 MiB log no longer fit the ~4 GB heap and
+the driver failed every start). A driver's root conversation is therefore a
+chain of segments: `dsh_drivers.session_id` is the live one and
+`previous_sessions` (JSON, oldest first) lists the retired ones. The host
+supervisor restarts a `dormant` driver whose live log has reached
+`SESSION_ROTATE_BYTES` (128 MiB) into a new session `aitelier-<driver_id>-<n>`:
+dormancy holds no turn, worker, plan or job. A start (crash, deploy, fallback
+restart) may find native workers mid-task, which the new session does not
+resume, so a start moves to a new session only at `SESSION_START_ROTATE_BYTES`
+(256 MiB), still within what one process loads. Retired logs stay on disk
+unchanged. The new session's first State snapshot names the earlier sessions and
+adds the previous session's last compaction summary and its newest conversation
+after that summary (up to 24,000 characters); the goal, State context and notes
+are seeded as for any new session. Earlier logs are read frame by frame from disk
+(`integrations/dsh-director/lib/session-log.mjs`): a full search of the 638 MiB
+log took 36 s at 0.25 GB resident, and the handoff of its last summary 1.2 s.
 
 `send_user_message(request_key, project_id, subject, body, segments?, refs?,
 reply_to_message_id?)` stores one durable message from the driver to the project's
@@ -844,13 +871,17 @@ unchanged model tool prefixes. It makes no paid model calls and touches no live 
 Driver rows are ordered running, waiting, starting, stopping, failed, stopped,
 then projects without a managed driver. “Run history” opens the selected driver's
 native root session: messages, tool calls/results and compaction events, including
-precompact records. Pages hold up to 50 records, with older-page navigation;
-individual event excerpts are bounded and marked when truncated.
+precompact records. Pages hold up to 50 records, with older-page navigation that
+continues into the earlier root sessions (`GET /api/dsh-drivers/<project>/history`
+takes `session_id`; each page names its `previous_session_id`); individual event
+excerpts are bounded and marked when truncated.
 
 Enabled drivers publish new records through the existing authenticated private
-SSE channel. The view merges sequence numbers to avoid duplicates and reloads the
-persisted tail after reconnect. Reading older pages pauses the live view; Refresh
-returns to the latest records. History reads use the pinned native persistence
+SSE channel, each naming the driver's live `session_id`. The view merges sequence
+numbers within one session to avoid duplicates, reloads the persisted tail after
+reconnect, and starts over from the new session when the driver moves to one; a
+session with no log yet is an empty page that still names the one before it.
+Reading older pages pauses the live view; Refresh returns to the latest records. History reads use the pinned native persistence
 backend with read access; they never start an agent or take its write lease.
 
 The message box sends through the existing driver inbox. Authenticated browser

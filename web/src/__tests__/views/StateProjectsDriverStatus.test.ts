@@ -147,7 +147,7 @@ describe('the split conversation pane', () => {
     expect(selectedCard().getAttribute('aria-pressed')).toBe('true');
 
     await fireEvent.click(view.getByRole('tab', {name: 'Run history'}));
-    await waitFor(() => expect(api.dshDriverHistory).toHaveBeenCalledWith('idle-recent', undefined));
+    await waitFor(() => expect(api.dshDriverHistory).toHaveBeenCalledWith('idle-recent', undefined, undefined));
     expect(dagHref(view)).toContain('idle-recent');
     expect(selectedCard().getAttribute('aria-pressed')).toBe('true');
     expect(view.container.querySelector('[data-mode-panel="conversation"]')?.hasAttribute('hidden')).toBe(true);

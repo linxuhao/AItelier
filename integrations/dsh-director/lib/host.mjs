@@ -85,7 +85,11 @@ export function validateHost(host) {
     // v1.2 (plugin step 12): the root session's role; the steward needs a steward entry above.
     if (config.rootRole !== undefined && !ROOT_ROLES.includes(config.rootRole))
       problems.push(`config: rootRole must be one of ${ROOT_ROLES.join(', ')} when given, got ${JSON.stringify(config.rootRole)}`);
-    for (const key of ['sessionEnv', 'projectId', 'permissionPreset', 'ownerLanguage'])
+    if (config.previousSessions !== undefined && !(Array.isArray(config.previousSessions) && config.previousSessions.every(isText)))
+      problems.push('config: previousSessions must be a list of session ids when given');
+    if (config.previousSessions?.length && !isText(config.sessionsRoot))
+      problems.push('config: sessionsRoot is required with previousSessions');
+    for (const key of ['sessionEnv', 'projectId', 'permissionPreset', 'ownerLanguage', 'sessionsRoot'])
       if (config[key] !== undefined && !isText(config[key])) problems.push(`config: ${key} must be a non-empty string when given`);
     for (const key of ['startupErrorDetail', 'planKeysOptional'])
       if (config[key] !== undefined && typeof config[key] !== 'boolean') problems.push(`config: ${key} must be true or false when given`);

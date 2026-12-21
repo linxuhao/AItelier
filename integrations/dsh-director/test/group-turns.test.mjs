@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GroupTurns, GROUP_SOURCE, FOLD_SOURCE, FOLD_LINE, GROUP_TOOLS, FAMILY_TOOLS, PAUSED_TOOLS, groupTurnRefusal, familyRefusal,
-  groupReminderRefusal, pausedRefusal, answerNow, foldGroupTurns, filterCompactionRequest, withoutGroupTurns, turnSpans, putBack, createGroupSetup, groupReplies, groupWakeName } from '../lib/group-turns.mjs';
+  groupReminderRefusal, pausedRefusal, answerNow, foldGroupTurns, filterCompactionRequest, withoutGroupTurns, streamWithoutGroupTurns, turnSpans, putBack, createGroupSetup, groupReplies, groupWakeName } from '../lib/group-turns.mjs';
 import { GROUP_LIMITS, CHANNEL_LIMITS, createOwnerChannels, channelReplies } from '../lib/channels.mjs';
 import { ContextInjection, clockLine } from '../lib/core.mjs';
 import { boot } from '../index.mjs';
@@ -452,6 +452,25 @@ test('grep_chat_history never finds what a group turn said', () => {
     ev('turn/start'), ev('user/message', group('FAMILY_WORD')), ev('tool/call', { arguments: 'FAMILY_WORD' }), ev('turn/end')]);
   const kept = JSON.stringify(withoutGroupTurns(events));
   assert.ok(kept.includes('OWNER_WORD') && !kept.includes('FAMILY_WORD'));
+});
+
+test('grep_chat_history over a log read from disk drops exactly what withoutGroupTurns drops', async () => {
+  const cases = [
+    [ev('user/message', message('BEFORE')), ev('turn/start'), ev('user/message', message('OWNER_WORD')), ev('turn/end'),
+      ev('turn/start'), ev('user/message', group('FAMILY_WORD')), ev('tool/call', { arguments: 'FAMILY_WORD' }), ev('turn/end'),
+      ev('user/message', message('BETWEEN')), ev('turn/start'), ev('user/message', message('OPEN_OWNER'))],
+    // A group turn that never ended covers everything after it.
+    [ev('turn/start'), ev('user/message', group('UNCLOSED_GROUP')), ev('turn/start'), ev('user/message', message('AFTER')), ev('turn/end')],
+    [ev('turn/start'), ev('user/message', message('UNCLOSED_OWNER')), ev('turn/start'), ev('user/message', message('NEXT')), ev('turn/end')],
+    // A message whose audience cannot be read counts as a group's.
+    [ev('turn/start'), ev('user/message', null), ev('assistant/message', { message: { content: [] } }), ev('turn/end'), ev('turn/start'), ev('turn/end')],
+  ];
+  for (const raw of cases) {
+    const events = script(raw);
+    const streamed = [];
+    for await (const event of streamWithoutGroupTurns(events)) streamed.push(event);
+    assert.deepEqual(streamed, withoutGroupTurns(events));
+  }
 });
 
 // --- director 477 S1: a group turn is bounded at six calls, refused calls included ---

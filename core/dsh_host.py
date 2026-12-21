@@ -16,7 +16,7 @@ import signal
 import time
 from pathlib import Path
 
-from core.dsh_driver import DshDrivers, fallback_restart, media_root, role_for_project
+from core.dsh_driver import DshDrivers, fallback_restart, media_root, role_for_project, session_log
 
 # Whether a start WORKED is not a question about elapsed time. A driver has served
 # once its row reports one of the phases only the runtime itself writes, and a real
@@ -311,28 +311,6 @@ def runtime_log_tail(runtime, driver_id, *, started_after=None):
     return " | ".join(_bounded(line) for line in lines[-EXIT_LOG_LINES:])
 
 
-def _session_log(runtime, driver_id, session_id):
-    """This driver's and this session's zstd log, or None.
-
-    The sessions root holds one directory per workspace and one per session id, so
-    the session the ROW names is looked for - never merely the newest file under
-    there, which can belong to a session this driver has already left.
-    """
-    root = runtime.root / driver_id / "home" / "sessions"
-    try:
-        workspaces = list(root.glob("*"))
-    except OSError:
-        return None
-    for workspace in workspaces:
-        candidate = workspace / str(session_id) / "session.v4.jsonl.zstd"
-        try:
-            if candidate.is_file():
-                return candidate
-        except OSError:
-            continue
-    return None
-
-
 def _last_zstd_line(window):
     """The last complete event line in `window`, a tail of zstd frames, or None.
 
@@ -392,10 +370,10 @@ def last_session_event(runtime, row):
         # is the difference between "this driver never got a session" and "the file
         # went away", and the record reads the absence rather than raising on it.
         return "session id missing from the driver row"
-    path = _session_log(runtime, row["driver_id"], session_id)
-    if path is None:
-        return "session log missing"
     try:
+        path = session_log(runtime.root, row["driver_id"], session_id)
+        if path is None:
+            return "session log missing"
         with path.open("rb") as log:
             log.seek(0, os.SEEK_END)
             log.seek(max(0, log.tell() - SESSION_LOG_TAIL_BYTES))
@@ -726,6 +704,28 @@ async def supervise(runtime, stopped, *, interval=1, media=None):
                                                 supervisor_stopped=True)
                                 publish(runtime, row)
                                 continue
+                            if (row.get("phase") == "dormant" and runtime.running(project)
+                                    and runtime.session_outgrown(row)
+                                    and runtime.get(project)["phase"] == "dormant"):
+                                # A dormant driver has no turn, worker, plan or job in
+                                # flight, so this is where its outgrown segment is left:
+                                # the stop is this supervisor's own, the row stays
+                                # enabled and moves to a new segment, and the next pass
+                                # starts it at once (no failure, so no backoff).
+                                print(f"DSH host {project}: {row['driver_id']} session "
+                                      f"{row['session_id']} outgrew its log limit while dormant; "
+                                      "restarting it into a new session", flush=True)
+                                await runtime.stop(project, preserve_enabled=True)
+                                retry_at.pop(project, None)
+                                spawned_at.pop(project, None)
+                                served.discard(project)
+                                child = children.pop(project, None)
+                                if child is not None:
+                                    record_exit(runtime, row, child,
+                                                time.monotonic() - child["started"],
+                                                supervisor_stopped=True)
+                                publish(runtime, await asyncio.to_thread(runtime.rotate_session, row))
+                                continue
                             now = time.monotonic()
                             serving = row.get("phase") in SERVING_PHASES
                             watching = children.get(project)
@@ -855,6 +855,8 @@ async def supervise(runtime, stopped, *, interval=1, media=None):
                                             print(f"DSH host {project}: cannot stamp the failure "
                                                   f"on its row: {stamp_error}", flush=True)
                                 else:
+                                    # The start may have moved it to a new segment: publish that one.
+                                    row = runtime.get(project)
                                     if runtime.processes.get(project) is not None:
                                         spawned_at[project] = time.monotonic()
                                         children[project] = {

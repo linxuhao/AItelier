@@ -155,13 +155,14 @@ export const contextHeader = rootRole => `${rootRole === 'steward' ? 'Steward' :
 
 /** One durable snapshot per session bootstrap / successful compaction epoch.
  *  `runtime` is the context source: `refresh()` then `render()` give the text after
- *  `header` (and the `clock` line, when there is a clock). */
+ *  `header` (and the `clock` line, when there is a clock). `bootstrap()`, when given, adds
+ *  its text to the bootstrap snapshot only (epoch 0, before the session's first compaction). */
 export class ContextInjection {
   constructor(session, runtime, createMessage, { kind = defaultLabels.context, section = defaultLabels.contextSection,
-    header = contextHeader('director'), clock, audience = () => 'owner' } = {}) {
+    header = contextHeader('director'), clock, audience = () => 'owner', bootstrap } = {}) {
     // `audience()`: whose turn it is (step 23, design-steward 7.7.6). Only an owner turn gets
     // the snapshot; a group turn neither gets it nor counts as having had it.
-    Object.assign(this, { session, runtime, createMessage, kind, section, header, clock, audience });
+    Object.assign(this, { session, runtime, createMessage, kind, section, header, clock, audience, bootstrap });
     this.epoch = 0;
     this.injected = undefined;
     this.queued = undefined;
@@ -184,7 +185,8 @@ export class ContextInjection {
       try { clock = this.clock.read('snapshot'); }
       catch (error) { this.clock.failure('snapshot', error); }
     }
-    const text = this.header + (clock ? clock.text + '\n' : '') + this.runtime.render();
+    const opening = this.epoch === 0 && this.bootstrap ? await this.bootstrap() : undefined;
+    const text = this.header + (clock ? clock.text + '\n' : '') + this.runtime.render() + (opening ? '\n\n' + opening : '');
     const message = this.createMessage({ content: [{ type: 'text', text }], source: {
       kind: this.kind, form: 'snapshot', compaction_seq: this.epoch,
       ...(clock ? { clock_at: Clock.sourceAt(clock.at) } : {}),
@@ -801,33 +803,51 @@ export function rebindRefusal({ attempt_id, item_id, session_id, bound_session, 
 
 // A clock line's own text, up to the end of its line inside a JSON string (it holds no quote or backslash).
 const CLOCK_IN_JSON = /\[system clock\][^"\\]*/g;
-/** Grep the immutable raw log, including events shadowed by compaction. Clock lines are
- *  not searched (they would fill a date search): neither the clock's own messages
- *  (`clockKind`) nor a clock line inside another event. */
-export function grepHistory(events, pattern, { regex = false, ignore_case = false, after_seq = -1, limit = 20 } = {}, { clockKind = defaultLabels.clock } = {}) {
-  if (!pattern) throw new Error('pattern must not be empty');
-  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('limit must be 1–100');
-  const matcher = regex ? new RegExp(pattern, ignore_case ? 'i' : '') : null;
-  const needle = ignore_case ? pattern.toLocaleLowerCase() : pattern;
-  const matches = [];
-  let more = false, next = after_seq;
-  for (const event of events) {
-    if (event.seq <= after_seq || !['user/message', 'assistant/message', 'tool/call', 'tool/result'].includes(event.type)) continue;
-    if (event.type === 'user/message' && event.data?.source?.kind === clockKind) continue;
+const GREP_TYPES = new Set(['user/message', 'assistant/message', 'tool/call', 'tool/result']);
+/** One page of a grep over the immutable raw log, including events shadowed by compaction,
+ *  fed event by event so it can run over several sessions and over logs read from disk.
+ *  Clock lines are not searched (they would fill a date search): neither the clock's own
+ *  messages (`clockKind`) nor a clock line inside another event. */
+export class HistoryGrep {
+  constructor(pattern, { regex = false, ignore_case = false, limit = 20 } = {}, { clockKind = defaultLabels.clock } = {}) {
+    if (!pattern) throw new Error('pattern must not be empty');
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('limit must be 1–100');
+    this.matcher = regex ? new RegExp(pattern, ignore_case ? 'i' : '') : null;
+    this.needle = ignore_case ? pattern.toLocaleLowerCase() : pattern;
+    Object.assign(this, { ignore_case, limit, clockKind });
+    this.matches = [];
+    this.more = false;
+    /** The last match, `{session, seq}`, the cursor of the next page. */
+    this.last = undefined;
+  }
+  /** Search one event of `session` (undefined: a single-session grep). False once a match
+   *  beyond the page was seen: the page is full and there is more. */
+  feed(event, session) {
+    if (!GREP_TYPES.has(event.type)) return true;
+    if (event.type === 'user/message' && event.data?.source?.kind === this.clockKind) return true;
     const body = JSON.stringify(event.data, null, 2);
     const found = body.split('\n').flatMap((line, index) => {
       const text = line.includes(CLOCK_TAG) ? line.replace(CLOCK_IN_JSON, '') : line;
-      const hit = matcher ? (matcher.exec(text)?.index ?? -1) : (ignore_case ? text.toLocaleLowerCase() : text).indexOf(needle);
+      const hit = this.matcher ? (this.matcher.exec(text)?.index ?? -1)
+        : (this.ignore_case ? text.toLocaleLowerCase() : text).indexOf(this.needle);
       const start = Math.max(0, hit - 200);
       return hit >= 0 ? [{ line: index + 1, column: hit + 1, text: text.slice(start, start + 1200), truncated: text.length > 1200 }] : [];
     });
-    if (!found.length) continue;
-    if (matches.length === limit) { more = true; break; }
-    matches.push({ seq: event.seq, type: event.type, time: event.time ? new Date(event.time).toISOString() : null,
+    if (!found.length) return true;
+    if (this.matches.length === this.limit) { this.more = true; return false; }
+    this.matches.push({ ...(session !== undefined ? { session_id: session } : {}), seq: event.seq, type: event.type,
+      time: event.time ? new Date(event.time).toISOString() : null,
       matches: found.slice(0, 10), omitted_lines: Math.max(0, found.length - 10) });
-    next = event.seq;
+    this.last = { session, seq: event.seq };
+    return true;
   }
-  return { matches, next_after_seq: next, has_more: more };
+}
+
+/** Grep one session's events after `after_seq` (see HistoryGrep). */
+export function grepHistory(events, pattern, { after_seq = -1, ...options } = {}, labels = {}) {
+  const grep = new HistoryGrep(pattern, options, labels);
+  for (const event of events) if (event.seq > after_seq && !grep.feed(event)) break;
+  return { matches: grep.matches, next_after_seq: grep.last?.seq ?? after_seq, has_more: grep.more };
 }
 
 /** The event types a history page shows (moved from dsh-driver/history.mjs). */

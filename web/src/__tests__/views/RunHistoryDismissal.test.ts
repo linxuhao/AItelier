@@ -182,7 +182,7 @@ describe('refresh-stays-where-it-is-the-only-reload', () => {
     await fireEvent.click(view.getByRole('button', {name: 'Refresh'}));
     await view.findByText('second record');
     expect(api.dshDriverHistory).toHaveBeenCalledTimes(2);
-    expect(api.dshDriverHistory).toHaveBeenLastCalledWith('alpha', undefined);
+    expect(api.dshDriverHistory).toHaveBeenLastCalledWith('alpha', undefined, undefined);
     expect(streams).toHaveLength(0);
   });
 });

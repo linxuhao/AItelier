@@ -52,6 +52,8 @@ async def test_a_start_past_its_limit_continues_in_a_new_session_and_keeps_the_o
         base, driver = first["session_id"], first["driver_id"]
         assert json.loads(runtime.get("alpha")["previous_sessions"]) == []
         assert _environ(runtime.processes["alpha"])["AITELIER_DSH_PREVIOUS_SESSIONS"] == "[]"
+        assert _environ(runtime.processes["alpha"])["AITELIER_DSH_ROTATE_BYTES"] == str(LIMIT), \
+            "the director drains at the size the host rotates a dormant driver at"
         await runtime.stop("alpha")
 
         _log(runtime, first, START_LIMIT - 1)

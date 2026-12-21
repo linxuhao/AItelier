@@ -359,6 +359,9 @@ test('background jobs are found by this driver session in the environment; zombi
     assert.equal(processAlive(10, root), true); assert.equal(processAlive(14, root), false, 'zombie'); assert.equal(processAlive(99, root), false);
     assert.deepEqual(backgroundProcesses('root-a', 15, root), [10, 11], 'not the driver itself, not a zombie, not another session');
     assert.deepEqual(backgroundProcesses(undefined, 15, root), []);
+    assert.deepEqual(backgroundProcesses(['root-0', 'root-a'], 15, root), [10, 11], 'a list: any of the driver\'s sessions');
+    assert.deepEqual(backgroundProcesses(['root-a', 'root-b'], 15, root), [10, 11, 12], 'a job of an earlier root session is still the driver\'s');
+    assert.deepEqual(backgroundProcesses([], 15, root), []);
     assert.deepEqual(backgroundProcesses('root-a', 15, join(root, 'missing')), []);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
@@ -380,6 +383,8 @@ test('watch_process refuses what it cannot or must not watch: bad args, a dead p
   assert.deepEqual(watchRefusal({ ...ok, count: 16 }), { refused: 'too_many_watches', reason: 'at most 16 watched jobs' });
   assert.equal(watchRefusal({ ...ok, count: 16, watched: true }), null, 're-watching a watched pid is not a new watch');
   assert.equal(watchRefusal({ ...ok, alive: false, session: 'someone-else' }).refused, 'not_running', 'order: running first');
+  assert.equal(watchRefusal({ ...ok, session: 'earlier', mySession: ['earlier', 'me'] }), null, 'a job of an earlier root session of this driver');
+  assert.equal(watchRefusal({ ...ok, session: 'someone-else', mySession: ['earlier', 'me'] }).refused, 'not_this_driver');
 });
 test('prompts ask for concrete candidates and a NOTHING_LEFT line, and name the tools', async () => {
   for (const text of [continuationQuestion, reviewInstruction]) {

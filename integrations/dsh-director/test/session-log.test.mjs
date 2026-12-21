@@ -5,7 +5,7 @@ import { openSync, closeSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
-import { sessionLog, zstdFrames, frameEvents, logEvents, sessionHandoff, grepSessions } from '../lib/session-log.mjs';
+import { sessionLog, zstdFrames, frameEvents, logEvents, sessionHandoff, handoffText, grepSessions } from '../lib/session-log.mjs';
 import { HistoryGrep, grepHistory, ContextInjection } from '../lib/core.mjs';
 
 const message = (seq, text) => ({ type: 'assistant/message', seq, time: 1000 + seq, data: { message: { content: [{ type: 'text', text }] } } });
@@ -90,6 +90,15 @@ test('sessionHandoff: the newest summary and the conversation after it, oldest f
   const none = await log(root, 'n', [message(0, 'only')]);
   const fd = openSync(none, 'r');
   try { assert.deepEqual(sessionHandoff(fd, statSync(none).size), { summary: undefined, recent: ['[assistant] only'], omitted: false }); } finally { closeSync(fd); }
+});
+
+test('handoffText: the summary (cut at summaryChars) and the newest conversation, or what is missing', () => {
+  const summary = { type: 'compaction/summary', seq: 7, time: Date.UTC(2026, 11, 21), data: { summary: [{ type: 'text', text: 'abcdef' }, { type: 'reasoning', text: 'hidden' }] } };
+  assert.equal(handoffText({ summary, recent: ['[user] hi'], omitted: true }),
+    'Its last compaction summary (seq 7, 2026-12-21T00:00:00.000Z):\n\nabcdef\n\nIts newest conversation after that summary (older lines omitted):\n[user] hi');
+  assert.equal(handoffText({ summary, recent: [], omitted: false }, { summaryChars: 3 }), 'Its last compaction summary (seq 7, 2026-12-21T00:00:00.000Z):\n\nabc …');
+  assert.equal(handoffText({ summary: undefined, recent: ['[assistant] a', '[assistant] b'], omitted: false }),
+    'It recorded no compaction summary.\n\nIts newest conversation after its start:\n[assistant] a\n[assistant] b');
 });
 
 test('grepSessions: after_seq alone is refused across several sessions, since it counts within one', async () => {

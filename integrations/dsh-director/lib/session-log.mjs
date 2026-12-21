@@ -149,6 +149,17 @@ function conversationLine(event, max) {
   return text.length > max ? text.slice(0, max) + ' …' : text;
 }
 
+/** A sessionHandoff as the text a reader gets: the summary (its first `summaryChars`) and the
+ *  newest conversation after it. */
+export function handoffText({ summary, recent, omitted }, { summaryChars = Infinity } = {}) {
+  const text = summary ? (summary.data?.summary ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n\n') : '';
+  return [
+    summary ? `Its last compaction summary (seq ${summary.seq}${summary.time ? ', ' + new Date(summary.time).toISOString() : ''}):\n\n${text.length > summaryChars ? text.slice(0, summaryChars) + ' …' : text}`
+      : 'It recorded no compaction summary.',
+    ...(recent.length ? [`Its newest conversation after ${summary ? 'that summary' : 'its start'}${omitted ? ' (older lines omitted)' : ''}:\n${recent.join('\n')}`] : []),
+  ].join('\n\n');
+}
+
 /** What a session that continues this log needs from it: the last `compaction/summary` event
  *  and the newest conversation after it, oldest first, in lines of at most `line` characters
  *  and `budget` in all (`omitted`: older lines after the summary did not fit). One backward

@@ -728,6 +728,7 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
       // The root's earlier sessions (core/dsh_driver.py SESSION_ROTATE_BYTES), read from DSH's own home.
       previousSessions: JSON.parse(env.AITELIER_DSH_PREVIOUS_SESSIONS || '[]'),
       ...(env.DSH_HOME ? { sessionsRoot: join(env.DSH_HOME, 'sessions') } : {}),
+      ...(env.AITELIER_DSH_ROTATE_BYTES ? { rotateBytes: Number(env.AITELIER_DSH_ROTATE_BYTES) } : {}),
       projectId: project, stateDir: env.AITELIER_DSH_STATE_DIR, dshEntry: env.AITELIER_DSH_ENTRY, rolesFile,
       sessionEnv: SESSION_ENV,
       todo: { python: env.AITELIER_TODO_PYTHON, cwd: env.AITELIER_TODO_CWD, module: 'dsh_todo', stateDirEnv: 'DSH_TODO_STATE_DIR' },

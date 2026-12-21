@@ -21,6 +21,11 @@ export interface HostConfig {
   previousSessions?: string[];
   /** DSH's sessions root (`<DSH_HOME>/sessions`), where `previousSessions`' logs are read. */
   sessionsRoot?: string;
+  /** The live session log's size, in bytes, at which the host moves a dormant root to a new
+   *  session (default: never). From it on the root's `subagent` dispatches are refused
+   *  (`session_rotation_pending`): a new session cannot resume a worker the old one started, so
+   *  the running ones finish and the root goes dormant first. Requires `sessionsRoot`. */
+  rotateBytes?: number;
   provider: string;
   model: string;
   /** Directory for the director's own state (todo plans, finish candidates). */

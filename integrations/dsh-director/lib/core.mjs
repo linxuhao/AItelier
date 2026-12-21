@@ -292,29 +292,31 @@ export function processAlive(pid, procRoot = '/proc') {
   try { return readFileSync(join(procRoot, String(pid), 'stat'), 'latin1').replace(/^.*\) /s, '')[0] !== 'Z'; }
   catch { return false; }
 }
-/** Live processes other than the driver itself that carry this driver's session:
+/** Live processes other than the driver itself that carry one of this driver's sessions:
  *  jobs its shell started, detached or not (the environment survives reparenting).
  *  The runtime's own machinery is not a job and is left out by its marker
  *  ({@link INTERNAL_ENV}): the agent can neither watch nor kill it, so counting it
  *  would refuse dormancy over something that is not work. */
 export function backgroundProcesses(session, selfPid = process.pid, procRoot = '/proc', sessionEnv = DEFAULT_SESSION_ENV) {
-  if (!session) return [];
+  const tags = [session].flat().filter(Boolean).map(id => sessionEnv + '=' + id);
+  if (!tags.length) return [];
   let names;
   try { names = readdirSync(procRoot); } catch { return []; }
   return names.filter(name => /^\d+$/.test(name) && Number(name) !== selfPid)
     .map(Number).filter(pid => {
       const env = processEnviron(pid, procRoot);
       if (env.includes(INTERNAL_ENV + '=' + INTERNAL_VALUE)) return false;
-      return env.includes(sessionEnv + '=' + session) && processAlive(pid, procRoot);
+      return tags.some(tag => env.includes(tag)) && processAlive(pid, procRoot);
     }).sort((a, b) => a - b);
 }
 
 /** Why watch_process must refuse, or null. Only a running job of THIS driver may be
- *  watched (its session in the environment), at most `max` at a time. */
+ *  watched (its session in the environment; `mySession` is one id or the driver's list), at
+ *  most `max` at a time. */
 export function watchRefusal({ pid, note, alive, session, mySession, watched = false, count = 0, max = 16 }) {
   if (!Number.isSafeInteger(pid) || pid <= 1 || !note) return { refused: 'invalid_arguments', reason: 'pid must be a process id and note must say what it is' };
   if (!alive) return { refused: 'not_running', reason: `process ${pid} is not running` };
-  if (session !== mySession) return { refused: 'not_this_driver', reason: `process ${pid} was not started from this driver` };
+  if (![mySession].flat().includes(session)) return { refused: 'not_this_driver', reason: `process ${pid} was not started from this driver` };
   if (!watched && count >= max) return { refused: 'too_many_watches', reason: `at most ${max} watched jobs` };
   return null;
 }

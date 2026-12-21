@@ -525,6 +525,8 @@ export function localHost(options = {}) {
       clockToolGapMs: options.clockToolGapMs,
       dormantCompactMinTokens: options.dormantCompactMinTokens,
       maxActiveSubagents: options.maxActiveSubagents, reservedSlots: options.reservedSlots,
+      // A root continued in a new session (host.d.ts): its earlier sessions and the drain limit.
+      previousSessions: options.previousSessions, sessionsRoot: options.sessionsRoot, rotateBytes: options.rotateBytes,
       // Plugin step 11: the owner's memory, passed through as given (absent: none).
       ...(options.memory ? { memory: options.memory } : {}),
       // Plugin step 12: run the root session as the steward (needs roles.json's steward).

@@ -13,7 +13,7 @@
  *  used to be a backend call. Order of registration is kept, because the order of
  *  tools in a request is part of the request (design §9 MF2). */
 import { createRequire } from 'node:module';
-import { readFileSync, openSync, closeSync, fstatSync } from 'node:fs';
+import { readFileSync, openSync, closeSync, fstatSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { installToolDiscovery } from './lib/tool-discovery.mjs';
 import { nestedToolCaller } from './lib/nested-call.mjs';
@@ -33,7 +33,7 @@ import { defaultLabels, defaultTexts, Clock, ContextInjection, contextHeader, co
   DORMANT_MAX_MINUTES, wakeAfterRefusal, LiveChildren, phaseReport, continuationWaitKey, DORMANT_COMPACT_MIN_TOKENS,
   IdleReview, TodoCli, settledAttempts, batchRedispatchRows, todoSummary, unfinishedWithoutChild, rebindRefusal,
   HistoryGrep, historyPage, statusError } from './lib/core.mjs';
-import { sessionLog, logEvents, sessionHandoff as readHandoff, grepSessions } from './lib/session-log.mjs';
+import { sessionLog, logEvents, sessionHandoff as readHandoff, handoffText, grepSessions } from './lib/session-log.mjs';
 import { Outbox } from './lib/outbox.mjs';
 import { pumpFailure, startupFailure } from './lib/exit-cause.mjs';
 import { capacityLimits, describeDispatch, isDshLimitRefusal, RefusedDispatches } from './lib/capacity.mjs';
@@ -169,6 +169,9 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
   validateHost(host);
   const config = host.config;
   const previousSessions = config.previousSessions ?? [], sessionsRoot = config.sessionsRoot;
+  // A background job carries the session of the process that started it: one started before
+  // the root moved to a new session is still this director's.
+  const ownSessions = [...previousSessions, config.sessionId];
   const { texts, labels } = hostWording(host);
   const op = name => host[name] ? host[name].bind(host) : optionalDefaults[name];
   const sessionEnv = config.sessionEnv;
@@ -296,8 +299,22 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
     for (const [callId, since] of admitted) if (Date.now() - since > 120000) admitted.delete(callId);
     return admitted.size;
   };
+  // Drain before rotation (host.d.ts config.rotateBytes): the size of the live log once it
+  // reached the limit, else undefined. A new session cannot resume a worker this one started,
+  // so from then on no worker starts here: the running ones finish, the director goes dormant
+  // and the host moves it to a new session with nothing in flight.
+  const rotationPending = () => {
+    if (!config.rotateBytes) return undefined;
+    const file = sessionLog(sessionsRoot, config.sessionId);
+    const bytes = file ? statSync(file).size : 0;
+    return bytes >= config.rotateBytes ? bytes : undefined;
+  };
   ctx.tools.guard(exec => {
     if (exec.name !== 'subagent' || exec.agent?.session?.id !== config.sessionId) return undefined;
+    const pending = rotationPending();
+    if (pending !== undefined) return JSON.stringify({ refused: 'session_rotation_pending', log_bytes: pending,
+      limit_bytes: config.rotateBytes, dispatch: describeDispatch(exec.arguments),
+      reason: 'This conversation\'s session log has reached the size at which it continues in a new session, and a new session cannot resume a worker started in this one, so no new worker starts here. Let the running workers finish or hand back their plans, then call idle_dormant: until the move it waits only for live workers and unwatched background jobs, your claims and the plans not yet dispatched carry over, and the host moves you to a new session at once (it carries your last summary and newest conversation), where you dispatch this work.' });
     pruneChildren();
     const live = children.size() + inFlight(), { threshold, ...limit } = limits();
     if (live < threshold) { admitted.set(exec.callId ?? Symbol('call'), Date.now()); return undefined; }
@@ -409,7 +426,7 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
   let watchTimer;
   const pollWatches = () => {
     for (const [pid, watch] of watches) {
-      if (processAlive(pid) && processSession(pid, '/proc', sessionEnv) === config.sessionId) continue;
+      if (processAlive(pid) && ownSessions.includes(processSession(pid, '/proc', sessionEnv))) continue;
       watches.delete(pid);
       void outbox.send(`watch:${pid}:${watch.since}`, texts.jobFinished + JSON.stringify({ pid, note: watch.note,
         ran_seconds: Math.round((Date.now() - watch.since) / 1000) })).catch(error => ctx.logger.warn(String(error)));
@@ -509,8 +526,18 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
     for (const plan of candidates) {
       const child = plan.child_session;
       const row = { attempt_id: plan.attempt_id, child_session: child, ...(plan.node_key ? { node_key: plan.node_key } : {}) };
-      let turn;
-      try { turn = lastTurn((await ctx.sessionQuery.readSession(child)).events); } catch { turn = undefined; }
+      let read;
+      try { read = await ctx.sessionQuery.readSession(child); }
+      catch (error) {
+        ctx.logger.warn(`resume: cannot read worker ${child}: ${error?.message ?? error}`);
+        failed.push({ ...row, reason: 'log_unreadable', detail: String(error?.message ?? error).slice(0, 300) }); continue;
+      }
+      // Started by an earlier root session of this conversation: DSH lets only its creator's
+      // tree message it, so it is taken over, with what it had done so far.
+      if (!catalog.has(child) && previousSessions.includes(read?.session?.parentSession)) {
+        failed.push({ ...row, reason: 'root_session_retired', ...workerHandoff(child) }); continue;
+      }
+      const turn = lastTurn(read.events);
       const record = await resumeRecords.stats(child);
       const reason = refusal({ row: catalog.get(child), turn, startedAt, record, maxResumes: 2 });
       // Its own stop (the hand-back covered it) or touched since this process started:
@@ -529,7 +556,21 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
       }
     }
     if (resumed.length || failed.length) await outbox.send('resume:' + startedAt, texts.workersResumed + JSON.stringify({ resumed, failed,
-      ...(failed.length ? { failed_next: 'each failed plan is still bound to its dead session: take it over with todo_rebind, or dispatch a fresh worker (batch_redispatch for batch plans)' } : {}) }));
+      ...(failed.length ? { failed_next: 'each failed plan is still bound to its dead session: take it over with todo_rebind, or dispatch a fresh worker (batch_redispatch for batch plans)'
+        + (failed.some(row => row.reason === 'root_session_retired') ? '; a root_session_retired plan comes with its worker\'s worker_handoff: put it in the brief of the fresh worker, or read it yourself when you take the plan over with todo_rebind' : '') } : {}) }));
+  };
+  // A worker's handoff for whoever takes its plan over, bounded: one wake can name several.
+  const workerHandoff = child => {
+    try {
+      const file = sessionLog(sessionsRoot, child);
+      if (!file) throw new Error(`no session log under ${sessionsRoot}`);
+      const fd = openSync(file, 'r');
+      try { return { worker_handoff: handoffText(readHandoff(fd, fstatSync(fd).size, { budget: 4000, line: 600 }), { summaryChars: 4000 }) }; }
+      finally { closeSync(fd); }
+    } catch (error) {
+      ctx.logger.warn(`resume: cannot read worker ${child}: ${error?.message ?? error}`);
+      return { worker_handoff_error: String(error?.message ?? error).slice(0, 300) };
+    }
   };
   const notifyEvent = hostNotify(outbox, notify);
   // The api a host gets, complete from install() on (host.d.ts DirectorApi): every
@@ -635,12 +676,7 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
       ctx.logger.warn(`session handoff: cannot read session ${previous}: ${error?.message ?? error}`);
       return `${intro}\nIts log could not be read: ${String(error?.message ?? error).slice(0, 500)}`;
     }
-    const { summary, recent, omitted } = handoff;
-    const text = summary ? (summary.data?.summary ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n\n') : '';
-    return [intro,
-      summary ? `Its last compaction summary (seq ${summary.seq}${summary.time ? ', ' + new Date(summary.time).toISOString() : ''}):\n\n${text}` : 'It recorded no compaction summary.',
-      ...(recent.length ? [`Its newest conversation after ${summary ? 'that summary' : 'its start'}${omitted ? ' (older lines omitted: grep_chat_history finds them)' : ''}:\n${recent.join('\n')}`] : []),
-    ].join('\n\n');
+    return `${intro}\n\n${handoffText(handoff)}`;
   };
   const setup = async (scope, subject) => {
     agentCtx = scope;
@@ -812,7 +848,7 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
       execute(args) {
         const pid = Number(args.pid), note = typeof args.note === 'string' ? args.note.trim().slice(0, 500) : '';
         const refusal = watchRefusal({ pid, note, alive: Number.isSafeInteger(pid) && pid > 1 && processAlive(pid),
-          session: processSession(pid, '/proc', sessionEnv), mySession: config.sessionId, watched: watches.has(pid), count: watches.size });
+          session: processSession(pid, '/proc', sessionEnv), mySession: ownSessions, watched: watches.has(pid), count: watches.size });
         if (refusal) return refusal.refused === 'too_many_watches' ? { ...refusal, watching: [...watches.keys()] } : refusal;
         watches.set(pid, { note, since: watches.get(pid)?.since ?? Date.now() });
         if (!watchTimer) { watchTimer = setInterval(pollWatches, watchIntervalMs); watchTimer.unref?.(); }
@@ -877,9 +913,13 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
         pruneChildren();
         const liveAfter = children.ids();
         const plans = unfinishedWithoutChild(work.plans, new Set(liveAfter), work.settled, work.unread);
-        const background = backgroundProcesses(config.sessionId, process.pid, '/proc', sessionEnv).filter(pid => !watches.has(pid));
+        const background = backgroundProcesses(ownSessions, process.pid, '/proc', sessionEnv).filter(pid => !watches.has(pid));
+        // A pending rotation (rotationPending) refuses every dispatch, so a claimed node or a plan
+        // not yet dispatched cannot be worked here: both are durable (the driver's claims, the
+        // plans in its state directory) and carry over to the new session the dormancy leads to.
+        const draining = rotationPending() !== undefined;
         const refusal = dormancyRefusal({ reason, liveChildren: liveAfter.length, childSessions: liveAfter,
-          claims, plans, background, ...(texts.heldWork ? { heldReason: texts.heldWork } : {}) });
+          claims: draining ? [] : claims, plans: draining ? [] : plans, background, ...(texts.heldWork ? { heldReason: texts.heldWork } : {}) });
         if (refusal) return refusal;
         if (!idleReview) return { refused: 'starting', reason: 'the runtime is still starting' };
         // Waiting on the owner is a reason to sleep, never a reason to refuse it: the

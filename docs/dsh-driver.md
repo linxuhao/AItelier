@@ -68,10 +68,21 @@ chain of segments: `dsh_drivers.session_id` is the live one and
 `previous_sessions` (JSON, oldest first) lists the retired ones. The host
 supervisor restarts a `dormant` driver whose live log has reached
 `SESSION_ROTATE_BYTES` (128 MiB) into a new session `aitelier-<driver_id>-<n>`:
-dormancy holds no turn, worker, plan or job. A start (crash, deploy, fallback
-restart) may find native workers mid-task, which the new session does not
-resume, so a start moves to a new session only at `SESSION_START_ROTATE_BYTES`
-(256 MiB), still within what one process loads. Retired logs stay on disk
+a dormant driver has no turn and no live worker. DSH lets a worker be messaged
+only by the root tree that created it, so a new session cannot resume a worker
+of the old one. From `SESSION_ROTATE_BYTES` on (`AITELIER_DSH_ROTATE_BYTES`, the
+director's `rotateBytes`) the root's `subagent` dispatches are therefore refused
+with `session_rotation_pending`: the running workers finish or hand back their
+plans, and the director calls `idle_dormant`, which then waits only for live
+workers and unwatched background jobs. Its claims and undispatched plans are
+the driver's, not the session's, and carry over; the host moves it at once. A start
+(crash, deploy, fallback restart) moves to a new session only at
+`SESSION_START_ROTATE_BYTES` (256 MiB), still within what one process loads.
+When it strands a worker's plan, the new root's resume wake reports it as
+`root_session_retired` with the worker's `worker_handoff` (its last summary and
+newest conversation, bounded): the brief of a fresh worker for the plan, or what
+the director reads when it takes the plan over itself with `todo_rebind`. Background jobs started under an earlier
+session still count as the director's for `watch_process` and `idle_dormant`. Retired logs stay on disk
 unchanged. The new session's first State snapshot names the earlier sessions and
 adds the previous session's last compaction summary and its newest conversation
 after that summary (up to 24,000 characters); the goal, State context and notes

@@ -89,8 +89,10 @@ SERVED_BY_SEEN_LIMIT = 8
 # director peaked at 3.7 GB resident on 431 MiB, novel-xia at 620 MB on 56 MiB
 # (9-11x the compressed size). The host moves a dormant driver whose log reached
 # SESSION_ROTATE_BYTES to a fresh segment (`rotate_session`), which keeps a resident
-# driver under about 1.5 GB. A start rotates only at SESSION_START_ROTATE_BYTES: a
-# start (crash, deploy, fallback restart) can find native workers mid-task, and
+# driver under about 1.5 GB. From that size on the director starts no new worker
+# (AITELIER_DSH_ROTATE_BYTES), so a busy driver drains into dormancy. A start
+# rotates only at SESSION_START_ROTATE_BYTES: a start (crash, deploy, fallback
+# restart) can find native workers mid-task, and
 # the new segment resumes none of them, so it keeps resuming the live segment until
 # its log nears what one process can load (~2.8 GB at 256 MiB). Retired logs stay on
 # disk unchanged: grep_chat_history and the run log read them there, and the new
@@ -909,6 +911,7 @@ class DshDrivers:
                    AITELIER_DRIVER_TOKEN_FILE=str(token), AITELIER_DSH_PROJECT=row["project_id"],
                    AITELIER_DSH_SESSION=row["session_id"],
                    AITELIER_DSH_PREVIOUS_SESSIONS=row["previous_sessions"],
+                   AITELIER_DSH_ROTATE_BYTES=str(SESSION_ROTATE_BYTES),
                    AITELIER_DSH_PROVIDER=row["provider"],
                    AITELIER_DSH_MODEL=row["model"], AITELIER_URL=self.base_url,
                    AITELIER_DSH_STATE_DIR=str(directory),

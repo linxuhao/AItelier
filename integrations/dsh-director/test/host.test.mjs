@@ -26,6 +26,16 @@ test('a complete host loads; any 1.x version is accepted', () => {
   assert.ok(validateHost({ ...good(), version: '1.0.0' }));
 });
 
+test('a root continued in new sessions: previousSessions and rotateBytes need sessionsRoot, and are checked', () => {
+  const withConfig = extra => ({ ...good(), config: { ...good().config, ...extra } });
+  assert.ok(validateHost(withConfig({ previousSessions: ['s-1'], sessionsRoot: '/home/sessions', rotateBytes: 134217728 })));
+  assert.throws(() => validateHost(withConfig({ previousSessions: ['s-1'] })), /sessionsRoot is required with previousSessions/);
+  assert.throws(() => validateHost(withConfig({ previousSessions: ['s-1', ''], sessionsRoot: '/s' })), /previousSessions must be a list of session ids/);
+  for (const rotateBytes of [0, -1, 1.5, '128', NaN])
+    assert.throws(() => validateHost(withConfig({ sessionsRoot: '/s', rotateBytes })), /rotateBytes must be a positive integer/, String(rotateBytes));
+  assert.throws(() => validateHost(withConfig({ rotateBytes: 1 })), /rotateBytes must be a positive integer, with sessionsRoot/);
+});
+
 test('no host at all is refused, not run empty', () => {
   assert.throws(() => validateHost(undefined), /directorHost missing/);
 });

@@ -4,7 +4,10 @@
  *     killed with the host while its turn is open;
  *  2. the director resumes W (same session id) with the recovery note; W makes the
  *     change and passes `write`; the director is woken once naming W as resumed;
- *  3. nothing is resumed again, and the logs load. */
+ *  3. nothing is resumed again, and the logs load.
+ *  A root continued in a new session (host.d.ts previousSessions, rotateBytes) cannot resume
+ *  a worker of the old one: it reports it with the worker's handoff, and from the drain limit
+ *  on it starts no worker at all. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -34,12 +37,13 @@ export function apply(ctx) {
     async resolveModel(provider, model) { return { provider, id: model, name: model, context: { contextWindow: 64000 }, defaultMaxTokens: 1024 }; }
     async *stream(options) {
       const text = JSON.stringify(options.messages);
-      const director = options.sessionId === 'res-root';
+      const director = options.sessionId.startsWith('res-root');
       let block;
       if (!options.tools?.length) block = { type: 'text', text: 'Fixture session' };
-      else if (director) block = MODE === 'b1'
+      else if (director) block = MODE === 'b1' || MODE === 'd1'
         ? once('plan', () => tool('d-plan', 'todo_plan', PLAN))
           ?? once('spawn', () => tool('d-spawn', 'subagent', { description: 'worker R', prompt: 'RESUME_CHILD attempt_id: att-R item write' }))
+          ?? (MODE === 'd1' ? once('dormant', () => tool('d-dormant', 'idle_dormant', { reason: 'session rotation pending', wake_after_minutes: 15 })) : undefined)
           ?? { type: 'text', text: 'DISPATCHED' }
         : { type: 'text', text: text.includes('Workers resumed after a restart') ? 'SAW_RESUME' : 'Director idle.' };
       else if (text.includes('RESUME_CHILD')) {
@@ -109,15 +113,17 @@ async function world(t, run, { stubborn = false, modelError = false } = {}) {
     const profile = join(directory, 'home/profiles/driver'); await mkdir(profile, { recursive: true });
     await writeFile(join(directory, 'fixture-resume-provider.mjs'), PROVIDER);
     await writeFile(join(profile, 'package.json'), JSON.stringify({ private: true, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } } }));
-    await writeFile(join(profile, 'cordis.patch.yml'), JSON.stringify([
+    // The director's config for the next boot (a new root session, the drain limit).
+    const reconfigure = (director = {}) => writeFile(join(profile, 'cordis.patch.yml'), JSON.stringify([
       { id: 'hmr', disabled: true },
       { id: 'tool-subagent', config: { provider: 'spawn', toolName: 'subagent', agentOptions: { provider: 'fixture', model: 'worker' } } },
       ...['tool-subagent-fork', 'tool-workflow', 'plan-mode', 'tool-todo'].map(id => ({ id, disabled: true })),
       { insert: [{ id: 'fixture', name: join(directory, 'fixture-resume-provider.mjs') },
         { id: 'dsh-director', name: join(here, '../dsh-director/index.mjs') },
         { id: 'director-local', name: join(here, '../dsh-director/hosts/local.mjs'), config: { root, sessionId: 'res-root',
-          provider: 'fixture', model: 'fixture-model', dshEntry: entry, pollMs: 100, idleReviewMs: 600000 } }] },
+          provider: 'fixture', model: 'fixture-model', dshEntry: entry, pollMs: 100, idleReviewMs: 600000, ...director } }] },
     ]));
+    await reconfigure();
     const environment = withoutHostWiring(process.env);
     const launch = mode => {
       output = '';
@@ -136,7 +142,8 @@ async function world(t, run, { stubborn = false, modelError = false } = {}) {
       await until(mode + ' never reported running', () => after > before);
       await polling;
     };
-    await run({ launch, booted, stop, until, result, textOf, seen, holds, root, output: () => output, proc: () => proc });
+    await run({ launch, booted, stop, until, result, textOf, seen, holds, root, reconfigure, sessions: join(directory, 'home', 'sessions'),
+      output: () => output, proc: () => proc });
   } finally {
     await stop();
     server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
@@ -243,6 +250,48 @@ test('real pinned DSH: a resumed root with nothing queued reports itself waiting
     // The boot's own `running`, then the status the agent is really in.
     assert.equal(current.slice(before).at(-1), 'waiting', JSON.stringify(current.slice(before)));
     assert.equal(seen.filter(e => e.boot === 'i2' && e.sid === 'res-root' && e.event.type === 'turn/start').length, 0, 'the boot report needed a turn');
+    assert.equal(proc().exitCode, null, output().slice(-2000));
+  });
+});
+
+test('real pinned DSH: a worker of a root that continued in a new session is reported with its handoff, not resumed', { timeout: 240000 }, async t => {
+  await world(t, async ({ launch, stop, until, result, textOf, seen, holds, reconfigure, sessions, output, proc }) => {
+    launch('b1');
+    await until('the worker never began its item and held', () => result('w-begin') && holds.size === 1);
+    const worker = result('w-begin').sid;
+    await stop();
+    // The host moved the root to a new session while the worker's turn was open.
+    await reconfigure({ sessionId: 'res-root-2', previousSessions: ['res-root'], sessionsRoot: sessions });
+    launch('r2');
+    const wake = () => seen.find(e => e.sid === 'res-root-2' && e.event.type === 'user/message' && textOf(e).includes('Workers resumed after a restart'));
+    await until('the new root was never told about the worker', () => wake());
+    const body = JSON.parse(wake().event.data.content.map(b => b.text ?? '').join('').split('\n').slice(1).join('\n'));
+    assert.deepEqual(body.resumed, []);
+    assert.deepEqual(body.failed.map(f => [f.attempt_id, f.child_session, f.reason]), [['att-R', worker, 'root_session_retired']]);
+    // What the worker had done so far, for whoever takes the plan over.
+    assert.match(body.failed[0].worker_handoff, /It recorded no compaction summary\.[\s\S]*\[user\] [^\n]*\nRESUME_CHILD attempt_id: att-R item write[\s\S]*\[tool call todo_begin\][\s\S]*\[tool result\] \{"begun":true/, body.failed[0].worker_handoff);
+    assert.match(body.failed_next, /todo_rebind[\s\S]*worker_handoff/);
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    assert.equal(seen.filter(e => e.sid === worker && e.event.type === 'user/message' && textOf(e).includes('You were interrupted')).length, 0,
+      'a worker of the retired root was messaged');
+    assert.equal(proc().exitCode, null, output().slice(-2000));
+  });
+});
+
+test('real pinned DSH: from the drain limit on the root starts no worker, and goes dormant for the move though it holds an undispatched plan', { timeout: 180000 }, async t => {
+  await world(t, async ({ launch, until, result, textOf, seen, reconfigure, sessions, output, proc }) => {
+    await reconfigure({ sessionsRoot: sessions, rotateBytes: 1 });
+    launch('d1');
+    await until('the dispatch never answered', () => result('d-spawn'));
+    const refused = textOf(result('d-spawn'));
+    assert.match(refused, /session_rotation_pending/, refused);
+    assert.match(refused, /idle_dormant/);
+    assert.match(textOf(result('d-plan')), /att-R/, 'todo_plan failed: ' + textOf(result('d-plan')));
+    // The plan it could not dispatch carries over: it does not keep the director from the dormancy the move needs.
+    await until('idle_dormant never answered', () => result('d-dormant'));
+    assert.doesNotMatch(textOf(result('d-dormant')), /refused/, textOf(result('d-dormant')));
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    assert.equal(seen.some(e => e.sid !== 'res-root' && textOf(e).includes('RESUME_CHILD')), false, 'a worker started');
     assert.equal(proc().exitCode, null, output().slice(-2000));
   });
 });

@@ -89,6 +89,8 @@ export function validateHost(host) {
       problems.push('config: previousSessions must be a list of session ids when given');
     if (config.previousSessions?.length && !isText(config.sessionsRoot))
       problems.push('config: sessionsRoot is required with previousSessions');
+    if (config.rotateBytes !== undefined && !(Number.isSafeInteger(config.rotateBytes) && config.rotateBytes > 0 && isText(config.sessionsRoot)))
+      problems.push('config: rotateBytes must be a positive integer, with sessionsRoot, when given');
     for (const key of ['sessionEnv', 'projectId', 'permissionPreset', 'ownerLanguage', 'sessionsRoot'])
       if (config[key] !== undefined && !isText(config[key])) problems.push(`config: ${key} must be a non-empty string when given`);
     for (const key of ['startupErrorDetail', 'planKeysOptional'])

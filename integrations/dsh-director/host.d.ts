@@ -178,7 +178,7 @@ export interface DirectorHost {
   /** semver; the director accepts ^1. */
   version: string;
   /** The optional operations this host implements; declared and implemented must match. */
-  capabilities: Array<'progress' | 'workState' | 'heldWork' | 'openIssues' | 'standingRules' | 'roles' | 'install' | 'setup' | 'texts' | 'labels' | 'attention' | 'memory'
+  capabilities: Array<'progress' | 'workState' | 'heldWork' | 'remainingWork' | 'openIssues' | 'standingRules' | 'roles' | 'install' | 'setup' | 'texts' | 'labels' | 'attention' | 'memory'
     | 'portfolio' | 'handoff' | 'proposals' | 'channels' | 'groups' | 'catalog' | 'media'>;
   config: HostConfig;
 
@@ -199,6 +199,17 @@ export interface DirectorHost {
   workState?(workId: string, signal?: AbortSignal): Promise<WorkState>;
   /** Work this director holds; idle_dormant refuses while any [none]. */
   heldWork?(signal?: AbortSignal): Promise<Array<{ node_key: string }>>;
+  /** Unfinished work items still left in the project (distinct from heldWork, which is
+   *  live locks). When implemented and `total > 0`, idle_dormant refuses unless the director
+   *  explicitly names what it is waiting on (`waiting_on`), which is trusted without
+   *  programmatic verification; `total === 0` or `undefined` allows sleeping without
+   *  `waiting_on` [none]. */
+  remainingWork?(signal?: AbortSignal): Promise<{
+    total: number;
+    by_status?: Record<string, number>;
+    sample?: Array<{ id: string; status?: string }>;
+    truncated?: boolean;
+  } | undefined>;
   /** v1.3: the project's open issues, which a successful idle_dormant reports (never a refusal):
    *  how many, by kind, and every "untracked" one - open, with no work item and no work left that would
    *  bring it back (the host decides what that means) - of which

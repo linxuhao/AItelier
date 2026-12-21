@@ -44,7 +44,7 @@ export function defaultTexts() {
   return {
     askTheUser,
     continuationQuestion: 'Continuation check: you ended a turn. Before parking, look for more work you can do now, in parallel with anything running: ready work items, next steps you promised yourself, results you can collect. If there is one, do it now. If not, answer with one line that starts with NOTHING_LEFT: naming why each candidate is blocked. For a long background job you started, call watch_process with its pid instead of polling it. ' + askTheUser,
-    reviewInstruction: 'Recheck the ready work, next steps you promised yourself, results you can collect, worker capacity and prior blockers. Continue independent authorized work; a blocked task does not block the whole project. ' + askTheUser + ' If nothing is actionable, reply with one line that starts with NOTHING_LEFT: naming why each candidate is blocked; if nothing is in flight either, call idle_dormant with that reason and how long to sleep instead.',
+    reviewInstruction: 'Recheck the ready work, next steps you promised yourself, results you can collect, worker capacity and prior blockers. Continue independent authorized work; a blocked task does not block the whole project. ' + askTheUser + ' If nothing is actionable, reply with one line that starts with NOTHING_LEFT: naming why each candidate is blocked; if nothing is in flight either, call idle_dormant with that reason, how long to sleep, and waiting_on (required whenever unfinished work items remain) instead.',
     reviewDue: 'Director review due:\n',
     jobFinished: 'Background job finished:\n',
     todoHandback: 'Todo handback:\n',
@@ -340,7 +340,8 @@ export function watchRefusal({ pid, note, alive, session, mySession, watched = f
  *  refusal with unread rows only is `unverified_plans`, whose reason says retry rather
  *  than finish (finishing an attempt that already settled writes a dead candidate). */
 export function dormancyRefusal({ reason, liveChildren = 0, childSessions = [], claims = [], plans = [], background = [], isLive = () => true,
-  heldReason = 'you hold work that is not finished' }) {
+  heldReason = 'you hold work that is not finished', remaining, waitingOn = '',
+  remainingReason = 'work items remain unfinished; finish them, or pass waiting_on naming specifically what you are waiting on' }) {
   if (!reason) return { refused: 'reason_required', reason: 'say why no work is available' };
   const given = childSessions ? [...childSessions] : [];
   const named = given.filter(isLive).sort();
@@ -364,6 +365,20 @@ export function dormancyRefusal({ reason, liveChildren = 0, childSessions = [], 
       ...(unread.length ? { unverified: unread } : {}) };
   }
   if (background.length) return { refused: 'background_processes', reason: 'jobs you started are still running; watch_process them or wait', pids: background };
+  const openRemaining = remaining && Number.isInteger(remaining.total) && remaining.total > 0 ? remaining : undefined;
+  const trimmedWait = typeof waitingOn === 'string' ? waitingOn.trim() : '';
+  if (openRemaining && !trimmedWait) {
+    return {
+      refused: 'waiting_on_required',
+      reason: remainingReason,
+      remaining_work: {
+        total: openRemaining.total,
+        ...(openRemaining.by_status && Object.keys(openRemaining.by_status).length ? { by_status: openRemaining.by_status } : {}),
+        ...(Array.isArray(openRemaining.sample) && openRemaining.sample.length ? { sample: openRemaining.sample } : {}),
+        ...(openRemaining.truncated ? { truncated: true } : {}),
+      },
+    };
+  }
   return null;
 }
 
@@ -504,11 +519,13 @@ export class IdleReview {
     Object.assign(this, { agent, goals, notify, onError, compact, continuation, ask, canContinue, changed, intervalMs });
     this.closed = false;
   }
-  enterDormancy(reason, wakeAfterMs) {
+  enterDormancy(reason, wakeAfterMs, { waitingOn = '' } = {}) {
     clearTimeout(this.timer);
     clearTimeout(this.dormantTimer);
     const since = new Date();
-    this.dormant = { reason, since: since.toISOString(), until: new Date(since.getTime() + wakeAfterMs).toISOString(), compactPending: true };
+    const trimmedWait = typeof waitingOn === 'string' ? waitingOn.trim() : '';
+    this.dormant = { reason, ...(trimmedWait ? { waitingOn: trimmedWait } : {}),
+      since: since.toISOString(), until: new Date(since.getTime() + wakeAfterMs).toISOString(), compactPending: true };
     this.dormantTimer = setTimeout(() => this.timedOut(), wakeAfterMs);
     this.dormantTimer.unref?.();
     this.changed();

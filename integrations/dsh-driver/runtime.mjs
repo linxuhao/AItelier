@@ -323,6 +323,31 @@ export const { NOTHING_LEFT, MAX_AUTO_CONTINUE, processAlive, watchRefusal, DORM
  *  by_kind and untracked cover the pages read and `truncated` says so (total is State's own count). */
 const OPEN_ISSUES_PAGES = 10;
 const FINISHED_NODE = new Set(['VERIFIED', 'SUPERSEDED']);
+const REMAINING_WORK_SAMPLE = 10;
+/** Unfinished State DAG work from a /context snapshot (host.d.ts remainingWork): every
+ *  non-closed node and active issue_work item. Counts by status and names a bounded sample
+ *  so a waiting_on_required refusal shows the director what is still left in the DAG. */
+function remainingWorkOf(snapshot) {
+  const raw = [...(snapshot?.nodes ?? []), ...(snapshot?.issue_work ?? [])];
+  const unfinished = [];
+  const by_status = {};
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const status = typeof item.status === 'string' && item.status ? item.status : 'OPEN';
+    if (FINISHED_NODE.has(status)) continue;
+    const id = typeof item.name === 'string' && item.name ? item.name : String(item.node_key ?? '');
+    if (!id) continue;
+    unfinished.push({ id, status });
+    by_status[status] = (by_status[status] ?? 0) + 1;
+  }
+  const sample = unfinished.slice(0, REMAINING_WORK_SAMPLE);
+  return {
+    total: unfinished.length,
+    ...(Object.keys(by_status).length ? { by_status } : {}),
+    ...(sample.length ? { sample } : {}),
+    ...(unfinished.length > sample.length ? { truncated: true } : {}),
+  };
+}
 async function openIssues({ request, project, signal }) {
   const by_kind = {}, untracked = [];
   let after = 0, total, read = 0;
@@ -341,8 +366,8 @@ async function openIssues({ request, project, signal }) {
   }
   return { total: total ?? read, by_kind, untracked, truncated: true };
 }
-/** Why idle_dormant must refuse, with this deployment's wording for held work (State claims). */
-export const dormancyRefusal = options => core.dormancyRefusal({ heldReason: texts.heldWork, ...options });
+/** Why idle_dormant must refuse, with this deployment's wording for held work (State claims) and remaining DAG work. */
+export const dormancyRefusal = options => core.dormancyRefusal({ heldReason: texts.heldWork, remainingReason: texts.remainingWork, ...options });
 /** One durable snapshot per session bootstrap / successful compaction epoch. */
 export class StateInjection extends core.ContextInjection {
   constructor(session, runtime, createMessage) {
@@ -722,7 +747,7 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
   const host = {
     version: '1.0.0',
     capabilities: ['progress', 'workState', 'heldWork', 'roles', 'install', 'setup', 'texts', 'labels', 'attention',
-      ...(steward ? ['memory', 'portfolio', 'handoff', 'proposals', 'channels', 'groups', 'catalog'] : ['openIssues', 'standingRules']),
+      ...(steward ? ['memory', 'portfolio', 'handoff', 'proposals', 'channels', 'groups', 'catalog'] : ['openIssues', 'standingRules', 'remainingWork']),
       ...(library ? ['media'] : [])],
     config: { sessionId: env.AITELIER_DSH_SESSION, provider: env.AITELIER_DSH_PROVIDER, model: env.AITELIER_DSH_MODEL,
       // The root's earlier sessions (core/dsh_driver.py SESSION_ROTATE_BYTES), read from DSH's own home.
@@ -1061,6 +1086,9 @@ export function aitelierHost(env = process.env, { request: suppliedRequest, runt
     },
     /** The project's open State issues, which idle_dormant reports (a director only: the steward has none). */
     ...(steward ? {} : { openIssues: signal => openIssues({ request, project, signal }) }),
+    /** Unfinished State DAG nodes and active issue_work items, checked by idle_dormant (director only). */
+    ...(steward ? {} : { remainingWork: async signal => remainingWorkOf(
+      await request(`/api/dsh-drivers/${encodeURIComponent(project)}/context`, undefined, signal)) }),
     /** The director's standing rules to review (rule-review); `cached` reads the snapshot the
      *  latest context() fetched. The steward is not reviewed. */
     ...(steward ? {} : { standingRules: async (signal, { cached = false } = {}) => standingRulesOf(cached

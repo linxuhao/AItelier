@@ -865,3 +865,35 @@ test('standingRulesOf: each notebook\'s rules with their addresses and the rules
   // An older payload (the read answer's index) has no rules to review.
   assert.deepEqual(standingRulesOf({ project_note: { index: [] }, private_note: { index: [] } }), { notebooks: [] });
 });
+
+test('aitelierHost.remainingWork: counts non-closed State DAG nodes and issue_work, caps sample, and is absent on steward', async () => {
+  const { aitelierHost } = await import('./runtime.mjs');
+  const env = (extra = {}) => ({ AITELIER_DSH_SESSION: 'root', AITELIER_DSH_PROVIDER: 'aitelier', AITELIER_DSH_MODEL: 'driver',
+    AITELIER_DSH_PROJECT: 'alpha', AITELIER_DSH_STATE_DIR: '/tmp/unused', AITELIER_DSH_ENTRY: '/x/dsh', AITELIER_DRIVER_ID: 'dsh-a', ...extra });
+  let snapshot = {
+    nodes: [
+      { name: 'v1', status: 'VERIFIED' },
+      { name: 's1', status: 'SUPERSEDED' },
+      ...Array.from({ length: 11 }, (_, i) => ({ name: `open-${i}`, status: i === 0 ? 'CANDIDATE' : 'OPEN' })),
+    ],
+    issue_work: [{ name: 'issue.iss-1', issue_id: 'iss-1', status: 'STALE' }],
+  };
+  const host = aitelierHost(env(), { request: async path => (assert.equal(path, '/api/dsh-drivers/alpha/context'), snapshot), runtime: {} });
+  const rem = await host.remainingWork();
+  assert.equal(rem.total, 12);
+  assert.deepEqual(rem.by_status, { CANDIDATE: 1, OPEN: 10, STALE: 1 });
+  assert.equal(rem.sample.length, 10);
+  assert.equal(rem.truncated, true);
+  assert.equal(dormancyRefusal({ reason: 'done with one', remaining: rem }).refused, 'waiting_on_required');
+  assert.equal(dormancyRefusal({ reason: 'blocked', remaining: rem, waitingOn: 'owner ruling' }), null);
+
+  // When every node is closed (VERIFIED/SUPERSEDED) and no issue_work remains, total is 0 and sleeping needs no waiting_on.
+  snapshot = { nodes: [{ name: 'v1', status: 'VERIFIED' }, { name: 's1', status: 'SUPERSEDED' }], issue_work: [] };
+  const done = await host.remainingWork();
+  assert.deepEqual(done, { total: 0 });
+  assert.equal(dormancyRefusal({ reason: 'DAG complete', remaining: done }), null);
+
+  // Steward never registers remainingWork.
+  const steward = aitelierHost(env({ AITELIER_DSH_ROLE: 'steward', AITELIER_DSH_PROJECT: 'aitelier-home' }), { request: async () => snapshot, runtime: {} });
+  assert.equal(steward.remainingWork, undefined);
+});

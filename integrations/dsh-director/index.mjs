@@ -856,6 +856,7 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
       },
     }));
     const heldWork = op('heldWork');
+    const remainingWork = op('remainingWork');
     const openIssues = op('openIssues');
     const triage = new TriageRotation(config.stateDir);
     // Questions to the owner (plugin step 8): the host's attention channel. One question
@@ -887,10 +888,12 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
       },
     }));
     scope.tools.register(defineTool({ name: 'idle_dormant',
-      description: texts.tools.idle_dormant ?? `${rootOnly}Call when no authorized work is available and nothing is in flight: stops the 15-minute idle review (no model turns while nothing happens) and compacts a large context once. wake_after_minutes (${DORMANT_MIN_MINUTES}-${DORMANT_MAX_MINUTES}) is how long you choose to sleep: when it runs out with no input you get one review, so pick it from when something you wait on could have changed. You stay subscribed: any host event, owner message or child message wakes you earlier and the review resumes. Before calling it, every decision you wait on from your user must already be an open question. Refused while you have a live child, held work or an unfinished todo plan whose work item has not settled. A plan whose work item could not be READ also refuses (unverified_plans): retry that read, never finish it, because nobody knows whether it is still work.`,
-      parameters: { reason: { type: 'string', required: true }, wake_after_minutes: { type: 'integer', required: true } }, output: jsonOutput,
+      description: texts.tools.idle_dormant ?? `${rootOnly}Call when no authorized work is available and nothing is in flight: stops the 15-minute idle review (no model turns while nothing happens) and compacts a large context once. wake_after_minutes (${DORMANT_MIN_MINUTES}-${DORMANT_MAX_MINUTES}) is how long you choose to sleep: when it runs out with no input you get one review, so pick it from when something you wait on could have changed. You stay subscribed: any host event, owner message or child message wakes you earlier and the review resumes. Before calling it, every decision you wait on from your user must already be an open question. While any project work item remains unfinished, sleeping is allowed only when you pass waiting_on naming specifically what you are waiting on (omitting it is allowed only once all project work items are finished). Refused while you have a live child, held work or an unfinished todo plan whose work item has not settled. A plan whose work item could not be READ also refuses (unverified_plans): retry that read, never finish it, because nobody knows whether it is still work.`,
+      parameters: { reason: { type: 'string', required: true }, wake_after_minutes: { type: 'integer', required: true },
+        waiting_on: { type: 'string' } }, output: jsonOutput,
       async execute(args, exec) {
         const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
+        const waitingOn = typeof args.waiting_on === 'string' ? args.waiting_on.trim() : '';
         // Not coerced: the JSON string "30" is not an integer number of minutes.
         const wakeAfter = args.wake_after_minutes;
         const badWake = reason && wakeAfterRefusal(wakeAfter);
@@ -901,11 +904,16 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
         const live = children.ids();
         const early = dormancyRefusal({ reason, liveChildren: live.length, childSessions: live });
         if (early) return early;
-        let claims, work;
+        // A pending rotation (rotationPending) refuses every dispatch, so a claimed node, a plan
+        // not yet dispatched, or remaining project work cannot be worked here: all of them carry
+        // over to the new session the dormancy leads to.
+        const draining = rotationPending() !== undefined;
+        let claims, work, remaining;
         try {
           const bounded = AbortSignal.any([exec.signal, AbortSignal.timeout(30000)]);
           claims = await heldWork(bounded);
           work = await planWork(bounded);
+          remaining = draining ? undefined : await remainingWork(bounded);
         } catch (error) {
           return { refused: 'unverifiable', reason: 'could not prove nothing is in flight: ' + String(error.message ?? error).slice(0, 500) };
         }
@@ -914,12 +922,11 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
         const liveAfter = children.ids();
         const plans = unfinishedWithoutChild(work.plans, new Set(liveAfter), work.settled, work.unread);
         const background = backgroundProcesses(ownSessions, process.pid, '/proc', sessionEnv).filter(pid => !watches.has(pid));
-        // A pending rotation (rotationPending) refuses every dispatch, so a claimed node or a plan
-        // not yet dispatched cannot be worked here: both are durable (the driver's claims, the
-        // plans in its state directory) and carry over to the new session the dormancy leads to.
-        const draining = rotationPending() !== undefined;
         const refusal = dormancyRefusal({ reason, liveChildren: liveAfter.length, childSessions: liveAfter,
-          claims: draining ? [] : claims, plans: draining ? [] : plans, background, ...(texts.heldWork ? { heldReason: texts.heldWork } : {}) });
+          claims: draining ? [] : claims, plans: draining ? [] : plans, background,
+          remaining: draining ? undefined : remaining, waitingOn,
+          ...(texts.heldWork ? { heldReason: texts.heldWork } : {}),
+          ...(texts.remainingWork ? { remainingReason: texts.remainingWork } : {}) });
         if (refusal) return refusal;
         if (!idleReview) return { refused: 'starting', reason: 'the runtime is still starting' };
         // Waiting on the owner is a reason to sleep, never a reason to refuse it: the
@@ -943,8 +950,10 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
         let ruleReviewed;
         try { ruleReviewed = await reviewRules({ ...rules, note: texts.ruleReviewNote, signal: AbortSignal.any([exec.signal, AbortSignal.timeout(15000)]) }); }
         catch (error) { ruleReviewed = { unreadable: String(error?.message ?? error).slice(0, 300) }; }
-        const dormant = idleReview.enterDormancy(reason, wakeAfter * dormantMinuteMs);
+        const dormant = idleReview.enterDormancy(reason, wakeAfter * dormantMinuteMs, { waitingOn });
         return { dormant: true, since: dormant.since, until: dormant.until, wake_after_minutes: wakeAfter, reason,
+          ...(waitingOn ? { waiting_on: waitingOn } : {}),
+          ...(remaining ? { remaining_work: remaining } : {}),
           ...(waitingOnOwner ? { waiting_on_owner: waitingOnOwner } : {}),
           ...(issues ? { open_issues: issues } : {}),
           ...(ruleReviewed ? { rule_review: ruleReviewed } : {}),
@@ -1062,7 +1071,8 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
       catch (error) { ctx.logger.warn(String(error)); todoView = { todo_error: String(error.message ?? error).slice(0, 1000) }; }
       await notify(texts.reviewDue + JSON.stringify({
         ...(config.projectId !== undefined ? { project_id: config.projectId } : {}), reason,
-        ...(dormancy ? { dormant_since: dormancy.since, dormant_reason: dormancy.reason } : {}),
+        ...(dormancy ? { dormant_since: dormancy.since, dormant_reason: dormancy.reason,
+          ...(dormancy.waitingOn ? { dormant_waiting_on: dormancy.waitingOn } : {}) } : {}),
         instruction: texts.reviewInstruction,
         ...todoView,
       }));

@@ -774,7 +774,7 @@ export function apply(ctx) {
     { key: 'begin-stuck-deliver', block: () => beginItem('stuck', 'deliver') },
     { key: 'done-stuck-deliver', block: () => doneItem('stuck', 'deliver') },
     { key: 'finish-stuck', block: () => tool('root-todo_finish-stuck', 'todo_finish', { attempt_id: plans.stuck.attempt_id }) },
-    { key: 'idle-after', block: () => tool('root-idle-after', 'idle_dormant', { reason: 'the stuck plan was taken over and finished', wake_after_minutes: 60 }) },
+    { key: 'idle-after', block: () => tool('root-idle-after', 'idle_dormant', { reason: 'the stuck plan was taken over and finished', wake_after_minutes: 60, waiting_on: 'owner authorization for n' }) },
     { key: 'plan-died', block: () => planStep('died') },
     { key: 'spawn-died', block: () => spawnStep('died', 'TODO_CHILD_DIED') },
     { key: 'status-died', wait: () => handed(plans.died.attempt_id),

@@ -86,7 +86,7 @@ tool call or with NOTHING_LEFT parks you. For a long background job you started,
 call watch_process with its pid and note instead of polling its log: its exit wakes
 you. When nothing is actionable and nothing is in flight, call idle_dormant with the
 reason and wake_after_minutes (15 to 1440): the timed review stops until real input
-or until that sleep runs out, which brings one review. While you wait on a live
+or until that sleep runs out, which brings one review. Your default goal is to finish every unfinished work item in the project; while any work item remains unfinished, idle_dormant is allowed only when you pass waiting_on naming specifically what you are waiting on. While you wait on a live
 worker or a watched job, one NOTHING_LEFT answer holds until that set changes. The
 runtime wakes an idle agent automatically and queues busy-time input for the next
 step. Ordinary transport timeouts spend no model turns. An active director gets an

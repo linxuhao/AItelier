@@ -786,6 +786,15 @@ activation, or a runtime whose registry is unavailable, keeps being named until 
 process starts again - the name is what makes such a lost end edge visible
 (`iss-dc85aa2c80f2454d`).
 
+For project directors (never the steward), `idle_dormant` also checks `remainingWork`:
+unfinished State DAG nodes (anything other than `VERIFIED` or `SUPERSEDED`) and active
+`issue_work` items from `/context`. While any remain unfinished, `idle_dormant` refuses
+with `waiting_on_required` (returning the count by status and a bounded sample of up to
+10 items) unless the director explicitly passes `waiting_on` naming what it is waiting
+on; that statement is trusted without programmatic verification and echoed back on
+`dormancy_timeout`. Once the entire State DAG is finished (`total: 0`), or while
+draining for a root session rotation (`rotationPending`), `waiting_on` is not required.
+
 Compaction. The root's `aitelier-driver-state` snapshot (bootstrap and after each
 successful compaction) adds `todo: [{attempt_id, node_key, next, remaining_count,
 ready_to_finish, child_alive}]` for the plans the director still owns, with

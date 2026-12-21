@@ -128,7 +128,8 @@ export function apply(ctx) {
         ?? once('children', tool('root-dormant-children', 'idle_dormant', { reason: 'quiet', wake_after_minutes: 15 }))
         ?? once('release', () => (void post('/test/release', {}), { type: 'text', text: 'WAITING_FOR_CHILD' }))
         ?? (text.includes('CHILD_DONE') ? once('pad', { type: 'text', text: 'ROOT_PADDING ' + 'director context '.repeat(1500) }) : undefined)
-        ?? (done.has('woken') ? undefined : text.includes('ROOT_PADDING') && !done.has('dormant') ? (done.add('dormant'), tool('root-dormant', 'idle_dormant', { reason: 'nothing authorized is available', wake_after_minutes: 15 })) : undefined)
+        ?? (done.has('woken') ? undefined : text.includes('ROOT_PADDING') && !done.has('nowait') ? (done.add('nowait'), tool('root-dormant-nowait', 'idle_dormant', { reason: 'nothing authorized is available', wake_after_minutes: 15 })) : undefined)
+        ?? (done.has('woken') ? undefined : done.has('nowait') && !done.has('dormant') ? (done.add('dormant'), tool('root-dormant', 'idle_dormant', { reason: 'nothing authorized is available', wake_after_minutes: 15, waiting_on: 'owner authorization for n' })) : undefined)
         ?? (text.includes('AItelier runtime event') && !done.has('woken') ? (done.add('woken'), { type: 'text', text: 'WOKEN' }) : undefined)
         ?? { type: 'text', text: 'Director idle.' };
       yield { type: 'block-start', index: 0, blockType: block.type };
@@ -284,9 +285,14 @@ async function scenario(t, floor, { minuteMs } = {}) {
     assert.deepEqual(children.live_children, [childSession], JSON.stringify(children));
     assert.equal(children.reason, '1 native child(ren) still running');
     assert.equal(claimQueries[0].driver_id, 'dsh-fixture');
+    const nowait = json(result('root-dormant-nowait'));
+    assert.equal(nowait.refused, 'waiting_on_required', JSON.stringify(nowait));
+    assert.deepEqual(nowait.remaining_work, { total: 1, by_status: { PENDING: 1 }, sample: [{ id: 'n', status: 'PENDING' }] });
     const entered = json(result('root-dormant'));
     assert.equal(entered.dormant, true);
     assert.equal(entered.reason, 'nothing authorized is available');
+    assert.equal(entered.waiting_on, 'owner authorization for n');
+    assert.deepEqual(entered.remaining_work, { total: 1, by_status: { PENDING: 1 }, sample: [{ id: 'n', status: 'PENDING' }] });
     assert.equal(entered.wake_after_minutes, 15);
     // Open issues are reported, never a refusal: counted by kind, the untracked ones (no node, no
     // work item) named oldest first, with the triage note; both list_issues pages were read.
@@ -311,6 +317,7 @@ async function scenario(t, floor, { minuteMs } = {}) {
       assert.ok(Date.now() - enteredAt >= 15 * minuteMs - 1000, 'the review ran before the chosen sleep ran out');
       const review = JSON.parse(timedOut()[0].data.content[0].text.split('\n').slice(1).join('\n'));
       assert.equal(review.dormant_reason, 'nothing authorized is available');
+      assert.equal(review.dormant_waiting_on, 'owner authorization for n');
       assert.match(review.instruction, /list_user_questions/);
       const dormantAt = phases.findIndex(p => p.phase === 'dormant');
       assert.ok(dormantAt >= 0, 'the dormant phase was never reported: ' + JSON.stringify(phases.map(p => p.phase)));

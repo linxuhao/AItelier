@@ -77,6 +77,22 @@ test('the generic held-work refusal names no backend vocabulary', async () => {
     { refused: 'live_claims', reason: 'you hold work that is not finished', node_keys: ['w1'] });
 });
 
+test('remaining work refuses dormancy unless waiting_on is given; zero remaining work sleeps without waiting_on', async () => {
+  const { dormancyRefusal } = await import('../lib/core.mjs');
+  const remaining = { total: 2, by_status: { OPEN: 1, CANDIDATE: 1 }, sample: [{ id: 'a', status: 'OPEN' }, { id: 'b', status: 'CANDIDATE' }] };
+  assert.deepEqual(dormancyRefusal({ reason: 'quiet', remaining }), {
+    refused: 'waiting_on_required',
+    reason: 'work items remain unfinished; finish them, or pass waiting_on naming specifically what you are waiting on',
+    remaining_work: remaining,
+  });
+  assert.deepEqual(dormancyRefusal({ reason: 'quiet', remaining, waitingOn: '   ' }).refused, 'waiting_on_required');
+  // Trust the director when waiting_on is explicitly stated.
+  assert.equal(dormancyRefusal({ reason: 'quiet', remaining, waitingOn: 'owner approval for a' }), null);
+  // All project work finished (or host does not track remaining work): no waiting_on needed.
+  assert.equal(dormancyRefusal({ reason: 'done', remaining: { total: 0 } }), null);
+  assert.equal(dormancyRefusal({ reason: 'done' }), null);
+});
+
 test('every config field is type-checked, not only checked for presence (review FAIL 2)', () => {
   const base = good();
   const refused = (config, pattern) => assert.throws(() => validateHost({ ...base, config: { ...base.config, ...config } }), pattern, JSON.stringify(config));

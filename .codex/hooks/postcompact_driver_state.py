@@ -543,6 +543,11 @@ def _mcp_call(url: str, headers: dict[str, str], name: str, arguments: dict[str,
         raise SourceUnavailable(f"{name} unavailable") from exc
     envelope = payload.get("result", {})
     if envelope.get("isError"):
+        content = envelope.get("content") if isinstance(envelope.get("content"), list) else []
+        first_text = next((item.get("text", "") for item in content
+                           if isinstance(item, dict) and item.get("type") == "text"), "")
+        if isinstance(first_text, str) and first_text.startswith("response_too_large:"):
+            raise SourceUnavailable(f"{name} response_too_large")
         raise SourceUnavailable(f"{name} returned an error")
     try:
         text = next(item["text"] for item in envelope["content"] if item.get("type") == "text")
@@ -643,9 +648,17 @@ def _read_sources() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dic
     })
     if note.get("project_id") != PROJECT_ID:
         raise SourceUnavailable("driver note project mismatch")
-    overview = _mcp_call(url, headers, "state_graph_read", {
-        "action": "project_overview", "arguments": {"project_id": PROJECT_ID},
-    })
+    try:
+        overview = _mcp_call(url, headers, "state_graph_read", {
+            "action": "project_overview", "arguments": {"project_id": PROJECT_ID},
+        })
+    except SourceUnavailable as exc:
+        if "response_too_large" not in str(exc):
+            raise
+        overview = _mcp_call(url, headers, "state_graph_read", {
+            "action": "project_overview",
+            "arguments": {"project_id": PROJECT_ID, "include_closed": False, "compact": True, "limit": 200},
+        })
     guide = _mcp_call(url, headers, "state_graph_help", {})
     # Owner standing-only selection: the private aggregate is called ONLY when
     # the server advertises the typed standing_only selector AND the baseline
@@ -786,14 +799,20 @@ def _active_standing_projection(envelope: dict[str, Any], limit: int = MAX_STAND
 
 def _frontier_summary(overview: dict[str, Any]) -> str:
     nodes = overview.get("nodes") if isinstance(overview.get("nodes"), list) else []
-    counts: dict[str, int] = {}
+    raw_counts = overview.get("counts")
+    has_raw_counts = isinstance(raw_counts, dict) and bool(raw_counts)
+    counts: dict[str, int] = (
+        {str(k): int(v) for k, v in raw_counts.items() if isinstance(v, int)}
+        if has_raw_counts else {}
+    )
     selected: list[str] = []
     active: list[str] = []
     for node in nodes:
         if not isinstance(node, dict):
             continue
         status = str(node.get("status", "unknown"))
-        counts[status] = counts.get(status, 0) + 1
+        if not has_raw_counts:
+            counts[status] = counts.get(status, 0) + 1
         readiness = str(node.get("readiness", "unknown"))
         next_action = node.get("next_action")
         latest = node.get("latest_attempt")

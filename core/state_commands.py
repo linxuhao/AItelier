@@ -1071,6 +1071,38 @@ class ProjectCatalog(Request):
         "listing never applies the archive filter, so this changes nothing there."))
 
 
+class ProjectOverview(Project):
+    include_closed: bool = Field(default=True, description=(
+        "Include closed nodes (VERIFIED, SUPERSEDED) in `nodes`. Set false on large projects to return only non-closed nodes while keeping full project counts."))
+    statuses: list[Literal["OPEN", "CANDIDATE", "VERIFIED", "SUPERSEDED"]] | None = Field(default=None, min_length=1, max_length=4, description=(
+        "Optional explicit status filter on `nodes`; takes precedence over include_closed."))
+    domain: str | None = Field(default=None, min_length=1, max_length=128, description=(
+        "Optional domain prefix filter (the segment before the first '.' in node_key)."))
+    facet: Literal["design", "contract", "test", "content", "integration"] | None = Field(default=None, description=(
+        "Optional node facet filter."))
+    compact: bool = Field(default=False, description=(
+        "Return slimmed node entries (drops redundant node_hold and verbose attempt columns)."))
+    after: str = Field(default="", description=(
+        "Keyset cursor (last returned node_key) for paging through `nodes` in node_key order."))
+    limit: int | None = Field(default=None, ge=1, le=500, description=(
+        "Optional page size for `nodes` (1-500). Returns `next_after` and `truncated`."))
+    recent_closed_limit: int = Field(default=0, ge=0, le=50, description=(
+        "Optional count (0-50) of most recently closed nodes to include in `recently_closed_nodes`."))
+
+
+class ProjectSummary(Project):
+    domain: str | None = Field(default=None, min_length=1, max_length=128, description=(
+        "Optional domain prefix filter for `open_nodes` and `recently_closed_nodes`."))
+    facet: Literal["design", "contract", "test", "content", "integration"] | None = Field(default=None, description=(
+        "Optional node facet filter for `open_nodes` and `recently_closed_nodes`."))
+    open_after: str = Field(default="", description=(
+        "Keyset cursor (last returned node_key in `open_nodes`) for paging open work."))
+    limit: int = Field(default=50, ge=1, le=200, description=(
+        "Maximum compact open DAG nodes returned per page (1-200, default 50)."))
+    recent_closed_limit: int = Field(default=10, ge=0, le=50, description=(
+        "Maximum most recently closed nodes to include (0-50, default 10)."))
+
+
 class ProjectAttempts(Project):
     after: int = 0
     limit: int = 30
@@ -1715,7 +1747,8 @@ READ_REQUESTS = {
     # The receipt a published acceptance hands out; the id is the only handle a
     # reader has after a later revision clears the node's verified_receipt.
     "get_receipt": Receipt,
-    "project_catalog": ProjectCatalog, "project_overview": Project,
+    "project_catalog": ProjectCatalog, "project_overview": ProjectOverview,
+    "project_summary": ProjectSummary,
     "project_run_summary": Project,
     "bundle_bases": BundleBases,
     "project_attempts": ProjectAttempts, "references": References,
@@ -1760,7 +1793,7 @@ READ_REQUESTS = {
 PUBLIC_READS = frozenset({
     # Projects, graph, node context, frontier.
     "list_projects", "get_graph", "get_node", "search_nodes", "facet_lint",
-    "frontier", "project_catalog", "project_overview", "project_run_summary",
+    "frontier", "project_catalog", "project_overview", "project_summary", "project_run_summary",
     # Attempts and evidence.
     "get_attempt", "list_attempts", "evidence", "project_attempts",
     "attempt_detail", "run_owners", "references",
@@ -2251,6 +2284,7 @@ def _handlers(service) -> dict:
         "record_evidence": service.record_evidence, "verify_node": service.verify_node,
         "import_tasks": service.import_tasks,
         "project_catalog": service.portfolio.projects, "project_overview": service.portfolio.overview,
+        "project_summary": service.portfolio.summary,
         "project_run_summary": service.project_run_summary,
         "bundle_bases": service.bundle_bases,
         "project_attempts": service.portfolio.project_attempts, "references": service.portfolio.references,
@@ -2781,7 +2815,7 @@ def execute(service, action: str, arguments: dict, *, allow_write: bool = False)
         raise
     if anonymous and action in _CATALOG_READS:
         result = _filter_catalog(service, action, result)
-    if anonymous and action == "project_overview" and isinstance(result, dict):
+    if anonymous and action in {"project_overview", "project_summary"} and isinstance(result, dict):
         # The overview's `source` block is the same binding the catalog blanks:
         # the anonymous answer keeps its shape and blanks the two host paths.
         result = _without_host_paths(result)

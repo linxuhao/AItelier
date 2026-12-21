@@ -18,6 +18,94 @@ ATTEMPT_COLUMNS = ("seq", "attempt_id", "project_id", "node_key", "node_revision
                    "execution_project_id", "run_id", "status", "artifact_ref", "created_at", "updated_at",
                    "execution_kind", "harness", "external_id", "reporting_actor", "observation_version", "artifact_kind",
                    "owner_driver_id", "owner_fence", "lease_expires_at")
+COMPACT_ATTEMPT_COLUMNS = ("attempt_id", "status", "execution_kind", "run_id", "artifact_ref",
+                           "reporting_actor", "updated_at", "owner_driver_id", "lease_state")
+COMPACT_HOLD_REASON_CHARS = 300
+COMPACT_BLOCKED_BY_LIMIT = 10
+SUMMARY_ISSUE_WORK_LIMIT = 50
+VALID_NODE_STATUSES = frozenset({"OPEN", "CANDIDATE", "VERIFIED", "SUPERSEDED"})
+VALID_NODE_FACETS = frozenset({"design", "contract", "test", "content", "integration"})
+
+
+def _node_updated_at(entry: dict) -> str:
+    attempt = entry.get("latest_attempt")
+    if isinstance(attempt, dict) and attempt.get("updated_at"):
+        return str(attempt["updated_at"])
+    hold = entry.get("node_hold")
+    if isinstance(hold, dict) and hold.get("updated_at"):
+        return str(hold["updated_at"])
+    return ""
+
+
+def _compact_node_entry(entry: dict) -> dict:
+    """Bounded per-node view for large projects: drops redundant hold/attempt columns."""
+    out = {
+        "node_key": entry["node_key"],
+        "revision": entry["revision"],
+        "status": entry["status"],
+        "priority": entry["priority"],
+        "readiness": entry["readiness"],
+        "next_action": entry["next_action"],
+        "facet": entry.get("facet"),
+        "title": entry["title"],
+        "domain": entry["domain"],
+        "criteria_count": entry["criteria_count"],
+        "attempt_count": entry["attempt_count"],
+        "open_issue_count": entry["open_issue_count"],
+    }
+    if "issue_id" in entry:
+        out["issue_id"] = entry["issue_id"]
+    blocked = entry.get("blocked_by") or []
+    if blocked:
+        out["blocked_by"] = blocked[:COMPACT_BLOCKED_BY_LIMIT]
+        if len(blocked) > COMPACT_BLOCKED_BY_LIMIT:
+            out["blocked_by_total"] = len(blocked)
+    hold = entry.get("hold")
+    if isinstance(hold, dict):
+        reason = str(hold.get("reason") or "")
+        compact_hold = {
+            "scope": hold.get("scope"),
+            "held": True,
+            "reason": reason[:COMPACT_HOLD_REASON_CHARS],
+            "updated_at": hold.get("updated_at"),
+        }
+        if len(reason) > COMPACT_HOLD_REASON_CHARS:
+            compact_hold["reason_truncated"] = True
+            compact_hold["reason_chars"] = len(reason)
+        out["hold"] = compact_hold
+    attempt = entry.get("latest_attempt")
+    if isinstance(attempt, dict):
+        out["latest_attempt"] = {k: attempt.get(k) for k in COMPACT_ATTEMPT_COLUMNS}
+    evidence = entry.get("latest_evidence")
+    if evidence:
+        out["latest_evidence"] = evidence
+    claims = entry.get("claims")
+    if claims:
+        out["claims"] = [
+            {k: c.get(k) for k in ("claim_id", "purpose", "driver_id", "subagent", "lease_state", "lease_expires_at")}
+            for c in claims
+        ]
+    return out
+
+
+def _recent_closed_entry(entry: dict) -> dict:
+    return {
+        "node_key": entry["node_key"],
+        "title": entry["title"],
+        "status": entry["status"],
+        "facet": entry.get("facet"),
+        "domain": entry["domain"],
+        "updated_at": _node_updated_at(entry) or None,
+    }
+
+
+def _domain_counts(nodes: list[dict]) -> dict[str, dict[str, int]]:
+    domains: dict[str, Counter] = {}
+    for n in nodes:
+        bucket = domains.setdefault(n["domain"], Counter())
+        bucket["total"] += 1
+        bucket[n["status"]] += 1
+    return {name: dict(domains[name]) for name in sorted(domains)}
 
 
 class StatePortfolio:
@@ -389,7 +477,7 @@ class StatePortfolio:
                     break
             return {"projects": result[:limit], "next_after": result[limit - 1]["project_id"] if len(result) > limit else None}
 
-    def overview(self, project_id):
+    def _load_overview_raw(self, project_id):
         from core.state_claims import attempt_lease_view, live_claims, now_stamp
         current = now_stamp()
         with self.store.transaction() as conn:
@@ -445,6 +533,152 @@ class StatePortfolio:
                     "ready_action_counts": ready_action_counts(nodes),
                     "issue_counts": issue_counts,
                     "event_seq": seq, "observed_at": now(), "run_state_mode": "persisted; explicit refresh observes workflow outcomes"}
+
+    @staticmethod
+    def _recent_closed(nodes: list[dict], limit: int, domain: str | None = None, facet: str | None = None) -> list[dict]:
+        if limit <= 0:
+            return []
+        closed = [n for n in nodes if n["status"] in CLOSED_STATUSES
+                  and (domain is None or n["domain"] == domain)
+                  and (facet is None or n.get("facet") == facet)]
+        closed.sort(key=lambda n: n["node_key"])
+        closed.sort(key=_node_updated_at, reverse=True)
+        return [_recent_closed_entry(n) for n in closed[:limit]]
+
+    def overview(self, project_id, include_closed=True, statuses=None, domain=None, facet=None,
+                 compact=False, after="", limit=None, recent_closed_limit=0):
+        if type(include_closed) is not bool:
+            raise StateGraphError("include_closed must be a boolean")
+        if type(compact) is not bool:
+            raise StateGraphError("compact must be a boolean")
+        status_set = None
+        if statuses is not None:
+            if not isinstance(statuses, list) or not statuses:
+                raise StateGraphError("statuses must be a non-empty list")
+            bad = [s for s in statuses if not isinstance(s, str) or s not in VALID_NODE_STATUSES]
+            if bad:
+                raise StateGraphError(f"invalid statuses: {bad}")
+            status_set = set(statuses)
+        if domain is not None:
+            domain = text(domain, "domain", 128)
+        if facet is not None:
+            if not isinstance(facet, str) or facet not in VALID_NODE_FACETS:
+                raise StateGraphError(f"invalid facet: {facet!r}")
+        if after:
+            key(after, "after")
+        if limit is not None:
+            integer(limit, "limit", 1, 500)
+        integer(recent_closed_limit, "recent_closed_limit", 0, 50)
+
+        raw = self._load_overview_raw(project_id)
+        filtered = (
+            (not include_closed) or (status_set is not None) or (domain is not None)
+            or (facet is not None) or compact or bool(after) or (limit is not None)
+            or (recent_closed_limit > 0)
+        )
+        if not filtered:
+            return raw
+
+        all_nodes = raw["nodes"]
+        matched = [
+            n for n in all_nodes
+            if (status_set is not None and n["status"] in status_set
+                or status_set is None and (include_closed or n["status"] not in CLOSED_STATUSES))
+            and (domain is None or n["domain"] == domain)
+            and (facet is None or n.get("facet") == facet)
+        ]
+        nodes_matched = len(matched)
+        if after or limit is not None:
+            matched.sort(key=lambda n: n["node_key"])
+            if after:
+                matched = [n for n in matched if n["node_key"] > after]
+            if limit is not None:
+                truncated = len(matched) > limit
+                page = matched[:limit]
+                next_after = page[-1]["node_key"] if truncated and page else None
+            else:
+                truncated = False
+                page = matched
+                next_after = None
+        else:
+            page = matched
+            truncated = False
+            next_after = None
+
+        issue_work = raw["issue_work"]
+        if compact:
+            page = [_compact_node_entry(n) for n in page]
+            issue_work = [_compact_node_entry(w) for w in issue_work]
+
+        out = {
+            **raw,
+            "nodes": page,
+            "issue_work": issue_work,
+            "nodes_total": len(all_nodes),
+            "nodes_matched": nodes_matched,
+            "nodes_omitted": len(all_nodes) - len(page),
+            "next_after": next_after,
+            "truncated": truncated,
+        }
+        if recent_closed_limit > 0:
+            out["recently_closed_nodes"] = self._recent_closed(all_nodes, recent_closed_limit, domain=domain, facet=facet)
+        return out
+
+    def summary(self, project_id, domain=None, facet=None, open_after="", limit=50, recent_closed_limit=10):
+        """Bounded, compact summary safe for large State DAG projects over MCP."""
+        if domain is not None:
+            domain = text(domain, "domain", 128)
+        if facet is not None:
+            if not isinstance(facet, str) or facet not in VALID_NODE_FACETS:
+                raise StateGraphError(f"invalid facet: {facet!r}")
+        if open_after:
+            key(open_after, "open_after")
+        integer(limit, "limit", 1, 200)
+        integer(recent_closed_limit, "recent_closed_limit", 0, 50)
+
+        raw = self._load_overview_raw(project_id)
+        all_nodes = raw["nodes"]
+        open_all = [
+            n for n in all_nodes
+            if n["status"] not in CLOSED_STATUSES
+            and (domain is None or n["domain"] == domain)
+            and (facet is None or n.get("facet") == facet)
+        ]
+        open_all.sort(key=lambda n: n["node_key"])
+        open_total = len(open_all)
+        open_window = [n for n in open_all if n["node_key"] > open_after] if open_after else open_all
+        open_truncated = len(open_window) > limit
+        open_page = [_compact_node_entry(n) for n in open_window[:limit]]
+        open_next_after = open_page[-1]["node_key"] if open_truncated and open_page else None
+
+        open_issue_work = raw["issue_work"]
+        issue_work_truncated = len(open_issue_work) > SUMMARY_ISSUE_WORK_LIMIT
+        issue_work_page = [_compact_node_entry(w) for w in open_issue_work[:SUMMARY_ISSUE_WORK_LIMIT]]
+
+        return {
+            "project": raw["project"],
+            "source": raw["source"],
+            "policy": raw["policy"],
+            "counts": raw["counts"],
+            "readiness_counts": raw["readiness_counts"],
+            "ready_action_counts": raw["ready_action_counts"],
+            "issue_counts": raw["issue_counts"],
+            "issue_work_counts": raw["issue_work_counts"],
+            "self_reviewed_receipts": raw["self_reviewed_receipts"],
+            "nodes_total": len(all_nodes),
+            "domains": _domain_counts(all_nodes),
+            "open_nodes": open_page,
+            "open_nodes_total": open_total,
+            "open_next_after": open_next_after,
+            "open_truncated": open_truncated,
+            "issue_work": issue_work_page,
+            "issue_work_total": len(open_issue_work),
+            "issue_work_truncated": issue_work_truncated,
+            "recently_closed_nodes": self._recent_closed(all_nodes, recent_closed_limit, domain=domain, facet=facet),
+            "event_seq": raw["event_seq"],
+            "observed_at": raw["observed_at"],
+            "run_state_mode": raw["run_state_mode"],
+        }
 
     def project_attempts(self, project_id, after=0, limit=30):
         integer(after, "after", 0, 2**63-1)

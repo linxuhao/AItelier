@@ -1,12 +1,87 @@
 """MCP adapters for the same typed State DAG commands used by REST/driver."""
 import inspect
+import json
+import os
 import anyio
 
 from core.state_driver_guide import (STATE_DRIVER_GUIDE, STATE_DRIVER_GUIDE_INDEX,
                                      guide_index_addresses)
 from core.state_commands import READ_REQUESTS, describe, execute
-from core.state_graph import StateGraphError, StateWriteBusy
+from core.state_graph import CLOSED_STATUSES, StateGraphError, StateWriteBusy
 from core.state_service import StateService
+
+DEFAULT_MCP_MAX_RESPONSE_BYTES = 128 * 1024  # 128 KiB
+MCP_MAX_RESPONSE_BYTES_ENV = "AITELIER_MCP_MAX_RESPONSE_BYTES"
+
+
+def mcp_max_response_bytes() -> int:
+    """Per-call MCP response byte ceiling (0 disables the cap)."""
+    raw = os.getenv(MCP_MAX_RESPONSE_BYTES_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MCP_MAX_RESPONSE_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MCP_MAX_RESPONSE_BYTES
+    return value if value >= 0 else DEFAULT_MCP_MAX_RESPONSE_BYTES
+
+
+def _oversized_read_hint(action: str, arguments: dict, result) -> str:
+    pid = arguments.get("project_id") if isinstance(arguments, dict) else None
+    pid_part = f"'project_id': {pid!r}" if isinstance(pid, str) and pid else "'project_id': '<project_id>'"
+    if action == "project_overview":
+        stats = ""
+        if isinstance(result, dict):
+            counts = result.get("counts") if isinstance(result.get("counts"), dict) else {}
+            total = sum(v for v in counts.values() if isinstance(v, int))
+            closed = sum(counts.get(s, 0) for s in CLOSED_STATUSES if isinstance(counts.get(s, 0), int))
+            non_closed = total - closed
+            if total:
+                stats = f" Project has {total} DAG nodes ({closed} closed, {non_closed} non-closed)."
+        return (
+            f"{stats} Use state_graph_read(action='project_summary', arguments={{{pid_part}}}) for a bounded overview, "
+            f"or state_graph_read(action='project_overview', arguments={{{pid_part}, 'include_closed': false, "
+            "'compact': true, 'limit': 50}) (optionally filter by 'domain'/'facet', or use 'frontier', "
+            "'search_nodes', 'design_catalog')."
+        )
+    if action == "get_graph":
+        stats = ""
+        if isinstance(result, dict) and isinstance(result.get("nodes"), list):
+            stats = f" Graph has {len(result['nodes'])} DAG nodes."
+        return (
+            f"{stats} Use state_graph_read(action='project_summary', arguments={{{pid_part}}}), "
+            "'frontier', 'search_nodes', or 'get_node' for individual nodes."
+        )
+    if action == "export_design_markdown":
+        return (
+            f" Use 'design_catalog', 'search_design_items', 'get_design_baseline', "
+            f"and 'get_design_revision' to read specific design items instead of exporting the full baseline."
+        )
+    if action == "project_summary":
+        return (
+            f" Narrow with 'domain', 'facet', or a smaller 'limit' (e.g. limit=20) and page with 'open_after'."
+        )
+    return (
+        " Narrow the query with a smaller 'limit', cursor ('after'/'open_after'), or filters "
+        f"(or raise {MCP_MAX_RESPONSE_BYTES_ENV})."
+    )
+
+
+def _enforce_mcp_response_limit(action: str, arguments: dict, payload: dict) -> None:
+    """Refuse oversized MCP read payloads with actionable narrowing hints instead of overflowing the host."""
+    limit = mcp_max_response_bytes()
+    if limit <= 0:
+        return
+    encoded_bytes = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+    if encoded_bytes <= limit:
+        return
+    from mcp.server.fastmcp.exceptions import ToolError as MCPToolError
+    hint = _oversized_read_hint(action, arguments, payload.get("result"))
+    raise MCPToolError(
+        f"response_too_large: state_graph_read(action={action!r}) returned {encoded_bytes} bytes "
+        f"({encoded_bytes / 1024:.1f} KiB), exceeding the MCP response limit of {limit} bytes "
+        f"({limit / 1024:.1f} KiB).{hint}"
+    )
 
 
 class StateWriteBusyRefusal(Exception):
@@ -80,7 +155,10 @@ STATE_GRAPH_READ_DESCRIPTION = (
     "hides. search_driver_note_entries matches entry assertions and bodies (Unicode case-insensitive "
     "literal) with bounded redacted excerpts and a next_after cursor. search_driver_note_history "
     "returns bounded redacted excerpts of retired section text in revision order. Design queries "
-    "return candidates/review hints, not semantic proof. Use cursor-based waits for updates. Exact "
+    "return candidates/review hints, not semantic proof. Use cursor-based waits for updates. "
+    "For large projects, prefer project_summary, project_overview(include_closed=false, compact=true, limit=50), "
+    "frontier, search_nodes, or design_catalog rather than full project_overview/get_graph; MCP read responses "
+    "exceeding AITELIER_MCP_MAX_RESPONSE_BYTES (default 128 KiB) are refused with narrowing hints. Exact "
     "arguments: state_graph_help. On the REST transport the table core.state_commands.PUBLIC_READS "
     "decides which of these an anonymous visitor may read.")
 
@@ -190,7 +268,9 @@ def register_state_tools(tool, mcp, service_factory=None):
             result = await anyio.to_thread.run_sync(invoke, action, arguments, False)
             if inspect.isawaitable(result):
                 result = await result
-            return {"result": result}
+            payload = {"result": result}
+            _enforce_mcp_response_limit(action, arguments, payload)
+            return payload
         except StateWriteBusyRefusal as refusal:
             # A READ can be refused for a busy write lock: `wait_for_state_change`
             # records the driver's presence row before it waits. `invoke` raises

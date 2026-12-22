@@ -46,11 +46,13 @@ const prefixOf = (server, connId) => `mcp__${server}__${connId}__`;
 
 /** The codes of the errors the steward gateway writes itself (api/steward_gateway.py `_error`:
  *  its refusals, and an upstream that timed out, was unreachable or answered a JSON-RPC error,
- *  of which only the number is kept). The MCP client passes such an error on as its message,
- *  `<code>: <text>`, exactly as it passes an upstream's isError text - so the gateway starts every
- *  upstream isError result with its own line (UPSTREAM_ERROR_LINE there), and no upstream can
- *  write a message that starts with one of these codes. */
-const GATEWAY_ERROR = /^(?:tool_not_allowed|connection_unavailable|not_visible_in_this_turn|argument_blocked|daily_cap_reached|confirmation_required|invalid_arguments|upstream_timeout|upstream_unavailable(?::[A-Za-z_]\w*)?|upstream_error(?::-?\d+)?|unresolvable_host|reserved_endpoint|invalid_url): /;
+ *  of which only the number is kept). The MCP client passes such an error on as its message:
+ *  DSH 0.3.0 wraps a JSON-RPC error as `MCP tool "<name>" failed: JSON-RPC error -32000:
+ *  <code>: <text>` (earlier clients passed `<code>: <text>` alone), while it passes an
+ *  upstream's isError text as that text - so the gateway starts every upstream isError result
+ *  with its own line (UPSTREAM_ERROR_LINE there), and no upstream can write a message that
+ *  starts with the wrapper and one of these codes. The anchor stays at the start. */
+const GATEWAY_ERROR = /^(?:MCP tool "[^"]+" failed: JSON-RPC error -32000: )?(?:tool_not_allowed|connection_unavailable|not_visible_in_this_turn|argument_blocked|daily_cap_reached|confirmation_required|invalid_arguments|upstream_timeout|upstream_unavailable(?::[A-Za-z_]\w*)?|upstream_error(?::-?\d+)?|unresolvable_host|reserved_endpoint|invalid_url): /;
 
 /** Whether a connection tool's result is an error the gateway wrote (design-steward 7.8.8): nothing
  *  from outside reached the conversation, so it does not mark the turn. */

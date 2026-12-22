@@ -132,6 +132,36 @@ describe('the steward card', () => {
     expect(api.listStewardProposals).toHaveBeenCalledWith('open', 100);
   });
 
+  it('shows the steward\'s live driver state badge on the pinned card before any click', async () => {
+    const view = render(StateProjects);
+    // The table above has the steward 'waiting': Ready. No click has opened the pane.
+    const ready = await waitFor(() => {
+      const el = view.container.querySelector('[data-steward-card] .steward-state .driver-state') as HTMLElement;
+      expect(el?.getAttribute('data-phase')).toBe('ready');
+      return el;
+    });
+    expect(ready.textContent).toBe('Ready');
+    expect(ready.querySelector('.driver-state-mark')?.getAttribute('aria-hidden')).toBe('true');
+    expect(view.container.querySelector('[data-steward-card]')?.getAttribute('aria-pressed')).toBe('false');
+    expect(view.container.querySelector('[role="complementary"]')).toBeNull();
+    cleanup();
+    // A running steward is Busy, in the same place on the card.
+    api.driverStatus.mockImplementation(async () => ({
+      ...table(),
+      projects: {...table().projects, 'aitelier-home': activity('running', 'steward')},
+    }));
+    const again = render(StateProjects);
+    const busy = await waitFor(() => {
+      const el = again.container.querySelector('[data-steward-card] .steward-state .driver-state') as HTMLElement;
+      expect(el?.getAttribute('data-phase')).toBe('busy');
+      return el;
+    });
+    expect(busy.textContent).toBe('Busy');
+    expect(busy.querySelector('.driver-state-mark')?.getAttribute('aria-hidden')).toBe('true');
+    expect(again.container.querySelector('[data-steward-card]')?.getAttribute('aria-pressed')).toBe('false');
+    expect(again.container.querySelector('[role="complementary"]')).toBeNull();
+  });
+
   it('keeps aitelier-home out of the ordinary cards and the project picker', async () => {
     const view = render(StateProjects);
     await view.findByRole('heading', {name: 'alpha'});

@@ -7,13 +7,13 @@ inbox routing and enforced claims are later phases.
 
 ## Status
 
-Enabled in production on 2026-10-09 (`AITELIER_DRIVER_IDENTITY=on`). Registered:
-`owner-cli` (legacy admin token, is_admin), `public` (Cloudflare external token),
-`grok` (Grok Bot), `codex` (Codex on the owner's MacBook Air; reaches the server over SSH).
+Off by default; see "Enabling" below. Once on, the server seeds two drivers:
+`owner-cli` (legacy admin token, is_admin) and `public` (Cloudflare external token).
+Every other driver registers itself as below.
 
 ## New driver? Start here (self-service)
 
-On linxuhaserver, as the shared `linxuhao` account, from `~/AItelier`:
+On the server, as the account that runs AItelier, from its checkout:
 
 1. Pick a stable id (`[a-z0-9][a-z0-9_.-]*`, not `owner-cli`/`public`).
 2. If `~/.aitelier-drivers/<id>.token` does not exist, run once:
@@ -121,14 +121,14 @@ re-derived from the env admin token at startup.
 
 ## Token files (LAN, same Linux account)
 
-All LAN drivers run as `linxuhao` on linxuhaserver (D11) and reach the server
-by SSH to linxuhaserver and `http://127.0.0.1:4444` (Q4; no `tailscale serve`).
+All LAN drivers run as one account on the server (D11) and reach it at
+`http://127.0.0.1:4444`, from another machine by SSH (Q4).
 Isolation between drivers is therefore **cooperative**: any process of that
 user can read every file of that user. Two supported ways in, both ending at
 the loopback-only port (nothing is re-bound or exposed):
 
-    ssh -N -L 4444:127.0.0.1:4444 linxuhao@linxuhaserver   # tunnel, then http://127.0.0.1:4444
-    ssh linxuhao@linxuhaserver 'python3 ~/AItelier/scripts/mcp_call.py ...'   # remote exec
+    ssh -N -L 4444:127.0.0.1:4444 <user>@<server>   # tunnel, then http://127.0.0.1:4444
+    ssh <user>@<server> 'python3 ~/AItelier/scripts/mcp_call.py ...'   # remote exec
 
 Never put a token on an ssh command line or in a log; the client reads it
 from the token file on the server. The convention that keeps it honest:

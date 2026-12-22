@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import sys
 import urllib.error
 import urllib.request
@@ -170,10 +171,11 @@ def set_membership(driver_id: str, project_id: str, *, status: str = "member",
 
 
 def self_register(driver_id: str, display_name: str, *, rotate: bool = False,
-                  host_label: str = "linxuhaserver", home: Path | None = None,
+                  host_label: str | None = None, home: Path | None = None,
                   owner_headers=None, call=None) -> dict:
     """Give the calling driver its own token file; see the module docstring."""
     call = call or _call
+    host_label = host_label or socket.gethostname()
     if driver_id in RESERVED_IDS:
         raise SelfRegisterRefused(f"'{driver_id}' is reserved and cannot be self-registered")
     path = token_file_for(driver_id, home)
@@ -214,14 +216,16 @@ def main(argv=None) -> int:
     reg = sub.add_parser("register")
     reg.add_argument("driver_id")
     reg.add_argument("--display-name", required=True)
-    reg.add_argument("--host-label", default="linxuhaserver")
+    reg.add_argument("--host-label", default=socket.gethostname(),
+                     help="the machine the driver runs on (default: this one)")
     reg.add_argument("--admin", action="store_true")
     rot = sub.add_parser("rotate")
     rot.add_argument("driver_id")
     selfreg = sub.add_parser("self-register")
     selfreg.add_argument("driver_id")
     selfreg.add_argument("--display-name", default=None)
-    selfreg.add_argument("--host-label", default="linxuhaserver")
+    selfreg.add_argument("--host-label", default=socket.gethostname(),
+                         help="the machine the driver runs on (default: this one)")
     selfreg.add_argument("--rotate", action="store_true")
     mem = sub.add_parser("member")
     mem.add_argument("driver_id")

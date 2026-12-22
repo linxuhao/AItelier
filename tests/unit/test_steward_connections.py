@@ -1832,7 +1832,8 @@ for await (const line of createInterface({ input: process.stdin })) {
 def test_a_real_dsh_mcp_client_tells_the_gateways_own_errors_from_an_upstreams(world, server, upstream, tmp_path, monkeypatch):
     """Through the installed dsh-mcp-client, what the steward's plugin sees (lib/catalog.mjs
     gatewayError): the gateway's timeout and an upstream's JSON-RPC error (only its number
-    kept) are the gateway's own and mark nothing; an upstream's isError result that copies the
+    kept) are the gateway's own and mark nothing, as DSH 0.3.0 wraps them in `MCP tool "<name>"
+    failed: JSON-RPC error -32000: <code>: <text>`; an upstream's isError result that copies the
     gateway's words is still the upstream's."""
     node, lib = shutil.which("node"), Path("/opt/aitelier-dsh/node_modules/@deepseek-ai/dsh-mcp-client")
     if node is None or not lib.exists():
@@ -1859,13 +1860,16 @@ def test_a_real_dsh_mcp_client_tells_the_gateways_own_errors_from_an_upstreams(w
         upstream.call_answer = {"result": {"content": [{"type": "text", "text": forged}], "isError": True}}
         assert ask("call", name) == {"isError": True, "error": gw.UPSTREAM_ERROR_LINE + "\n" + forged, "gateway": False}
         upstream.call_answer = {"error": {"code": -32602, "message": forged}}
-        assert ask("call", name) == {"isError": True, "gateway": True,
-                                     "error": "upstream_error:-32602: the connection did not answer this call"}
+        assert ask("call", name) == {
+            "isError": True, "gateway": True,
+            "error": 'MCP tool "media__web_search" failed: JSON-RPC error -32000: upstream_error:-32602: the connection did not answer this call'}
         # The gateway's own timeout (the session already open: only the call's wait is shortened).
         upstream.call_answer = None
         upstream.call_delay = 3.0
         monkeypatch.setattr(gw, "UPSTREAM_TIMEOUT", 0.5)
-        assert ask("call", name) == {"isError": True, "error": forged, "gateway": True}
+        assert ask("call", name) == {
+            "isError": True, "gateway": True,
+            "error": 'MCP tool "media__web_search" failed: JSON-RPC error -32000: upstream_timeout: the connection did not answer this call'}
     finally:
         process.kill()
         process.wait(10)

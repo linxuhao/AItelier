@@ -75,6 +75,8 @@ test('one session receives for a driver; only the human may take over, and the o
   // A receiver that is not running any more, or is closed, holds nothing.
   assert.equal(refuseListen(b, 'model', false, a, 1000 + ALIVE_MS), undefined)
   assert.equal(refuseListen(b, 'model', false, pause(a, 'model', '', 1500), 2000), undefined)
+  // One that now receives for another driver does not hold this one's right.
+  assert.equal(refuseListen(b, 'model', false, listen(bind(a, binding('aaaaaaaa-1', 'd2'), 1500), 'human', '', 1600), 2000), undefined)
 })
 
 test('letters: unread ones to the driver, never its own', () => {

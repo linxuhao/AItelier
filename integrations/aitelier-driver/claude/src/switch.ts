@@ -99,7 +99,8 @@ export const REFUSED_MANUAL = '用户已手动关闭，只能由用户用 `/driv
  */
 export function refuseListen(s: Session, actor: Actor, isTake: boolean, holder: Session | undefined, now: number): string | undefined {
   if (s.mode === 'manual' && actor !== 'human') return REFUSED_MANUAL
-  if (!holder || holder.session === s.session || !isAlive(holder, now)) return undefined
+  // The holder may have been bound to another driver since: it receives for that one, and this right is free.
+  if (!holder || holder.session === s.session || holder.driver !== s.driver || !isAlive(holder, now)) return undefined
   if (isTake && actor === 'human') return undefined
   return `会话 ${short(holder.session)}（${holder.cwd}）正在为 ${s.driver} 收信，同一个 driver 只能有一个会话收信。用户可以用 \`/driver listen --take\` 接手`
 }

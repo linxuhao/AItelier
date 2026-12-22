@@ -41,8 +41,8 @@ async function query($: EngineInterface, driver: string, action: string, body: o
   return send($, driver, `/api/state/query/${action}`, body, timeoutMs)
 }
 
-async function projectMail($: EngineInterface, driver: string, body: object): Promise<any> {
-  const answer = await query($, driver, 'list_director_messages', body)
+async function projectMail($: EngineInterface, driver: string, body: object, timeoutMs?: number): Promise<any> {
+  const answer = await query($, driver, 'list_director_messages', body, timeoutMs)
   if (!answer.result) throw new BackendError(200, '公共信箱读不到')
   return answer.result
 }
@@ -107,9 +107,12 @@ export async function claimsOf($: EngineInterface, s: Session): Promise<Read<Cla
   return read(query($, s.driver, 'list_claims', { project_id: s.project, driver_id: s.driver, statuses: ['live'], limit: 100 }).then(a => a.claims as Claim[]))
 }
 
+/** The human's words wait for this one, so a slow backend may not hold them for long. */
+const UNREAD_MS = 4000
+
 async function countUnread($: EngineInterface, s: Session, from: Cursor): Promise<number> {
-  const own = await query($, s.driver, 'list_driver_messages', { after: from.inbox, limit: 1, statuses: ['unread'] })
-  const mail = s.letters ? await projectMail($, s.driver, { project_id: s.letters, after: from.letters, limit: 1, statuses: ['unread'] }) : { matched_total: 0 }
+  const own = await query($, s.driver, 'list_driver_messages', { after: from.inbox, limit: 1, statuses: ['unread'] }, UNREAD_MS)
+  const mail = s.letters ? await projectMail($, s.driver, { project_id: s.letters, after: from.letters, limit: 1, statuses: ['unread'] }, UNREAD_MS) : { matched_total: 0 }
   return own.matched_total + mail.matched_total
 }
 

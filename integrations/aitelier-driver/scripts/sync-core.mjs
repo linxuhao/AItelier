@@ -4,12 +4,13 @@
 //   node scripts/sync-core.mjs           write the copies
 //   node scripts/sync-core.mjs --check   exit 1 if any copy differs from core/
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 const ROOT = new URL('..', import.meta.url).pathname
 const CORE = 'core'
 /** Each plugin's vendored copy of core/, relative to the repository root. */
 const TARGETS = ['claude/src']
+const SKILL_TARGETS = ['codex', 'dsh', 'antigravity']
 const header = (name) =>
   `// GENERATED from ${CORE}/${name} by scripts/sync-core.mjs. Do not edit: edit ${CORE}/${name} and run npm run sync.\n`
 
@@ -21,6 +22,17 @@ const expected = new Map(sources.map((n) => [n, header(n) + readFileSync(join(RO
 
 const check = process.argv.includes('--check')
 const problems = []
+/** The skill every harness gets: written for Claude Code's folder, copied as it stands. */
+const SKILL = 'skills/release-check/SKILL.md'
+for (const harness of SKILL_TARGETS) {
+  const [from, to] = [join(ROOT, 'claude', SKILL), join(ROOT, harness, SKILL)]
+  if (existsSync(to) && readFileSync(to, 'utf8') === readFileSync(from, 'utf8')) continue
+  if (check) problems.push(`${harness}/${SKILL}: not the one in claude/`)
+  else {
+    mkdirSync(dirname(to), { recursive: true })
+    writeFileSync(to, readFileSync(from, 'utf8'))
+  }
+}
 for (const target of TARGETS) {
   const dir = join(ROOT, target)
   if (!check) mkdirSync(dir, { recursive: true })

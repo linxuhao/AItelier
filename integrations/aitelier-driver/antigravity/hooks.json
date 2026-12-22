@@ -1,0 +1,11 @@
+{
+  "aitelier-driver": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./dist/hook.mjs",
+        "timeout": 60
+      }
+    ]
+  }
+}

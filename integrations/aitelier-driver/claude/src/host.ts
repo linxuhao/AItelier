@@ -27,6 +27,8 @@ export interface Harness {
   io: Host
   /** Brings a wake into the session as a turn of its own; throws if it did not enter. */
   deliver(text: string): Promise<void>
+  /** Whether a wake would start now, and not wait behind other work. */
+  isIdle(): Promise<boolean>
   /** Whether the wait loop runs in this process. Elsewhere, a process of the session's own finds the open switch and runs it. */
   isLoopHere: boolean
   /** Draws the state, where there is a place for it. */

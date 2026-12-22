@@ -22,8 +22,10 @@ names.connect = (url, driver) => [
   'EOF',
 ].join('\n')
 
-// Module state: a reload starts it over. The engine takes each load for idle, and raises `session.state` again if it is not.
+// Module state: a reload starts it over.
 const live = new Live()
+/** The engine takes each load for idle, and raises `session.state` again if it is not. */
+let isIdle = true
 /** The session that was offered the tools. */
 let toolsFor = ''
 
@@ -40,6 +42,7 @@ const harness = ($: $): Harness => ({
     http: { fetch: (url, init) => $.http.fetch(url, init) },
     session: { id: () => $.session.id(), cwd: () => $.session.cwd() },
   },
+  isIdle: async () => isIdle,
   isLoopHere: true,
   async deliver(text) {
     const entered = await $.prompt.submit({ text })
@@ -104,7 +107,7 @@ export const register: Register = (on, options) => {
   })
 
   on('session.state', async ($, e, next) => {
-    live.isIdle = e.status === 'idle'
+    isIdle = e.status === 'idle'
     return next(e)
   })
 

@@ -19,7 +19,6 @@ export const REASON = { type: 'object', properties: { reason: { type: 'string', 
 
 /** What a process remembers of the sessions in it. A restart loses it, and nothing here has to outlive one. */
 export class Live {
-  isIdle = true
   /** The sessions whose loop runs here: one that a process left goes on until its wait ends. */
   loops = new Set<string>()
   /** The last line about letters that came while closed: the same one is not said twice. */
@@ -87,7 +86,7 @@ export class Driver {
         const s = await mine()
         if (!s) break
         held ??= { news: [], since: 0, cursor: s.cursor }
-        if (isDue(held, this.live.isIdle, await this.io.clock.now())) {
+        if (isDue(held, await this.h.isIdle(), await this.io.clock.now())) {
           // Where a wake passes no hook for prompts, a due brief goes with it here.
           const due = (await this.h.briefed.get()) === session ? [] : [await this.brief(s)]
           await this.h.deliver([...due, wakeText(held.news, s.driver, s.project)].join('\n\n')).catch(async () => {
@@ -102,7 +101,7 @@ export class Driver {
           continue
         }
         // Closed or taken over while this waits: the next look ends the loop, and what came stays unread in State.
-        const got = await waitForNews(this.io, s, held.cursor, waitSeconds(held, this.live.isIdle, await this.io.clock.now()))
+        const got = await waitForNews(this.io, s, held.cursor, waitSeconds(held, await this.h.isIdle(), await this.io.clock.now()))
         const news = got.news.filter(n => {
           // A lease is reported expired, and later reclaimable: one wake is enough.
           if (n.kind !== 'lease') return true
@@ -146,7 +145,7 @@ export class Driver {
     if (refusal) return { text: refusal, isRefused: true }
     // The right first, then the switch: the session that had it closes itself when it sees the change.
     await editControl(this.io, c => ({ ...c, listener: { ...c.listener, [s.driver]: s.session } }))
-    await editSession(this.io, s.session, old => old && listen(old, actor, reason, now))
+    await editSession(this.io, s.session, old => old && { ...listen(old, actor, reason, now), ...(this.h.isLoopHere ? {} : { loop: '' }) })
     this.startLoop(s.session)
     this.live.told = ''
     this.live.trouble = ''
@@ -178,7 +177,19 @@ export class Driver {
     const s = await this.current()
     if (!isBound(s)) return
     await this.h.offerTools(s.session)
-    if (s.mode === 'on') this.startLoop(s.session)
+    if (s.mode !== 'on') return
+    // The loop that is still named there belongs to a process that ended.
+    if (!this.h.isLoopHere) await editSession(this.io, s.session, old => old && { ...old, loop: '' })
+    this.startLoop(s.session)
+  }
+
+  /**
+   * For the process that runs the loops of sessions opened elsewhere: starts this one's, unless another
+   * process already runs it.
+   */
+  async adopt(): Promise<void> {
+    const s = await this.current()
+    if (s?.mode === 'on' && !(s.loop && isAlive(s, await this.io.clock.now()))) this.startLoop(s.session)
   }
 
   /** The conversation that comes may not hold the brief. A reload raises neither event that calls this: it brings none. */

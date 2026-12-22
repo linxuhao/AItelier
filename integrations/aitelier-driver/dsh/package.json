@@ -1,0 +1,37 @@
+{
+  "name": "aitelier-driver-dsh",
+  "version": "0.2.0",
+  "description": "Makes a DSH session that a human leads a steady AItelier driver: identity, state after a compaction, a letter switch and the release check.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/linxuhao/AItelier.git",
+    "directory": "integrations/aitelier-driver/dsh"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "aitelier"
+  ],
+  "type": "module",
+  "main": "./dist/index.mjs",
+  "exports": {
+    ".": "./dist/index.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/index.mjs",
+    "cordis.patch.yml",
+    "skills"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

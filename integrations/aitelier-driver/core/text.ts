@@ -36,6 +36,8 @@ export function modeText(s: Session): string {
 }
 
 const unreadLine = (unread: Read<number>): string => (unread.ok ? `Unread since the binding: ${unread.value}` : failed('Unread letters', unread.why))
+/** What the loop has fetched and not yet given to the model; nothing once the loop has stopped. */
+const heldNow = (s: Session, now: number): number => (s.mode === 'on' && isAlive(s, now) ? s.held ?? 0 : 0)
 const wakesToday = (s: Session, day: string): number => (s.wakes.day === day ? s.wakes.count : 0)
 
 export type Restored = { claims: Read<Claim[]>; unread: Read<number>; index: Read<NoteIndex>; guidance: Read<string> }
@@ -60,11 +62,12 @@ export function briefText(s: Session, r: Restored): string {
   ].join('\n')
 }
 
-export function statusText(s: Session, day: string, unread: Read<number>, claims: Read<Claim[]>, trouble: string): string {
+export function statusText(s: Session, now: number, unread: Read<number>, claims: Read<Claim[]>, trouble: string): string {
   return [
     `driver ${s.driver} · project ${s.project}${s.letters ? ` · mailbox of ${s.letters}` : ''} · session ${short(s.session)} · ${s.backend}`,
     `Letters: ${modeText(s)}${trouble ? ` · ${trouble}` : ''}`,
-    `Wakes today: ${wakesToday(s, day)}`,
+    ...(heldNow(s, now) ? [`Received and held: ${heldNow(s, now)}. They wake this session once it is idle, without those dealt with by then.`] : []),
+    `Wakes today: ${wakesToday(s, dayOf(now))}`,
     unreadLine(unread),
     ...claimLines(claims),
   ].join('\n')
@@ -90,10 +93,11 @@ export function listText(sessions: readonly Session[], self: string, now: number
 /** What the band above the prompt draws. */
 export type View = { line: string; isOn: boolean }
 
-export function toView(s: Session, day: string, trouble: string): View {
-  const mode = s.mode === 'on' ? 'receiving' : s.mode === 'manual' ? 'letters closed by hand' : 'letters off'
+export function toView(s: Session, now: number, trouble: string): View {
+  const held = heldNow(s, now)
+  const mode = s.mode === 'on' ? `receiving${held ? `, ${held} held until idle` : ''}` : s.mode === 'manual' ? 'letters closed by hand' : 'letters off'
   return {
-    line: ['driver ' + s.driver, s.project, trouble ? `${mode}, ${trouble}` : mode, `wakes today: ${wakesToday(s, day)}`].join(' · '),
+    line: ['driver ' + s.driver, s.project, trouble ? `${mode}, ${trouble}` : mode, `wakes today: ${wakesToday(s, dayOf(now))}`].join(' · '),
     isOn: s.mode === 'on',
   }
 }

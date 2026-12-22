@@ -86,8 +86,8 @@ writeFileSync(join(home, '.config/aitelier-driver/backend_url'), `${backend.url}
 writeFileSync(join(home, 'fixture.mjs'), FIXTURE)
 // One wake gathers a minute of news; three seconds do for a test.
 const built = readFileSync(join(PLUGIN, 'dist/index.mjs'), 'utf8')
-assert.match(built, /GATHER_MS = 6e4/)
-writeFileSync(join(home, 'plugin/dist/index.mjs'), built.replace('GATHER_MS = 6e4', 'GATHER_MS = 3e3'))
+assert.match(built, /QUIET_MS = 1e4/)
+writeFileSync(join(home, 'plugin/dist/index.mjs'), built.replace('QUIET_MS = 1e4', 'QUIET_MS = 3e3'))
 mkdirSync(join(home, 'plugin/skills/release-check'), { recursive: true })
 writeFileSync(join(home, 'plugin/skills/release-check/SKILL.md'), readFileSync(join(PLUGIN, 'skills/release-check/SKILL.md')))
 writeFileSync(join(profile, 'package.json'), JSON.stringify({ private: true, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } } }))

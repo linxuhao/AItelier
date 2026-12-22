@@ -74,6 +74,7 @@ export class Driver {
     let held: Held | undefined
     let failures = 0
     let isNamed = false
+    let shown = 0
     const seenLeases = new Set<string>()
     /**
      * The session while this loop still acts for it. The first look puts the loop's name in the file,
@@ -83,16 +84,19 @@ export class Driver {
       if ((await this.io.session.id()) !== session) return undefined
       const now = await this.io.clock.now()
       const quiet = held && !held.news.length ? { cursor: held.cursor } : {}
-      const s = await editSession(this.io, session, old => (old?.mode === 'on' && (!isNamed || old.loop === loop) ? { ...old, ...quiet, loop, aliveAt: now } : old))
+      const count = held?.news.length ?? 0
+      const s = await editSession(this.io, session, old => (old?.mode === 'on' && (!isNamed || old.loop === loop) ? { ...old, ...quiet, loop, aliveAt: now, held: count } : old))
       if (s?.mode !== 'on' || s.loop !== loop) return undefined
       isNamed = true
+      if (count !== shown) await this.publish(s)
+      shown = count
       return s
     }
     for (;;) {
       try {
         const s = await mine()
         if (!s) break
-        held ??= { news: [], since: 0, cursor: s.cursor }
+        held ??= { news: [], since: 0, last: 0, cursor: s.cursor }
         if (isDue(held, await this.h.isIdle(), await this.io.clock.now())) {
           held = { ...held, news: await stillNews(this.io, s, held.news) }
           // Another loop may have taken over, or the human closed, while that was asked.
@@ -107,7 +111,8 @@ export class Driver {
           const { cursor } = held
           const day = dayOf(await this.io.clock.now())
           held = undefined
-          await this.publish(await editSession(this.io, session, old => old && countWake(old, cursor, day)))
+          await this.publish(await editSession(this.io, session, old => old && { ...countWake(old, cursor, day), held: 0 }))
+          shown = 0
           continue
         }
         // Closed or taken over while this waits: the next look ends the loop, and what came stays unread in State.
@@ -118,8 +123,8 @@ export class Driver {
           const term = `${n.id}@${n.expiresAt}`
           return !seenLeases.has(term) && Boolean(seenLeases.add(term))
         })
-        const since = held.news.length ? held.since : await this.io.clock.now()
-        held = { news: [...held.news, ...news], since, cursor: got.cursor }
+        const now = await this.io.clock.now()
+        held = { news: [...held.news, ...news], since: held.news.length ? held.since : now, last: news.length ? now : held.last, cursor: got.cursor }
         failures = 0
         if (this.live.trouble) {
           this.live.trouble = ''
@@ -359,7 +364,7 @@ export class Driver {
         const s = await this.current()
         if (!isBound(s)) return { text: await this.guide() }
         const [unread, claims] = await Promise.all([unreadAfter(this.io, s, s.since), claimsOf(this.io, s)])
-        const status = statusText(s, dayOf(now), unread, claims, s.mode === 'on' ? this.live.trouble || (s.trouble ?? '') : '')
+        const status = statusText(s, now, unread, claims, s.mode === 'on' ? this.live.trouble || (s.trouble ?? '') : '')
         return { text: [movedText(s, address()), status].filter(Boolean).join('\n\n') }
       }
     }

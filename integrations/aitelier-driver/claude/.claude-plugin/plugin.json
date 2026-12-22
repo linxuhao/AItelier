@@ -2,6 +2,20 @@
   "name": "aitelier-driver",
   "version": "0.1.0",
   "description": "Lets a Claude Code session work as an AItelier driver: it knows who it is, picks up after a compaction, and is woken by its letters only while the switch is on.",
-  "author": { "name": "linxuhao", "url": "https://github.com/linxuhao" },
-  "types": "./types/index.d.ts"
+  "author": {
+    "name": "linxuhao",
+    "url": "https://github.com/linxuhao"
+  },
+  "homepage": "https://github.com/linxuhao/AItelier/tree/main/integrations/aitelier-driver",
+  "repository": "https://github.com/linxuhao/AItelier",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "backend_url": {
+      "type": "string",
+      "title": "AItelier backend",
+      "description": "Address of your AItelier backend: http on this machine only (an SSH tunnel counts), https anywhere. A bound session must be bound again after a change.",
+      "default": "http://127.0.0.1:4444"
+    }
+  }
 }

@@ -4,17 +4,18 @@ import { atom, read, update, type EngineInterface, type Register } from 'claude-
 import { parseCommand, USAGE } from '../src/command'
 import { backoffMs, isDue, waitSeconds, wakeText, type Held } from '../src/letters'
 import { bind, countWake, isAlive, isBound, listen, pause, refuseListen, short, unbind, type Actor, type Session } from '../src/switch'
+import { FIX, guideText, movedText, type Step } from '../src/setup'
 import { briefText, claimLines, closedLine, dayOf, listText, modeText, statusText, timeOf, toView, type View } from '../src/text'
-import { BackendError, claimsOf, heads, restore, tokenPath, unreadAfter, waitForNews, whoami } from './backend'
+import { address, BackendError, claimsOf, heads, identityState, restore, tokenIds, tokenPath, unreadAfter, useBackend, waitForNews, whoami } from './backend'
 import { allSessions, editControl, editSession, readControl, readSession } from './files'
 
 type $ = EngineInterface
 
 const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
-const UNBOUND = '这个会话没有绑定 driver。用户可以用 `/driver bind <driver> <project>` 绑定。'
+const UNBOUND = 'This session is not bound to a driver. The human can type `/driver` to see what is needed.'
 const BRIEFED = { plugin: 'aitelier-driver', key: 'briefed' } as const
 const viewAtom = atom({ plugin: 'aitelier-driver', key: 'view' } as const, null as View | null, { shape: 'view-1' })
-const REASON = { type: 'object', properties: { reason: { type: 'string', description: '为什么，一句话；会显示给用户' } }, required: ['reason'] }
+const REASON = { type: 'object', properties: { reason: { type: 'string', description: 'Why, in one sentence. The human sees it.' } }, required: ['reason'] }
 
 // Module state: a reload starts it over, and nothing here has to outlive one.
 const S = {
@@ -27,7 +28,8 @@ const S = {
 }
 
 async function publish($: $, s: Session | undefined) {
-  const view = isBound(s) ? toView(s, dayOf(await $.clock.now()), S.trouble) : null
+  const note = !isBound(s) ? '' : movedText(s, address()) ? 'the backend changed: bind again' : s.mode === 'on' ? S.trouble : ''
+  const view = isBound(s) ? toView(s, dayOf(await $.clock.now()), note) : null
   await update($, viewAtom, () => view)
 }
 
@@ -70,7 +72,7 @@ async function receive($: $, session: string, loop: string) {
         const entered = await $.prompt.submit({ text: [...due, wakeText(held.news, s.driver, s.project)].join('\n\n') })
         if (entered.drop !== undefined) {
           if (due.length) await $.state.set(BRIEFED, '')
-          throw new BackendError(0, '唤醒没有进入会话')
+          throw new BackendError(0, 'the wake did not enter the session')
         }
         // Only now: a crash before this line delivers again, and never loses a letter.
         const { cursor } = held
@@ -97,7 +99,7 @@ async function receive($: $, session: string, loop: string) {
     } catch (error) {
       failures += 1
       const ms = backoffMs(failures)
-      S.trouble = `${error instanceof BackendError ? error.message : '本地状态文件出错'}，${ms / 1000} 秒后重试`
+      S.trouble = `${error instanceof BackendError ? error.message : 'a local state file failed'}; next try in ${ms / 1000} s`
       await current($).catch(() => undefined)
       await $.clock.sleep(ms)
     }
@@ -110,8 +112,10 @@ async function receive($: $, session: string, loop: string) {
 async function open($: $, actor: Actor, isTake: boolean, reason: string): Promise<{ text: string; isRefused: boolean }> {
   const s = await current($)
   if (!isBound(s)) return { text: UNBOUND, isRefused: true }
+  const moved = movedText(s, address())
+  if (moved) return { text: moved, isRefused: true }
   const now = await $.clock.now()
-  if (isAlive(s, now)) return { text: '已经在收信。', isRefused: false }
+  if (isAlive(s, now)) return { text: 'Already receiving.', isRefused: false }
   const holderId = (await readControl($)).listener[s.driver]
   const holder = holderId && holderId !== s.session ? await readSession($, holderId) : undefined
   const refusal = refuseListen(s, actor, isTake, holder, now)
@@ -123,7 +127,7 @@ async function open($: $, actor: Actor, isTake: boolean, reason: string): Promis
   S.told = ''
   S.trouble = ''
   await current($)
-  return { text: `已打开收信：${s.driver} · ${s.project}。有新信会唤醒这个会话。`, isRefused: false }
+  return { text: `Receiving for ${s.driver} · ${s.project}. New letters wake this session.`, isRefused: false }
 }
 
 async function close($: $, actor: Actor, reason: string): Promise<string> {
@@ -134,7 +138,7 @@ async function close($: $, actor: Actor, reason: string): Promise<string> {
   await current($)
   const claims = await claimsOf($, closed)
   const hasClaims = !claims.ok || claims.value.length > 0
-  return [`收信：${modeText(closed)}。信留在 State 里，不会丢。`, ...(hasClaims ? [...claimLines(claims), '任务没有释放；租约到期后别人可以接管。'] : [])].join('\n')
+  return [`Letters: ${modeText(closed)}. They stay in State and are not lost.`, ...(hasClaims ? [...claimLines(claims), 'Nothing was released: once a lease has expired, others can take that task over.'] : [])].join('\n')
 }
 
 // ---- the brief ---------------------------------------------------------------------
@@ -158,32 +162,67 @@ async function registerTools($: $) {
   S.hasTools = true
   await $.tool.register({
     name: 'driver_listen', isDeferred: false, inputSchema: REASON,
-    description: '打开收信：给你这个 AItelier driver 的新信、你的任务到终态、你的租约过期会唤醒本会话。每次唤醒都花用户的额度，只在确实要等消息时打开。用户手动关闭之后你打不开。',
+    description: 'Start receiving: new letters to you as this AItelier driver, attempts of yours that others ended and your expired leases then wake this session. Each wake costs the user quota, so open it only when you really wait for something. After the human closed it by hand you cannot open it.',
   })
   await $.tool.register({
     name: 'driver_pause', isDeferred: false, inputSchema: REASON,
-    description: '暂停收信：不再被唤醒，信留在 State 里不会丢，需要时可以再打开。暂时不需要等消息时用它，以免浪费额度。',
+    description: 'Pause the letters: nothing wakes you, they stay in State and are not lost, and you can open them again. Use it when you do not need to wait for now, so as not to waste quota.',
   })
 }
 
 // ---- /driver -------------------------------------------------------------------------
 
-async function bindSession($: $, driver: string, project: string, letters: string): Promise<{ text: string; context?: string[] }> {
-  if (!(await $.fs.exists(await tokenPath($, driver)))) {
-    return { text: `没有 ${driver} 的 token（~/.aitelier-drivers/${driver}.token）。先在 AItelier 仓库里注册：\npython3 scripts/driver_token.py self-register ${driver} --display-name "<名字>"` }
+/** What an unbound session still needs, in the order in which it has to be put right. */
+async function guide($: $): Promise<string> {
+  const { url, why } = address()
+  const steps: Step[] = []
+  let ids: string[] = []
+  if (why) {
+    steps.push({ ok: false, text: why, fix: FIX.address })
+  } else {
+    const identity = await identityState($).catch(error => { if (error instanceof BackendError) return error; throw error })
+    const isError = identity instanceof BackendError
+    if (isError && identity.fix !== FIX.off) steps.push({ ok: false, text: `${url}: ${identity.message}`, fix: identity.fix })
+    else {
+      steps.push({ ok: true, text: `the backend answers at ${url}` })
+      steps.push(isError ? { ok: false, text: identity.message, fix: identity.fix }
+        : identity ? { ok: true, text: 'driver identity is enabled on it' }
+        : { ok: undefined, text: 'driver identity: this backend tells only those it knows; the bind command checks it' })
+    }
+    ids = await tokenIds($)
+    steps.push(ids.length ? { ok: true, text: `a token on this machine for: ${ids.join(', ')}` }
+      : { ok: false, text: 'a token file on this machine: there is none in ~/.aitelier-drivers', fix: FIX.token('<driver>') })
+    const names = (await $.tool.list()).map(t => t.name)
+    steps.push(['read', 'write'].every(verb => names.some(n => n.endsWith(`state_graph_${verb}`)))
+      ? { ok: true, text: 'the model has AItelier\'s State DAG tools' }
+      : { ok: false, text: 'AItelier\'s State DAG tools (state_graph_read, state_graph_write) are not among the model\'s tools', fix: FIX.tools(url, ids.length === 1 ? ids[0]! : '<driver>') })
   }
-  const actual = await whoami($, driver)
-  if (actual !== driver) return { text: `身份不符，没有绑定：后端认出这个 token 属于 ${actual || '未知身份'}，不是 ${driver}。` }
-  const since = await heads($, driver, project, letters)
+  // The tools are the last step, and binding does not need them.
+  const canBind = steps.length === 4 && steps.slice(0, 3).every(s => s.ok !== false)
+  return `${guideText(steps, canBind, ids)}\n\n${USAGE}`
+}
+
+async function bindSession($: $, driver: string, project: string, letters: string): Promise<{ text: string; context?: string[] }> {
+  const backend = address()
+  if (backend.why) throw new BackendError(0, backend.why)
+  if (!(await $.fs.exists(await tokenPath($, driver)))) {
+    throw new BackendError(0, `there is no token for ${driver} here (~/.aitelier-drivers/${driver}.token)`, FIX.token(driver))
+  }
+  const who = { driver, backend: backend.url }
+  const actual = await whoami($, who)
+  if (actual !== driver) {
+    throw new BackendError(0, actual ? `this token belongs to ${actual}, not to ${driver}` : `the backend does not know the token of ${driver}`, actual ? '' : FIX.refused(driver))
+  }
+  const since = await heads($, who, project, letters)
   const session = await $.session.id()
   const cwd = await $.session.cwd()
   const now = await $.clock.now()
-  const s = (await editSession($, session, old => bind(old, { session, cwd, driver, project, letters, since }, now)))!
+  const s = (await editSession($, session, old => bind(old, { session, cwd, backend: backend.url, driver, project, letters, since }, now)))!
   await registerTools($)
   S.told = ''
   await current($)
-  const how = s.mode === 'manual' ? '你之前手动关闭过收信，仍然关闭；用 /driver listen 打开。' : '收信默认关闭；用 /driver listen 打开，模型需要时也可以打开。'
-  return { text: `已绑定：${driver} · ${project}${letters ? ` · 公共信箱 ${letters}` : ''}。${how}`, context: [await brief($, s)] }
+  const how = s.mode === 'manual' ? 'You closed the letters by hand before, and they stay closed; /driver listen opens them.' : 'Letters are off until you type /driver listen, or the model opens them when it needs to wait.'
+  return { text: `Bound: ${driver} · ${project}${letters ? ` · mailbox of ${letters}` : ''}. ${how}`, context: [await brief($, s)] }
 }
 
 async function pauseOther($: $, target: string): Promise<string> {
@@ -193,14 +232,14 @@ async function pauseOther($: $, target: string): Promise<string> {
   if (target === 'all') {
     await editControl($, c => ({ ...c, pausedAll: now }))
     await current($)
-    return `已手动关闭全部 ${bound.length} 个绑定的会话，包括现在没打开的。正在等信的会话最晚约 50 秒后停下。之后要在各个会话里分别用 /driver listen 打开。`
+    return `Closed by hand in every bound session (${bound.length}), those not running included. One that is waiting stops within about 50 seconds. To open again, type /driver listen in each session.`
   }
   const found = bound.filter(s => s.session.startsWith(target))
-  if (found.length !== 1) return found.length ? `有 ${found.length} 个会话以 ${target} 开头，请多写几位。` : `没有以 ${target} 开头的绑定会话；用 /driver list 查看。`
+  if (found.length !== 1) return found.length ? `${found.length} sessions start with ${target}: type more of the id.` : `No bound session starts with ${target}; /driver list shows them.`
   const other = found[0]!
   if (other.session === self) return close($, 'human', '/driver pause')
   await editControl($, c => ({ ...c, paused: { ...c.paused, [other.session]: now } }))
-  return `已手动关闭会话 ${short(other.session)}（${other.driver} · ${other.project}）。它最晚约 50 秒后停下。`
+  return `Closed by hand: session ${short(other.session)} (${other.driver} · ${other.project}). It stops within about 50 seconds.`
 }
 
 async function stop($: $): Promise<string> {
@@ -211,17 +250,17 @@ async function stop($: $): Promise<string> {
   if (!s.stopAsked && (!claims.ok || claims.value.length)) {
     await editSession($, s.session, old => old && { ...pause(old, 'human', '/driver stop', now), stopAsked: true })
     await current($)
-    return ['已手动关闭收信，还没有解除绑定，因为手上可能还有任务：', ...claimLines(claims), '释放还是移交由你决定。处理完，或者就这样留着，再输入一次 /driver stop 解除绑定。'].join('\n')
+    return ['The letters are closed by hand. The session is still bound, because it may hold tasks:', ...claimLines(claims), 'Whether to release them or hand them over is yours to decide. Then, or to leave them as they are, type /driver stop once more to unbind.'].join('\n')
   }
   await editSession($, s.session, old => old && unbind(old, now))
   await current($)
-  return `已手动关闭收信，并解除绑定 ${s.driver} · ${s.project}。`
+  return `The letters are closed by hand and the session is no longer bound to ${s.driver} · ${s.project}.`
 }
 
 async function driverCommand($: $, args: string, isHuman: boolean): Promise<{ text: string; context?: string[] }> {
   const c = parseCommand(args)
   if (c.verb === 'usage') return { text: `${c.why}\n\n${USAGE}` }
-  if (!isHuman && c.verb !== 'status' && c.verb !== 'list') return { text: '这个命令只有用户能用。模型用 driver_listen 和 driver_pause。' }
+  if (!isHuman && c.verb !== 'status' && c.verb !== 'list') return { text: 'Only the human can use this command. The model has driver_listen and driver_pause.' }
   const now = await $.clock.now()
   switch (c.verb) {
     case 'bind': return bindSession($, c.driver, c.project, c.letters)
@@ -231,37 +270,42 @@ async function driverCommand($: $, args: string, isHuman: boolean): Promise<{ te
     case 'list': return { text: listText(await allSessions($), await $.session.id(), now, dayOf(now), timeOf) }
     case 'status': {
       const s = await current($)
-      if (!isBound(s)) return { text: `${UNBOUND}\n\n${USAGE}` }
+      if (!isBound(s)) return { text: await guide($) }
       const [unread, claims] = await Promise.all([unreadAfter($, s, s.since), claimsOf($, s)])
-      return { text: statusText(s, dayOf(now), unread, claims, s.mode === 'on' ? S.trouble : '') }
+      const status = statusText(s, dayOf(now), unread, claims, s.mode === 'on' ? S.trouble : '')
+      return { text: [movedText(s, address()), status].filter(Boolean).join('\n\n') }
     }
   }
 }
 
-const problem = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+/** What went wrong, and for the backend what to do about it. */
+const problem = (error: unknown): string =>
+  error instanceof BackendError && error.fix ? `${error.message}\n\n${error.fix}` : error instanceof Error ? error.message : String(error)
 
 async function runTool($: $, call: { agentId?: string }, run: (reason: string) => Promise<{ text: string; isRefused: boolean }>) {
-  if (call.agentId) return { deny: '收信开关属于主会话，子代理不能用' }
+  if (call.agentId) return { deny: 'The letter switch belongs to the main session: a subagent cannot use it.' }
   const { reason } = call as { reason?: unknown }
   const answer = await run(typeof reason === 'string' ? reason.slice(0, 200) : '').catch(error => ({ text: problem(error), isRefused: true }))
   return answer.isRefused ? { deny: answer.text } : { result: answer.text }
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  useBackend(options.backend_url)
+
   on('session.start', async ($, e, next) => {
     const ran = await next(e)
     await $.command.register({
       name: 'driver', immediate: true,
-      description: 'AItelier driver：绑定身份、收信开关、状态',
+      description: 'AItelier driver: identity, letter switch, status',
       argumentHint: '[bind|listen|pause|stop|list]',
     })
-    await activate($).catch(error => $.ui.toast(`aitelier-driver：${problem(error)}`))
+    await activate($).catch(error => $.ui.toast(`aitelier-driver: ${problem(error)}`))
     return ran
   })
 
   on('session.load', async ($, e, next) => {
     const ran = await next(e)
-    await activate($).catch(error => $.ui.toast(`aitelier-driver：${problem(error)}`))
+    await activate($).catch(error => $.ui.toast(`aitelier-driver: ${problem(error)}`))
     return ran
   })
 
@@ -277,11 +321,12 @@ export const register: Register = on => {
     try {
       const s = await current($)
       if (isBound(s)) {
-        if ((await $.state.get(BRIEFED)).value !== s.session) extra.push(await brief($, s))
+        const moved = movedText(s, address())
+        if (!moved && (await $.state.get(BRIEFED)).value !== s.session) extra.push(await brief($, s))
         if (isHuman) {
           const now = await $.clock.now()
           await editSession($, s.session, old => old && { ...old, lastHumanAt: now })
-          const line = s.mode === 'on' ? '' : closedLine(s, await unreadAfter($, s, s.cursor))
+          const line = moved || s.mode === 'on' ? moved : closedLine(s, await unreadAfter($, s, s.cursor))
           if (line && line !== S.told) extra.push(line)
           S.told = line
         }
@@ -300,7 +345,8 @@ export const register: Register = on => {
       if (!isBound(s)) return ran
       // Until the brief is in, the conversation holds none: the next prompt carries it if this fails.
       await $.state.set(BRIEFED, '')
-      return { ...ran, messages: [...ran.messages, { role: 'user' as const, text: await brief($, s), toolUses: [] }] }
+      const text = movedText(s, address()) || await brief($, s)
+      return { ...ran, messages: [...ran.messages, { role: 'user' as const, text, toolUses: [] }] }
     } catch {
       return ran
     }
@@ -316,20 +362,20 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'driver' }, async ($, e) =>
-    driverCommand($, e.args, HUMAN_ORIGINS.has(e.origin.kind)).catch(error => ({ text: `driver：${problem(error)}` })))
+    driverCommand($, e.args, HUMAN_ORIGINS.has(e.origin.kind)).catch(error => ({ text: problem(error) })))
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const view = await read($, viewAtom)
     if (!view || e.props.hasSurvey) return next(e)
     const { Box, Text, Button } = $.ui.resolve(e)
     const press = async () => {
-      const text = view.isOn ? await close($, 'human', '按钮') : (await open($, 'human', false, '按钮')).text
+      const text = view.isOn ? await close($, 'human', 'the button') : (await open($, 'human', false, 'the button')).text
       $.ui.toast(text.split('\n')[0]!)
     }
     return (
       <Box gap={1}>
         <Text dimColor>{view.line}</Text>
-        <Button key="switch" label={view.isOn ? '暂停' : '收信'} plain onPress={press} />
+        <Button key="switch" label={view.isOn ? 'Pause' : 'Receive'} plain onPress={press} />
       </Box>
     )
   })

@@ -10,12 +10,12 @@ export type Command =
 export const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/
 
 export const USAGE = [
-  '/driver                                             状态',
-  '/driver bind <driver> <project> [--letters <project>]  绑定身份',
-  '/driver listen [--take]                             打开收信；--take 从另一个会话接手',
-  '/driver pause [会话|all]                            关闭收信（手动，之后只有你能打开）',
-  '/driver stop                                        关闭收信并解除绑定',
-  '/driver list                                        本机所有绑定的会话',
+  '/driver                                                status, or what is still missing',
+  '/driver bind <driver> <project> [--letters <project>]  bind; --letters also reads that project\'s mailbox',
+  '/driver listen [--take]                                receive letters; --take takes over from another session',
+  '/driver pause [session|all]                            close by hand; only you can open again',
+  '/driver stop                                           close by hand and unbind',
+  '/driver list                                           every bound session on this machine',
 ].join('\n')
 
 export function parseCommand(args: string): Command {
@@ -23,20 +23,20 @@ export function parseCommand(args: string): Command {
   const usage = (why: string): Command => ({ verb: 'usage', why })
   switch (verb) {
     case 'status': case 'list': case 'stop':
-      return rest.length ? usage(`${verb} 不带参数`) : { verb }
+      return rest.length ? usage(`${verb} takes no arguments`) : { verb }
     case 'listen':
-      return rest.length === 0 ? { verb, isTake: false } : rest.length === 1 && rest[0] === '--take' ? { verb, isTake: true } : usage('listen 只接受 --take')
+      return rest.length === 0 ? { verb, isTake: false } : rest.length === 1 && rest[0] === '--take' ? { verb, isTake: true } : usage('listen takes only --take')
     case 'pause':
-      return rest.length > 1 ? usage('pause 只接受一个会话或 all') : { verb, target: rest[0] ?? '' }
+      return rest.length > 1 ? usage('pause takes one session or all') : { verb, target: rest[0] ?? '' }
     case 'bind': {
       const at = rest.indexOf('--letters')
       const letters = at >= 0 ? rest.splice(at, 2)[1] : ''
       const [driver, project, extra] = rest
-      if (!driver || !project || extra || letters === undefined) return usage('bind 需要 driver 和 project')
-      if (![driver, project, ...(letters ? [letters] : [])].every(id => ID.test(id))) return usage('driver 和 project 只能用字母、数字、点、横线和下划线')
+      if (!driver || !project || extra || letters === undefined) return usage('bind needs a driver and a project')
+      if (![driver, project, ...(letters ? [letters] : [])].every(id => ID.test(id))) return usage('a driver or project id has only letters, digits, dots, hyphens and underscores')
       return { verb, driver, project, letters }
     }
     default:
-      return usage(`没有 ${verb} 这个命令`)
+      return usage(`there is no command ${verb}`)
   }
 }

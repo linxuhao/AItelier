@@ -16,6 +16,8 @@ export type Session = {
   /** Empty strings once unbound: the file stays, so a manual close survives a new binding. */
   driver: string
   project: string
+  /** The address it was bound at: the cursors mean nothing to another backend. */
+  backend: string
   /** A project whose public mailbox this session reads as well. */
   letters: string
   mode: Mode
@@ -60,7 +62,7 @@ export const isAlive = (s: Session, now: number): boolean => s.mode === 'on' && 
 const set = (s: Session, mode: Mode, by: Session['by'], reason: string, now: number): Session =>
   ({ ...s, mode, by, reason, modeAt: now, aliveAt: now, stopAsked: false })
 
-export type Binding = { session: string; cwd: string; driver: string; project: string; letters: string; since: Cursor }
+export type Binding = { session: string; cwd: string; backend: string; driver: string; project: string; letters: string; since: Cursor }
 
 /** A binding never opens the switch, and never softens a manual close. */
 export function bind(old: Session | undefined, b: Binding, now: number): Session {
@@ -80,18 +82,23 @@ export function bind(old: Session | undefined, b: Binding, now: number): Session
 export const unbind = (s: Session, now: number): Session =>
   ({ ...set(s, 'manual', 'human', '/driver stop', now), driver: '', project: '', letters: '', loop: '' })
 
-/** The session as the other sessions' commands leave it: read this, never the file alone. */
-export function settle(s: Session, control: Control, now: number): Session {
+/**
+ * The session as the other sessions' commands leave it: read this, never the file alone.
+ * `backend` is the address set now, given for the reader's own session: a switch that is on
+ * does not stay on under another one.
+ */
+export function settle(s: Session, control: Control, now: number, backend = s.backend): Session {
   if (!isBound(s)) return s
   const pausedAt = Math.max(control.pausedAll, control.paused[s.session] ?? 0)
-  if (pausedAt > s.modeAt) return { ...set(s, 'manual', 'human', '在另一个会话里关闭', now), modeAt: pausedAt }
+  if (pausedAt > s.modeAt) return { ...set(s, 'manual', 'human', 'closed from another session', now), modeAt: pausedAt }
+  if (s.mode === 'on' && s.backend !== backend) return set(s, 'auto', 'system', 'the backend setting changed', now)
   if (s.mode === 'on' && control.listener[s.driver] !== s.session) {
-    return set(s, 'auto', 'system', `收信权被会话 ${short(control.listener[s.driver] ?? '?')} 接手`, now)
+    return set(s, 'auto', 'system', `session ${short(control.listener[s.driver] ?? '?')} took over`, now)
   }
   return s
 }
 
-export const REFUSED_MANUAL = '用户已手动关闭，只能由用户用 `/driver listen` 打开'
+export const REFUSED_MANUAL = 'The human closed the letters by hand. Only the human can open them again, with `/driver listen`.'
 
 /**
  * Why this session may not open now, or undefined. `holder` is the settled session that
@@ -102,7 +109,7 @@ export function refuseListen(s: Session, actor: Actor, isTake: boolean, holder: 
   // The holder may have been bound to another driver since: it receives for that one, and this right is free.
   if (!holder || holder.session === s.session || holder.driver !== s.driver || !isAlive(holder, now)) return undefined
   if (isTake && actor === 'human') return undefined
-  return `会话 ${short(holder.session)}（${holder.cwd}）正在为 ${s.driver} 收信，同一个 driver 只能有一个会话收信。用户可以用 \`/driver listen --take\` 接手`
+  return `Session ${short(holder.session)} (${holder.cwd}) is receiving for ${s.driver}, and only one session may receive for a driver. The human can take over with \`/driver listen --take\`.`
 }
 
 export const listen = (s: Session, actor: Actor, reason: string, now: number): Session => set(s, 'on', actor, reason, now)

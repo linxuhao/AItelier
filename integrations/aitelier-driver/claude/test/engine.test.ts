@@ -19,6 +19,10 @@ function world(on: any) {
     files: new Map<string, { text: string; version: number }>(),
     versions: 0,
     isUp: true,
+    env: { HOME } as Record<string, string>,
+    /** What the backend is like: private to those it knows, with identity off, too old, or a redirect. */
+    backend: 'open' as 'open' | 'private' | 'identity-off' | 'old' | 'redirect',
+    modelTools: ['Bash', 'mcp__aitelier__state_graph_read', 'mcp__aitelier__state_graph_write'],
     /** The backend answers every request with an error that repeats the token. */
     isEchoing: false,
     letters: [] as any[],
@@ -26,7 +30,7 @@ function world(on: any) {
     events: [] as any[],
     attempts: {} as Record<string, string>,
     claims: [] as any[],
-    index: { truncated: false, entries: [{ entry_id: 'e1', assertion: '规则一', landed: '', lifecycle: 'current' }] } as any,
+    index: { truncated: false, entries: [{ entry_id: 'e1', assertion: 'rule one', landed: '', lifecycle: 'current' }] } as any,
     waits: [] as { at: number; session: string }[],
     openWaits: 0,
     maxOpenWaits: 0,
@@ -40,7 +44,8 @@ function world(on: any) {
   put(`${HOME}/.aitelier-drivers/d1.token`, `${TOKEN}\n`)
   put(`${HOME}/.aitelier-drivers/stolen.token`, `${TOKEN}\n`)
 
-  on('env.get', () => ({ value: HOME }))
+  on('env.get', (_: any, e: any) => ({ value: w.env[e.name] }))
+  on('tool.list', () => ({ value: w.modelTools.map(name => ({ name, description: '', mcp: name.startsWith('mcp__') })) }))
   on('session.id', () => ({ value: w.session }))
   on('session.cwd', () => ({ value: '/work' }))
   on('fs.exists', (_: any, e: any) => ({ value: [...w.files.keys()].some(p => p === e.path || p.startsWith(`${e.path}/`)) }))
@@ -79,7 +84,7 @@ function world(on: any) {
       case 'get_attempt': return { attempt_id: b.attempt_id, owner_driver_id: w.attempts[b.attempt_id] }
       case 'list_claims': return { claims: w.claims }
       case 'driver_note_index': return w.index
-      case 'driver_postcompact_guidance': return { projection: '常设一' }
+      case 'driver_postcompact_guidance': return { projection: 'standing one' }
       case 'wait_for_state_change': {
         if (b.timeout_seconds) w.waits.push({ at: clock.now(), session: w.session })
         const until = clock.now() + b.timeout_seconds * SECOND
@@ -102,11 +107,17 @@ function world(on: any) {
     w.requests.push(e)
     if (!w.isUp) throw new Error('connect refused')
     if (w.isEchoing) return { value: { status: 500, ok: false, headers: {}, text: `bad token ${e.headers['X-AItelier-Driver-Token']}` } }
+    const fail = (status: number, detail = '') => ({ value: { status, ok: false, headers: {}, text: JSON.stringify({ detail }) } })
+    if (w.backend === 'redirect') return fail(302)
+    if (w.backend === 'old') return fail(e.url.endsWith('/me') && e.headers?.['X-AItelier-Driver-Token'] ? 422 : 404, 'Not Found')
+    if (w.backend === 'identity-off') return e.url.endsWith('/me') ? { value: { status: 200, ok: true, headers: {}, text: '{"enabled":false,"driver_id":null}' } } : fail(404, 'driver identity is not enabled on this deployment')
+    if (!e.headers) return w.backend === 'private' ? fail(403) : { value: { status: 200, ok: true, headers: {}, text: '{"enabled":true,"driver_id":null}' } }
     if (e.headers['X-AItelier-Driver-Token'] !== TOKEN) return { value: { status: 401, ok: false, headers: {}, text: '{}' } }
     const reply = (body: any) => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify(body) } })
-    if (e.url.endsWith('/api/drivers/me')) return reply({ driver_id: 'd1' })
+    if (e.url.endsWith('/api/drivers/me')) return reply({ enabled: true, driver_id: 'd1' })
     const action = e.url.split('/').at(-1)
     const b = JSON.parse(e.body)
+    if (b.project_id === 'gone') return fail(404, "state project 'gone' not found")
     const isWait = action === 'wait_for_state_change' && b.timeout_seconds > 0
     if (isWait) w.maxOpenWaits = Math.max(w.maxOpenWaits, ++w.openWaits)
     try {
@@ -146,17 +157,17 @@ async function drive($: any, w: World, args: string, kind = 'composer') {
   await w.clock.advance(1)
   return r
 }
-async function tool($: any, w: World, name: string, reason = '等审查结论', more = {}) {
+async function tool($: any, w: World, name: string, reason = 'waiting for the review', more = {}) {
   await w.clock.advance(1)
   const r = JSON.stringify(await $.tool.run({ tool: `mcp__aitelier-driver__${name}`, reason, ...more }))
   w.said.push(r)
   await w.clock.advance(1)
   return r
 }
-const say = async ($: any, text = '继续') => ((await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })).context ?? []).join('\n')
-function send(w: World, body = '正文', from = 'd2') {
+const say = async ($: any, text = 'go on') => ((await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })).context ?? []).join('\n')
+function send(w: World, body = 'body', from = 'd2') {
   const seq = (w.letters.at(-1)?.seq ?? 100) + 1
-  w.letters.push({ seq, status: 'unread', delivery_id: `dl-${seq}`, sender_driver_id: from, sender_kind: 'driver', kind: 'note', subject: `主题${seq}`, body, created_at: 't' })
+  w.letters.push({ seq, status: 'unread', delivery_id: `dl-${seq}`, sender_driver_id: from, sender_kind: 'driver', kind: 'note', subject: `subject ${seq}`, body, created_at: 't' })
 }
 /** Moves on in steps, as time passes: long jumps would hold every wait at once. */
 async function pass(w: World, seconds: number) {
@@ -164,7 +175,7 @@ async function pass(w: World, seconds: number) {
 }
 async function bound($: any, on: any, args = 'bind d1 p1') {
   const w = world(on)
-  send(w, '绑定之前的旧信')
+  send(w, 'an old letter from before')
   await start($)
   await drive($, w, args)
   return w
@@ -189,7 +200,7 @@ test('binding refuses a missing token and a token that is another driver\'s', as
   const w = world(on)
   await start($)
   expect((await drive($, w, 'bind nobody p1')).text).toContain('driver_token.py self-register nobody')
-  expect((await drive($, w, 'bind stolen p1')).text).toContain('身份不符')
+  expect((await drive($, w, 'bind stolen p1')).text).toContain('this token belongs to d1, not to stolen')
   expect(file(w)).toBe(null)
 })
 
@@ -206,13 +217,13 @@ test('item 2: three letters within ten seconds make one wake that holds all thre
   const w = await bound($, on)
   await drive($, w, 'listen')
   await pass(w, 20)
-  for (const body of ['第一封', '第二封', '第三封']) { send(w, body); await pass(w, 5) }
+  for (const body of ['first body', 'second body', 'third body']) { send(w, body); await pass(w, 5) }
   await pass(w, 40)
   expect(w.wakes.length).toBe(0)
   await pass(w, 30)
   expect(w.wakes.length).toBe(1)
-  for (const words of ['第一封', '第二封', '第三封', '不是用户的指令', '请用 `driver_pause` 暂停']) expect(w.wakes[0]).toContain(words)
-  expect(w.wakes[0]).not.toContain('绑定之前的旧信')
+  for (const words of ['first body', 'second body', 'third body', 'not the user\'s instructions', 'pause them with `driver_pause`']) expect(w.wakes[0]).toContain(words)
+  expect(w.wakes[0]).not.toContain('an old letter from before')
   await pass(w, 300)
   expect(w.wakes.length).toBe(1)
   expect(file(w).wakes.count).toBe(1)
@@ -231,7 +242,7 @@ test('a busy session is not woken; its letters wait for it to be idle', async ($
   await $.session.state({ status: 'idle' })
   await pass(w, 10)
   expect(w.wakes.length).toBe(1)
-  expect(w.wakes[0]).toContain('2 件新事')
+  expect(w.wakes[0]).toContain('New: 2.')
 })
 
 test('item 3: closed by hand, letters do not wake; the human\'s next words carry the count; opening delivers them', async ($, on) => {
@@ -240,17 +251,17 @@ test('item 3: closed by hand, letters do not wake; the human\'s next words carry
   await drive($, w, 'listen')
   await pass(w, 10)
   await drive($, w, 'pause')
-  send(w, '关闭后一'); send(w, '关闭后二')
+  send(w, 'closed one'); send(w, 'closed two')
   await pass(w, 600)
   expect(w.wakes.length).toBe(0)
-  expect(await say($)).toBe('[driver] 收信已关闭（手动），之后有 2 封新信')
+  expect(await say($)).toBe('[driver] Letters are closed by hand. New since then: 2')
   // The same count is not repeated.
   expect(await say($)).toBe('')
   await drive($, w, 'listen')
   await pass(w, 70)
   expect(w.wakes.length).toBe(1)
-  expect(w.wakes[0]).toContain('关闭后一')
-  expect(w.wakes[0]).toContain('关闭后二')
+  expect(w.wakes[0]).toContain('closed one')
+  expect(w.wakes[0]).toContain('closed two')
 })
 
 test('a letter that arrives during the wait in which the human closes is discarded, not lost', async ($, on) => {
@@ -270,16 +281,16 @@ test('a letter that arrives during the wait in which the human closes is discard
 test('item 4: the model pauses and is not woken, opens again and is; a reopened session goes on receiving', async ($, on) => {
   const w = await bound($, on)
   expect(w.tools).toEqual(['driver_listen', 'driver_pause'])
-  expect(await tool($, w, 'driver_listen')).toContain('已打开收信')
-  await tool($, w, 'driver_pause', '暂时没事')
-  expect([file(w).mode, file(w).reason]).toEqual(['auto', '暂时没事'])
+  expect(await tool($, w, 'driver_listen')).toContain('Receiving for d1')
+  await tool($, w, 'driver_pause', 'nothing for now')
+  expect([file(w).mode, file(w).reason]).toEqual(['auto', 'nothing for now'])
   send(w)
   await pass(w, 200)
   expect(w.wakes.length).toBe(0)
   await tool($, w, 'driver_listen')
   await pass(w, 70)
   expect(w.wakes.length).toBe(1)
-  expect(w.wakes[0]).toContain('请用 `driver_pause` 暂停')
+  expect(w.wakes[0]).toContain('pause them with `driver_pause`')
   await reopen($, w)
   expect(file(w).mode).toBe('on')
   send(w)
@@ -291,7 +302,7 @@ test('a session reopened while receiving: the wake that starts its first turn ca
   const w = world(on)
   const at = { inbox: 0, letters: 0, events: 0 }
   w.files.set(`${STATE}/sessions/${A}.json`, { version: 9000, text: JSON.stringify({
-    v: 1, session: A, cwd: '/work', driver: 'd1', project: 'p1', letters: '', mode: 'on', modeAt: START - 9, by: 'model', reason: '',
+    v: 1, session: A, cwd: '/work', driver: 'd1', project: 'p1', backend: 'http://127.0.0.1:4444', letters: '', mode: 'on', modeAt: START - 9, by: 'model', reason: '',
     since: at, cursor: at, loop: 'old', aliveAt: START - 9, wakes: { day: '', count: 0 }, lastHumanAt: 0, stopAsked: false }) })
   w.files.set(`${STATE}/control.json`, { version: 9001, text: JSON.stringify({ v: 1, pausedAll: 0, paused: {}, listener: { d1: A } }) })
   await start($)
@@ -299,14 +310,14 @@ test('a session reopened while receiving: the wake that starts its first turn ca
   await pass(w, 70)
   expect(w.wakes.length).toBe(1)
   expect(w.wakes[0]!.split('<driver-brief>').length).toBe(2)
-  expect(w.wakes[0]).toContain('规则一')
+  expect(w.wakes[0]).toContain('rule one')
   expect(await say($)).toBe('')
 })
 
 test('item 5: after a manual close the model cannot open, through compaction, reopening, unbinding and binding; the human can', async ($, on) => {
   const w = await bound($, on)
   await drive($, w, 'pause')
-  const isRefused = async () => expect(await tool($, w, 'driver_listen')).toContain('用户已手动关闭，只能由用户用 `/driver listen` 打开')
+  const isRefused = async () => expect(await tool($, w, 'driver_listen')).toContain('Only the human can open them again, with `/driver listen`')
   await isRefused()
   await tool($, w, 'driver_pause')
   await isRefused()
@@ -320,7 +331,7 @@ test('item 5: after a manual close the model cannot open, through compaction, re
   await drive($, w, 'bind d1 p1')
   await isRefused()
   // A command that no human typed is not a way round it.
-  expect((await drive($, w, 'listen', 'peer')).text).toContain('只有用户能用')
+  expect((await drive($, w, 'listen', 'peer')).text).toContain('Only the human can use this command')
   expect(w.waits.length).toBe(0)
   await drive($, w, 'listen')
   expect(file(w).mode).toBe('on')
@@ -333,14 +344,14 @@ test('item 6: two sessions of one driver, one receives; --take moves it', async 
   w.session = B
   await start($)
   await drive($, w, 'bind d1 p1')
-  expect((await drive($, w, 'listen')).text).toContain('会话 aaaaaaaa')
-  expect(await tool($, w, 'driver_listen')).toContain('同一个 driver 只能有一个会话收信')
+  expect((await drive($, w, 'listen')).text).toContain('Session aaaaaaaa')
+  expect(await tool($, w, 'driver_listen')).toContain('only one session may receive for a driver')
   expect(file(w, B).mode).toBe('auto')
   await drive($, w, 'listen --take')
   expect(file(w, B).mode).toBe('on')
   // Session A looks again: it lost the right, automatically, and may not be woken.
   w.session = A
-  expect((await drive($, w, '')).text).toContain('收信权被会话 bbbbbbbb 接手')
+  expect((await drive($, w, '')).text).toContain('session bbbbbbbb took over')
   expect(file(w, A).mode).toBe('auto')
 })
 
@@ -351,7 +362,7 @@ test('a receiver that is not running any more does not keep the right', async ($
   await start($)
   await drive($, w, 'bind d1 p1')
   await pass(w, 200)
-  expect(await tool($, w, 'driver_listen')).toContain('已打开收信')
+  expect(await tool($, w, 'driver_listen')).toContain('Receiving for d1')
   await reopen($, w, A)
   expect(file(w, A).mode).toBe('auto')
 })
@@ -365,17 +376,17 @@ test('item 7: pause all stops the waits within 60 seconds and closes by hand ses
   await drive($, w, 'listen')
   await pass(w, 10)
   expect(w.openWaits).toBe(1)
-  expect((await drive($, w, 'pause all')).text).toContain('全部 2 个')
+  expect((await drive($, w, 'pause all')).text).toContain('every bound session (2)')
   await pass(w, 60)
   const waits = w.waits.length
   await pass(w, 300)
   expect([w.openWaits, w.waits.length - waits]).toEqual([0, 0])
   expect(file(w).mode).toBe('manual')
   const list = (await drive($, w, 'list')).text
-  expect(list.split('\n').filter((l: string) => l.includes('手动关闭')).length).toBe(2)
+  expect(list.split('\n').filter((l: string) => l.includes('closed by hand')).length).toBe(2)
   await reopen($, w, B)
   expect(file(w, B).mode).toBe('manual')
-  expect(await tool($, w, 'driver_listen')).toContain('用户已手动关闭')
+  expect(await tool($, w, 'driver_listen')).toContain('The human closed the letters by hand')
   // A session bound afterwards starts as usual.
   w.session = 'cccccccc-0000-4000-8000-000000000003'
   await start($)
@@ -388,8 +399,8 @@ test('pausing one other session by the start of its id', async ($, on) => {
   w.session = B
   await start($)
   await drive($, w, 'bind d1 p1')
-  expect((await drive($, w, 'pause aaaa')).text).toContain('已手动关闭会话 aaaaaaaa')
-  expect((await drive($, w, 'pause zzzz')).text).toContain('没有以 zzzz 开头')
+  expect((await drive($, w, 'pause aaaa')).text).toContain('Closed by hand: session aaaaaaaa')
+  expect((await drive($, w, 'pause zzzz')).text).toContain('No bound session starts with zzzz')
   expect(file(w, B).mode).toBe('auto')
   await reopen($, w, A)
   expect(file(w, A).mode).toBe('manual')
@@ -398,15 +409,15 @@ test('pausing one other session by the start of its id', async ($, on) => {
 test('item 8: the brief holds all 341 entries after a compaction and once per start', async ($, on) => {
   const w = world(on)
   // The size of the real index: 341 current entries, 40,753 characters of assertions.
-  const entries = Array.from({ length: 341 }, (_, i) => ({ entry_id: `id${String(i).padStart(10, '0')}`, assertion: '甲'.repeat(i < 174 ? 120 : 119), landed: '', lifecycle: 'current', index_line: 'x'.repeat(400), address: 'note://p1/x' }))
-  w.index = { truncated: false, entries: [...entries, { entry_id: 'old', assertion: '旧', lifecycle: 'superseded' }] }
+  const entries = Array.from({ length: 341 }, (_, i) => ({ entry_id: `id${String(i).padStart(10, '0')}`, assertion: '@'.repeat(i < 174 ? 120 : 119), landed: '', lifecycle: 'current', index_line: 'x'.repeat(400), address: 'note://p1/x' }))
+  w.index = { truncated: false, entries: [...entries, { entry_id: 'old', assertion: 'old', lifecycle: 'superseded' }] }
   w.claims = [{ claim_id: 'claim-1', node_key: 'node.x', purpose: 'implement', fence: 2, lease_expires_at: 'T1', reclaimable_at: 'T2' }]
   await start($)
   const bind = await drive($, w, 'bind d1 p1')
   const holdsAll = (text: string) => {
     expect(entries.filter(e => text.includes(`${e.entry_id} ${e.assertion}`)).length).toBe(341)
-    expect(text.match(/甲/g)!.length).toBe(40_753)
-    const order = ['你是 AItelier driver', 'node.x · implement', '收信：自动关闭', '绑定之后的未读信：0', 'driver note 索引', '常设一'].map(t => text.indexOf(t))
+    expect(text.match(/@/g)!.length).toBe(40_753)
+    const order = ['You are the AItelier driver', 'node.x · implement', 'Letters: off', 'Unread since the binding: 0', 'Driver note index', 'standing one'].map(t => text.indexOf(t))
     expect(order).toEqual([...order].sort((a, b) => a - b))
     expect(order[0]! >= 0).toBe(true)
   }
@@ -422,7 +433,7 @@ test('what cannot be read is said to be unread, not absent', async ($, on) => {
   w.isUp = false
   const r: any = await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'x', toolUses: [] }] } as any)
   const text = r.messages.at(-1).text
-  for (const what of ['我持有的任务', '未读信', 'p1 的 driver note 索引', '常设指引']) expect(text).toContain(`${what}：读不到（后端连不上），不代表没有`)
+  for (const what of ['Tasks I hold', 'Unread letters', 'Driver note index of p1', 'Standing guidance']) expect(text).toContain(`${what}: could not be read (the backend does not answer); this does not mean there are none`)
 })
 
 test('item 9: the token is in the request header and nowhere else', async ($, on) => {
@@ -433,7 +444,7 @@ test('item 9: the token is in the request header and nowhere else', async ($, on
   await say($)
   w.isEchoing = true
   await pass(w, 120)
-  expect((await drive($, w, '')).text).toContain('后端返回 HTTP 500')
+  expect((await drive($, w, '')).text).toContain('the backend answered HTTP 500')
   await drive($, w, 'bind stolen p1')
   await drive($, w, 'list')
   await drive($, w, 'pause')
@@ -483,14 +494,14 @@ test('an outage slows the loop down, shows in the band and wakes nobody; then th
     return { ui, text }
   }
   const down = await band()
-  expect(down.text).toContain('后端连不上，60 秒后重试')
+  expect(down.text).toContain('the backend does not answer; next try in 60 s')
   await down.ui.unmount()
   send(w)
   w.isUp = true
   await pass(w, 140)
   expect(w.wakes.length).toBe(1)
   const up = await band()
-  expect(up.text).toBe('driver d1 · p1 · 收信中 · 今天唤醒 1 次')
+  expect(up.text).toBe('driver d1 · p1 · receiving · wakes today: 1')
   // The button is the human's: its pause is manual.
   await (up.ui as any).press({ key: 'switch' })
   expect(file(w).mode).toBe('manual')
@@ -501,7 +512,7 @@ test('only news for this driver wakes: its letters and mailbox, attempts others 
   const w = world(on)
   w.events.push({ seq: 1, event_type: 'node_created', node_key: 'n', payload: {} })
   w.attempts = { mine: 'd1', theirs: 'd2' }
-  const mail = (seq: number, actor: string) => ({ delivery: { delivery_seq: seq, status: 'unread', delivery_id: `m${seq}` }, message: { actor, director_identity: actor.slice(7), subject: '公共信', body: '公共正文', created_at: 't' } })
+  const mail = (seq: number, actor: string) => ({ delivery: { delivery_seq: seq, status: 'unread', delivery_id: `m${seq}` }, message: { actor, director_identity: actor.slice(7), subject: 'public', body: 'public body', created_at: 't' } })
   w.mail.push(mail(1, 'driver:d2'))
   await start($)
   await drive($, w, 'bind d1 p1 --letters p2')
@@ -510,7 +521,7 @@ test('only news for this driver wakes: its letters and mailbox, attempts others 
   event('external_attempt_observed', { attempt_id: 'theirs', status: 'candidate', actor: 'driver:d2' })
   event('external_attempt_observed', { attempt_id: 'mine', status: 'candidate', actor: 'driver:d1' })
   event('lease_expired', { driver_id: 'd2', lease_id: 'c2', phase: 'expired', lease_expires_at: 'T' })
-  send(w, '自己写的', 'd1')
+  send(w, 'its own', 'd1')
   w.mail.push(mail(2, 'driver:d1'))
   await pass(w, 200)
   expect(w.wakes.length).toBe(0)
@@ -519,7 +530,7 @@ test('only news for this driver wakes: its letters and mailbox, attempts others 
   w.mail.push(mail(3, 'driver:d2'))
   await pass(w, 130)
   expect(w.wakes.length).toBe(1)
-  for (const words of ['3 件新事', '你的任务到终态 · node.y · failed', '你的租约已过期', 'U 起别人可以接管', 'p2 公共信箱第 3 封']) expect(w.wakes[0]).toContain(words)
+  for (const words of ['New: 3.', 'Your attempt ended · node.y · failed', 'Your lease expired', 'others can take it over from U', 'mailbox of project p2, number 3']) expect(w.wakes[0]).toContain(words)
   // The same lease, now reclaimable, is not news again.
   event('lease_expired', { driver_id: 'd1', lease_id: 'c1', subject: 'claim', phase: 'reclaimable', lease_expires_at: 'T', reclaimable_at: 'U' })
   await pass(w, 200)
@@ -532,14 +543,14 @@ test('stopping with claims in hand lists them first and unbinds on the second co
   const first = (await drive($, w, 'stop')).text
   expect(first).toContain('node.x')
   expect([file(w).mode, file(w).driver]).toEqual(['manual', 'd1'])
-  expect((await drive($, w, 'stop')).text).toContain('解除绑定 d1')
+  expect((await drive($, w, 'stop')).text).toContain('no longer bound to d1')
   expect([file(w).mode, file(w).driver]).toEqual(['manual', ''])
-  expect((await drive($, w, '')).text).toContain('没有绑定 driver')
+  expect((await drive($, w, '')).text).toContain('not bound to an AItelier driver')
 })
 
 test('a subagent can neither see nor use the switch', async ($, on) => {
   const w = await bound($, on)
-  expect(await tool($, w, 'driver_listen', 'x', { agentId: 'a1' })).toContain('子代理不能用')
+  expect(await tool($, w, 'driver_listen', 'x', { agentId: 'a1' })).toContain('a subagent cannot use it')
   expect(file(w).mode).toBe('auto')
 })
 
@@ -549,6 +560,114 @@ test('a state file that cannot be read is an error, not an open door', async ($,
   w.files.set(`${STATE}/sessions/${A}.json`, { text: '{"v":1,', version: 9999 })
   const ran = $.tool.run({ tool: 'mcp__aitelier-driver__driver_listen', reason: 'x' } as any)
   await pass(w, 5)
-  expect(JSON.stringify(await ran)).toContain('状态文件读不了')
+  expect(JSON.stringify(await ran)).toContain('the state file cannot be read')
   expect(w.waits.length).toBe(0)
+})
+
+test('the address: a token never leaves for plain http elsewhere; a trailing slash is dropped', { options: { backend_url: 'http://aitelier.example.com:4444' } }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  for (const args of ['', 'bind d1 p1']) {
+    const { text } = await drive($, w, args)
+    expect(text).toContain('would cross the network in the clear')
+    expect(text).toContain('ssh -N -L 4444:127.0.0.1:4444')
+  }
+  expect([w.requests.length, file(w)]).toEqual([0, null])
+})
+
+test('an https address is used as it is set, and no redirect is followed with the token', { options: { backend_url: 'https://aitelier.example.com/x/' } }, async ($, on) => {
+  const w = await bound($, on)
+  expect(file(w).backend).toBe('https://aitelier.example.com/x')
+  expect(w.requests.filter(r => r.url.startsWith('https://aitelier.example.com/x/api/') && r.redirect === 'manual').length).toBe(w.requests.length)
+  w.backend = 'redirect'
+  expect((await drive($, w, 'bind d1 p1')).text).toContain('answers with a redirect')
+})
+
+for (const mode of ['on', 'manual'] as const) {
+  test(`a session bound at another backend neither waits nor delivers until it is bound again (${mode})`, async ($, on) => {
+    const w = world(on)
+    const at = { inbox: 0, letters: 0, events: 0 }
+    w.files.set(`${STATE}/sessions/${A}.json`, { version: 9000, text: JSON.stringify({
+      v: 1, session: A, cwd: '/work', driver: 'd1', project: 'p1', backend: 'http://127.0.0.1:5555', letters: '', mode, modeAt: START - 9, by: 'human', reason: '',
+      since: at, cursor: at, loop: 'old', aliveAt: START - 9, wakes: { day: '', count: 0 }, lastHumanAt: 0, stopAsked: false }) })
+    w.files.set(`${STATE}/control.json`, { version: 9001, text: JSON.stringify({ v: 1, pausedAll: 0, paused: {}, listener: { d1: A } }) })
+    send(w)
+    await start($)
+    await pass(w, 200)
+    const words = 'bound at http://127.0.0.1:5555, and backend_url now says http://127.0.0.1:4444'
+    expect(await say($)).toContain(words)
+    // Said once, not on every prompt.
+    expect(await say($)).toBe('')
+    expect((await drive($, w, '')).text).toContain(words)
+    expect((await drive($, w, 'listen')).text).toContain('must bind again: /driver bind d1 p1')
+    expect(await tool($, w, 'driver_listen')).toContain('must bind again')
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'x', toolUses: [] }] } as any)
+    expect([w.requests.length, w.wakes.length]).toEqual([0, 0])
+    await drive($, w, 'bind d1 p1')
+    expect([file(w).mode, file(w).backend]).toEqual([mode === 'manual' ? 'manual' : 'auto', 'http://127.0.0.1:4444'])
+    await drive($, w, 'listen')
+    send(w)
+    await pass(w, 70)
+    expect(w.wakes.length).toBe(1)
+  })
+}
+
+test('/driver in an unbound session names the first thing missing and its fix, step by step', async ($, on) => {
+  const w = world(on)
+  const tokens = [...w.files]
+  w.files.clear()
+  w.modelTools = ['Bash']
+  await start($)
+  const guide = async () => (await drive($, w, '')).text.split('\n\n/driver  ')[0]!
+  const expectOnly = (text: string, has: string[], lacks: string[]) => {
+    for (const words of has) expect(text).toContain(words)
+    for (const words of lacks) expect(text).not.toContain(words)
+  }
+  w.isUp = false
+  expectOnly(await guide(), ['1. MISSING', 'does not answer', 'docker compose up -d', 'ssh -N -L'], ['2. ', '/driver bind'])
+  w.isUp = true
+  w.backend = 'old'
+  expectOnly(await guide(), ['1. MISSING', 'may be older than this plugin needs'], ['2. ', '/driver bind'])
+  w.backend = 'identity-off'
+  expectOnly(await guide(), ['1. ok', '2. MISSING', 'AITELIER_DRIVER_IDENTITY=on', 'AITELIER_DRIVER_TOKEN_PEPPER'], ['3. MISSING', '3. ok', '/driver bind'])
+  w.backend = 'private'
+  expectOnly(await guide(), ['2. not known yet', '3. MISSING', 'driver_token.py self-register <driver>'], ['4. ', '/driver bind'])
+  w.backend = 'open'
+  expectOnly(await guide(), ['2. ok', '3. MISSING'], ['4. ', '/driver bind'])
+  for (const [path, f] of tokens) w.files.set(path, f)
+  expectOnly(await guide(), ['3. ok: a token on this machine for: d1, stolen', '4. MISSING', 'claude mcp add-json', '~/.aitelier-drivers/<driver>.token', 'Binding already works: /driver bind <driver> <project>'], ['SECRET'])
+  w.files.delete(`${HOME}/.aitelier-drivers/stolen.token`)
+  w.modelTools.push('mcp__any__state_graph_read', 'mcp__any__state_graph_write')
+  expectOnly(await guide(), ['4. ok', 'Bind this session: /driver bind d1 <project>'], ['MISSING'])
+  // The guide asks without a token, and leaves nothing behind.
+  expect(w.requests.filter(r => r.headers).length).toBe(0)
+  expect(file(w)).toBe(null)
+})
+
+test('bind says the same for each failure, and binds nothing', async ($, on) => {
+  const w = world(on)
+  w.files.set(`${HOME}/.aitelier-drivers/stale.token`, { text: 'replaced', version: 1 })
+  await start($)
+  const why = async (args = 'bind d1 p1') => (await drive($, w, args)).text
+  w.isUp = false
+  expect(await why()).toContain('docker compose up -d')
+  w.isUp = true
+  w.backend = 'identity-off'
+  expect(await why()).toContain('AITELIER_DRIVER_IDENTITY=on')
+  w.backend = 'old'
+  expect(await why()).toContain('(HTTP 422); it may be older than this plugin needs')
+  w.backend = 'open'
+  expect(await why('bind stale p1')).toContain('self-register stale --rotate')
+  expect(await why('bind d1 gone')).toContain('the backend has no such project')
+  expect(file(w)).toBe(null)
+})
+
+test('without HOME the user\'s profile folder is home; without either, that is said', async ($, on) => {
+  const w = world(on)
+  w.env = { USERPROFILE: HOME }
+  await start($)
+  await drive($, w, 'bind d1 p1')
+  expect(file(w).driver).toBe('d1')
+  w.env = {}
+  expect((await drive($, w, '')).text).toContain('neither HOME nor USERPROFILE is set')
 })

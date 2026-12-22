@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 
 import { EMPTY_CONTROL, settle, type Control, type Session } from '../src/switch'
 import { ID } from '../src/command'
-import { homeOf } from './backend'
+import { address, homeOf } from './backend'
 
 async function dir($: EngineInterface): Promise<string> {
   return `${await homeOf($)}/.local/state/aitelier-driver`
@@ -21,7 +21,7 @@ async function load<T>($: EngineInterface, path: string): Promise<{ value: T | u
       return { value: JSON.parse(await $.fs.read(path)) as T, version }
     } catch {
       // A reader can meet a write half done.
-      if (tries === 3) throw new Error(`状态文件读不了：${path}`)
+      if (tries === 3) throw new Error(`the state file cannot be read: ${path}`)
       await $.clock.sleep(50)
     }
   }
@@ -35,7 +35,7 @@ async function edit<T>($: EngineInterface, path: string, change: (old: T | undef
     if (next === value || next === undefined) return value
     if ((await $.fs.write(path, `${JSON.stringify(next, null, 1)}\n`, { ifVersion: version })).isSet) return next
   }
-  throw new Error(`状态文件一直被别的会话改动：${path}`)
+  throw new Error(`other sessions keep changing the state file: ${path}`)
 }
 
 export async function readControl($: EngineInterface): Promise<Control> {
@@ -56,7 +56,7 @@ export async function readSession($: EngineInterface, session: string): Promise<
 export async function editSession($: EngineInterface, session: string, change: (s: Session | undefined) => Session | undefined = s => s): Promise<Session | undefined> {
   const control = await readControl($)
   const now = await $.clock.now()
-  return edit<Session>($, await sessionPath($, session), old => change(old && settle(old, control, now)))
+  return edit<Session>($, await sessionPath($, session), old => change(old && settle(old, control, now, address().url)))
 }
 
 export async function allSessions($: EngineInterface): Promise<Session[]> {

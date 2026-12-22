@@ -1,11 +1,11 @@
 // GENERATED from core/setup.ts by scripts/sync-core.mjs. Do not edit: edit core/setup.ts and run npm run sync.
 // What must be in place before a session can be a driver: the backend's address, and how to fix each thing missing.
+import { names } from './host'
 import type { Session } from './switch'
 
 export const DEFAULT_BACKEND = 'http://127.0.0.1:4444'
 
 const TUNNEL = `ssh -N -L 4444:127.0.0.1:4444 <user>@<server>`
-const SETTING = 'the plugin\'s backend_url setting (in a terminal: claude plugin install aitelier-driver@aitelier --config backend_url=<address>)'
 
 export type Address = { url: string; why: string }
 
@@ -25,16 +25,16 @@ export function checkAddress(setting: string): Address {
 export function movedText(s: Session, backend: Address): string {
   if (s.backend === backend.url) return ''
   if (backend.why) return `[driver] No letters are received: ${backend.why}.`
-  return `[driver] The backend setting changed: this session was bound at ${s.backend || 'an unrecorded address'}, and backend_url now says ${backend.url}. No letters are received. The human must bind again: /driver bind ${s.driver} ${s.project}${s.letters ? ` --letters ${s.letters}` : ''}`
+  return `[driver] The backend setting changed: this session was bound at ${s.backend || 'an unrecorded address'}, and backend_url now says ${backend.url}. No letters are received. The human must bind again: ${names.command} bind ${s.driver} ${s.project}${s.letters ? ` --letters ${s.letters}` : ''}`
 }
 
 /** What to do about each thing that can be missing, word for word. */
 export const FIX = {
-  address: `Change ${SETTING}.`,
+  address: (): string => `Change ${names.setting}.`,
   down: (url: string): string => [
     'If AItelier runs on this machine, start it in its checkout: docker compose up -d',
     `If it runs on another machine, keep a tunnel to it open: ${TUNNEL}`,
-    `If it has another address, change ${SETTING}; it is ${url} now.`,
+    `If it has another address, change ${names.setting}; it is ${url} now.`,
   ].join('\n'),
   off: [
     'On the server, in the AItelier checkout:',
@@ -58,13 +58,9 @@ export const FIX = {
     '- the address goes through Cloudflare, where AItelier accepts no driver token. Use an SSH tunnel.',
   ].join('\n'),
   old: 'Update AItelier in its checkout (git pull, then docker compose up -d --build), and check that backend_url is an AItelier backend.',
-  /** The helper reads the token file whenever the session connects, so the token stays out of the shell history and the configuration. */
   tools: (url: string, driver: string): string => [
     'Without them this session can receive letters but not acknowledge them or work on the State DAG.',
-    'Connect AItelier\'s MCP server as the same driver, in a terminal, then start the session again:',
-    'claude mcp add-json --scope user aitelier - <<\'EOF\'',
-    `{"type":"http","url":"${url}/mcp","headersHelper":"printf '{\\"X-AItelier-Driver-Token\\":\\"%s\\"}' \\"$(cat ~/.aitelier-drivers/${driver}.token)\\""}`,
-    'EOF',
+    names.connect(url, driver),
   ].join('\n'),
 }
 
@@ -79,6 +75,6 @@ export function guideText(steps: readonly Step[], canBind: boolean, drivers: rea
     'This session is not bound to an AItelier driver. A driver needs, in this order:',
     ...shown.map((s, i) => `${i + 1}. ${s.ok ? 'ok' : s.ok === false ? 'MISSING' : 'not known yet'}: ${s.text}`),
     ...(missing < 0 ? [] : ['', steps[missing]!.fix ?? '']),
-    ...(canBind ? ['', `${missing < 0 ? 'Bind this session' : 'Binding already works'}: /driver bind ${drivers.length === 1 ? drivers[0] : '<driver>'} <project>`] : ['', 'Then type /driver again.']),
+    ...(canBind ? ['', `${missing < 0 ? 'Bind this session' : 'Binding already works'}: ${names.command} bind ${drivers.length === 1 ? drivers[0] : '<driver>'} <project>`] : ['', `Then type ${names.command} again.`]),
   ].join('\n')
 }

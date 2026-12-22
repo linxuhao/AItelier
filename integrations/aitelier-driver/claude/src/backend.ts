@@ -154,6 +154,27 @@ export async function waitForNews($: Host, s: Session, from: Cursor, seconds: nu
   }
 }
 
+/**
+ * The held news without the letters that were dealt with meanwhile: a busy session may have read and
+ * acknowledged them by itself. With more unread letters than one page shows, all of them stay.
+ */
+export async function stillNews($: Host, s: Session, news: News[]): Promise<News[]> {
+  const unread = async (mailbox: string): Promise<Set<string> | undefined> => {
+    const seqs = news.flatMap(n => (n.kind === 'letter' && n.mailbox === mailbox ? [n.seq] : []))
+    if (!seqs.length) return undefined
+    const body = { after: Math.min(...seqs) - 1, limit: 100, statuses: ['unread'] }
+    if (mailbox) {
+      const { items, matched_total } = await projectMail($, s, { project_id: mailbox, ...body })
+      return matched_total > items.length ? undefined : new Set(items.map((i: any) => String(i.delivery.delivery_id)))
+    }
+    const { messages, matched_total } = await query($, s, 'list_driver_messages', body)
+    return matched_total > messages.length ? undefined : new Set(messages.map((m: any) => String(m.delivery_id)))
+  }
+  const inbox = await unread('')
+  const mail = s.letters ? await unread(s.letters) : undefined
+  return news.filter(n => n.kind !== 'letter' || ((n.mailbox ? mail : inbox)?.has(n.id) ?? true))
+}
+
 function read<T>(value: Promise<T>): Promise<Read<T>> {
   return value.then(v => ({ ok: true as const, value: v }), error => ({ ok: false as const, why: error instanceof BackendError ? error.message : 'the answer has another form than expected' }))
 }

@@ -1,5 +1,5 @@
 // A driver session in any harness: binding, the brief, the letter switch, the wait loop and the /driver command.
-import { address, BackendError, claimsOf, heads, identityState, restore, tokenIds, tokenPath, unreadAfter, waitForNews, whoami } from './backend'
+import { address, BackendError, claimsOf, heads, identityState, restore, tokenIds, tokenPath, stillNews, unreadAfter, waitForNews, whoami } from './backend'
 import { parseCommand, usage } from './command'
 import { allSessions, editControl, editSession, readControl, readSession } from './files'
 import { names, type Harness, type Host } from './host'
@@ -87,6 +87,8 @@ export class Driver {
         if (!s) break
         held ??= { news: [], since: 0, cursor: s.cursor }
         if (isDue(held, await this.h.isIdle(), await this.io.clock.now())) {
+          held = { ...held, news: await stillNews(this.io, s, held.news) }
+          if (!held.news.length) continue
           // Where a wake passes no hook for prompts, a due brief goes with it here.
           const due = (await this.h.briefed.get()) === session ? [] : [await this.brief(s)]
           await this.h.deliver([...due, wakeText(held.news, s.driver, s.project)].join('\n\n')).catch(async () => {

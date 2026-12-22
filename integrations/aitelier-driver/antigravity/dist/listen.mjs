@@ -477,6 +477,22 @@ async function waitForNews($, s, from, seconds) {
     cursor: { inbox: r.next_inbox_after, letters: mail.next_after, events: r.next_after }
   };
 }
+async function stillNews($, s, news) {
+  const unread = async (mailbox) => {
+    const seqs = news.flatMap((n) => n.kind === "letter" && n.mailbox === mailbox ? [n.seq] : []);
+    if (!seqs.length) return void 0;
+    const body = { after: Math.min(...seqs) - 1, limit: 100, statuses: ["unread"] };
+    if (mailbox) {
+      const { items, matched_total: matched_total2 } = await projectMail($, s, { project_id: mailbox, ...body });
+      return matched_total2 > items.length ? void 0 : new Set(items.map((i) => String(i.delivery.delivery_id)));
+    }
+    const { messages, matched_total } = await query($, s, "list_driver_messages", body);
+    return matched_total > messages.length ? void 0 : new Set(messages.map((m) => String(m.delivery_id)));
+  };
+  const inbox = await unread("");
+  const mail = s.letters ? await unread(s.letters) : void 0;
+  return news.filter((n) => n.kind !== "letter" || ((n.mailbox ? mail : inbox)?.has(n.id) ?? true));
+}
 function read(value) {
   return value.then((v) => ({ ok: true, value: v }), (error) => ({ ok: false, why: error instanceof BackendError ? error.message : "the answer has another form than expected" }));
 }
@@ -619,6 +635,8 @@ var Driver = class {
         if (!s2) break;
         held ??= { news: [], since: 0, cursor: s2.cursor };
         if (isDue(held, await this.h.isIdle(), await this.io.clock.now())) {
+          held = { ...held, news: await stillNews(this.io, s2, held.news) };
+          if (!held.news.length) continue;
           const due = await this.h.briefed.get() === session2 ? [] : [await this.brief(s2)];
           await this.h.deliver([...due, wakeText(held.news, s2.driver, s2.project)].join("\n\n")).catch(async () => {
             if (due.length) await this.h.briefed.set("");

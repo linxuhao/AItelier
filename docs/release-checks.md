@@ -6,7 +6,9 @@ approval. For a project that AItelier works on, use that project's own rules ins
 ## Merge and push
 
 - Tests run in a throwaway container on the merged result, never in the production container. The
-  limits are in `AGENTS.md`, the job plans in `tests/README.md` ("Gate modes").
+  limits are in `AGENTS.md`, the job plans in `tests/README.md` ("Gate modes"): `merge` for a change
+  to code the backend runs, `targeted` for one that touches docs only.
+- A change to `integrations/aitelier-driver` needs `npm test` there. It runs on the host.
 - Take top-level `final/`, `logs/` and review reports out of a candidate branch before it is merged.
 - The repository is public: no names or facts of other State projects, no State dumps, no host names.
 - The backend container mounts the checkout at `/app`. A merge there changes files under a running

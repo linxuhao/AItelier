@@ -33,7 +33,9 @@ who must agree differ from project to project. If the project states nothing on 
 
 ## 3. Ask the general questions
 
-Leave out those that do not apply. A corrected typo needs few of them.
+Size the work to the change: leave out what does not apply, and run the tests the change can affect.
+A corrected typo needs few of these. Do not start a run of more than a few minutes on your own: say
+what it would show and how long it takes, and let the user choose. Until then its row is unknown.
 
 **Any action**
 - Did the user approve this action, on this exact version? An approval of an earlier version or of

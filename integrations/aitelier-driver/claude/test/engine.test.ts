@@ -167,7 +167,7 @@ async function tool($: any, w: World, name: string, reason = 'waiting for the re
 const say = async ($: any, text = 'go on') => ((await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })).context ?? []).join('\n')
 function send(w: World, body = 'body', from = 'd2') {
   const seq = (w.letters.at(-1)?.seq ?? 100) + 1
-  w.letters.push({ seq, status: 'unread', delivery_id: `dl-${seq}`, sender_driver_id: from, sender_kind: 'driver', kind: 'note', subject: `subject ${seq}`, body, created_at: 't' })
+  w.letters.push({ seq, status: 'unread', delivery_id: `dl-${seq}`, version: 1, sender_driver_id: from, sender_kind: 'driver', kind: 'note', subject: `subject ${seq}`, body, created_at: 't' })
 }
 /** Moves on in steps, as time passes: long jumps would hold every wait at once. */
 async function pass(w: World, seconds: number) {
@@ -512,7 +512,7 @@ test('only news for this driver wakes: its letters and mailbox, attempts others 
   const w = world(on)
   w.events.push({ seq: 1, event_type: 'node_created', node_key: 'n', payload: {} })
   w.attempts = { mine: 'd1', theirs: 'd2' }
-  const mail = (seq: number, actor: string) => ({ delivery: { delivery_seq: seq, status: 'unread', delivery_id: `m${seq}` }, message: { actor, director_identity: actor.slice(7), subject: 'public', body: 'public body', created_at: 't' } })
+  const mail = (seq: number, actor: string) => ({ delivery: { delivery_seq: seq, status: 'unread', delivery_id: `m${seq}`, version: 1 }, message: { actor, director_identity: actor.slice(7), subject: 'public', body: 'public body', created_at: 't' } })
   w.mail.push(mail(1, 'driver:d2'))
   await start($)
   await drive($, w, 'bind d1 p1 --letters p2')

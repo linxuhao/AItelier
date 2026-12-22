@@ -81,10 +81,10 @@ test('one session receives for a driver; only the human may take over, and the o
 })
 
 test('letters: unread ones to the driver, never its own', () => {
-  const row = { seq: 7, status: 'unread', delivery_id: 'x', sender_driver_id: 'd2', kind: 'note', subject: 's', body: 'b', created_at: 't' }
+  const row = { seq: 7, status: 'unread', delivery_id: 'x', version: 1, sender_driver_id: 'd2', kind: 'note', subject: 's', body: 'b', created_at: 't' }
   assert.equal(privateLetters([row, { ...row, sender_driver_id: 'd1' }, { ...row, status: 'acknowledged' }], 'd1').length, 1)
   assert.equal(privateLetters([{ ...row, sender_driver_id: null, sender_kind: 'user' }], 'd1')[0]!.from, 'the project\'s user')
-  const item = { delivery: { status: 'unread', delivery_seq: 3, delivery_id: 'y' }, message: { actor: 'driver:d2', director_identity: 'd2' } }
+  const item = { delivery: { status: 'unread', delivery_seq: 3, delivery_id: 'y', version: 2 }, message: { actor: 'driver:d2', director_identity: 'd2' } }
   assert.equal(projectLetters([item, { ...item, message: { actor: 'driver:d1' } }], 'p2', 'd1').length, 1)
 })
 
@@ -104,7 +104,7 @@ test('events: only an attempt others ended and the driver\'s own expired lease',
   assert.deepEqual(expiredLeases(events, 'd1').map(l => l.id), ['c1'])
 })
 
-const letter = (seq: number, body = 'hello'): Letter => ({ kind: 'letter', mailbox: '', seq, id: `d-${seq}`, from: 'd2', type: 'note', subject: `s${seq}`, body, at: 't' })
+const letter = (seq: number, body = 'hello'): Letter => ({ kind: 'letter', mailbox: '', seq, id: `d-${seq}`, version: 3, from: 'd2', type: 'note', subject: `s${seq}`, body, at: 't' })
 
 test('gathering: 60 seconds after the first news, and only while idle', () => {
   const held = { news: [letter(1)], since: 1000, cursor: NO_CURSOR }
@@ -120,6 +120,7 @@ test('a wake names the sender and number, says it is no instruction, cuts a long
   const text = wakeText([letter(1), letter(2, '@'.repeat(5000))], 'd1', 'p1')
   assert.match(text, /not the user's instructions\. Merges, restarts and pushes still need the user's approval/)
   assert.match(text, /Letter from d2 · private inbox, number 1/)
+  assert.match(text, /delivery_id: d-1 · version 3/)
   assert.match(text, /The first 4000 of 5000 characters\. Read it whole: list_driver_messages\(after=1, limit=1\)/)
   assert.equal(text.match(/@/g)!.length, 4000)
   assert.ok(text.endsWith(PAUSE_HINT))

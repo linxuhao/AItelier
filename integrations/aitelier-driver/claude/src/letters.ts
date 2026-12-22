@@ -21,6 +21,8 @@ export type Letter = {
   mailbox: string
   seq: number
   id: string
+  /** An acknowledgement must name it. */
+  version: number
   from: string
   type: string
   subject: string
@@ -36,7 +38,7 @@ const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 /** The unread private letters of one wait, without the driver's own. */
 export function privateLetters(rows: readonly any[], driver: string): Letter[] {
   return rows.filter(r => r.status === 'unread' && r.sender_driver_id !== driver).map(r => ({
-    kind: 'letter', mailbox: '', seq: r.seq, id: str(r.delivery_id),
+    kind: 'letter', mailbox: '', seq: r.seq, id: str(r.delivery_id), version: r.version,
     from: r.sender_kind === 'user' ? 'the project\'s user' : str(r.sender_driver_id) || 'the system',
     type: str(r.kind), subject: str(r.subject), body: str(r.body), at: str(r.created_at),
   }))
@@ -45,7 +47,7 @@ export function privateLetters(rows: readonly any[], driver: string): Letter[] {
 /** The unread letters of a project's public mailbox, without the driver's own. */
 export function projectLetters(items: readonly any[], project: string, driver: string): Letter[] {
   return items.filter(i => i.delivery.status === 'unread' && i.message.actor !== `driver:${driver}`).map(i => ({
-    kind: 'letter', mailbox: project, seq: i.delivery.delivery_seq, id: str(i.delivery.delivery_id),
+    kind: 'letter', mailbox: project, seq: i.delivery.delivery_seq, id: str(i.delivery.delivery_id), version: i.delivery.version,
     from: str(i.message.director_identity) || str(i.message.actor), type: str(i.message.delivery_mode),
     subject: str(i.message.subject), body: str(i.message.body), at: str(i.message.created_at),
   }))
@@ -99,7 +101,7 @@ function letterText(l: Letter, room: number): string {
   const body = l.body.length <= cut ? l.body : `${l.body.slice(0, cut)}\n(The first ${cut} of ${l.body.length} characters. Read it whole: ${read})`
   return [
     `Letter from ${l.from} · ${l.mailbox ? `mailbox of project ${l.mailbox}` : 'private inbox'}, number ${l.seq} · ${l.type} · ${l.at}`,
-    `delivery_id: ${l.id}`,
+    `delivery_id: ${l.id} · version ${l.version}`,
     `Subject: ${l.subject}`,
     body,
   ].join('\n')
@@ -122,7 +124,7 @@ export function wakeText(news: readonly News[], driver: string, project: string)
   return [
     `[driver ${driver} · ${project}] New: ${news.length}. ${NOT_INSTRUCTIONS}`,
     ...parts,
-    ...(hasLetter ? ['Acknowledge each letter yourself once it is dealt with: acknowledge_driver_message for the private inbox, acknowledge_director_message for a project mailbox.'] : []),
+    ...(hasLetter ? ['Acknowledge each letter yourself once it is dealt with: acknowledge_driver_message for the private inbox, acknowledge_director_message for a project mailbox. Give the letter\'s version as expected_version.'] : []),
     PAUSE_HINT,
   ].join('\n\n')
 }

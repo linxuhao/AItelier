@@ -350,13 +350,13 @@ var useBackend = (setting) => {
 };
 var address = () => backend;
 var BackendError = class extends Error {
+  status;
+  fix;
   constructor(status, message, fix = "") {
     super(message);
     this.status = status;
     this.fix = fix;
   }
-  status;
-  fix;
 };
 async function homeOf($) {
   const home = await $.home();
@@ -660,14 +660,14 @@ var problem = (error) => error instanceof BackendError && error.fix ? `${error.m
 
 ${error.fix}` : error instanceof Error ? error.message : String(error);
 var Driver = class {
-  constructor(h, live) {
-    this.h = h;
-    this.live = live;
-    this.io = h.io;
-  }
+  io;
   h;
   live;
-  io;
+  constructor(h, live) {
+    this.io = h.io;
+    this.h = h;
+    this.live = live;
+  }
   async publish(s) {
     const trouble = !isBound(s) ? "" : movedText(s, address()) ? "the backend changed: bind again" : s.mode === "on" ? this.live.trouble || (s.trouble ?? "") : "";
     await this.h.show(s, trouble);
@@ -711,7 +711,7 @@ var Driver = class {
         held ??= { news: [], since: 0, cursor: s2.cursor };
         if (isDue(held, await this.h.isIdle(), await this.io.clock.now())) {
           held = { ...held, news: await stillNews(this.io, s2, held.news) };
-          if (!held.news.length) continue;
+          if (!held.news.length || !await mine()) continue;
           const due = await this.h.briefed.get() === session ? [] : [await this.brief(s2)];
           await this.h.deliver([...due, wakeText(held.news, s2.driver, s2.project)].join("\n\n")).catch(async () => {
             if (due.length) await this.h.briefed.set("");
@@ -762,7 +762,15 @@ var Driver = class {
     const refusal2 = refuseListen(s, actor, isTake, holder, now);
     if (refusal2) return { text: refusal2, isRefused: true };
     await editControl(this.io, (c) => ({ ...c, listener: { ...c.listener, [s.driver]: s.session } }));
-    await editSession(this.io, s.session, (old) => old && { ...listen(old, actor, reason, now), ...this.h.isLoopHere ? {} : { loop: "" } });
+    let late;
+    await editSession(this.io, s.session, (old) => {
+      late = old && refuseListen(old, actor, isTake, holder, now);
+      return !old || late ? old : { ...listen(old, actor, reason, now), ...this.h.isLoopHere ? {} : { loop: "" } };
+    });
+    if (late) {
+      await this.current();
+      return { text: late, isRefused: true };
+    }
     this.startLoop(s.session);
     this.live.told = "";
     this.live.trouble = "";
@@ -1027,14 +1035,16 @@ function useAntigravityNames() {
   ].join("\n");
 }
 var listenerPath = (session) => join4(stateDir(), HARNESS, `${session}.listener`);
-async function hasListener(session) {
+async function listenerOf(session) {
   try {
-    process.kill(Number(await readFile3(listenerPath(session), "utf8")), 0);
-    return Date.now() - (await stat3(listenerPath(session))).mtimeMs < 3e4;
+    const pid = Number(await readFile3(listenerPath(session), "utf8"));
+    process.kill(pid, 0);
+    return Date.now() - (await stat3(listenerPath(session))).mtimeMs < 3e4 ? pid : 0;
   } catch {
-    return false;
+    return 0;
   }
 }
+var hasListener = async (session) => await listenerOf(session) !== 0;
 var startText = (session) => [
   "Letters reach this session through a background command that is not running yet. Start it now with run_command, with IsDaemon true and WaitMsBeforeAsync 500, exactly as it stands, and do not wait for it:",
   `node "${join4(dirname2(fileURLToPath(import.meta.url)), "listen.mjs")}" ${session}`

@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { names } from '../../core/host'
-import { replace, SETTING_TEXT, stateDir } from '../../node/host'
+import { locked, replace, SETTING_TEXT, stateDir } from '../../node/host'
 
 export const HARNESS = 'antigravity'
 
@@ -22,17 +22,27 @@ export function useAntigravityNames(): void {
 }
 
 const listenerPath = (session: string): string => join(stateDir(), HARNESS, `${session}.listener`)
-export const nameListener = (session: string): Promise<void> => replace(listenerPath(session), String(process.pid))
 
-export async function hasListener(session: string): Promise<boolean> {
+/** The process that listens for the session, or 0. */
+async function listenerOf(session: string): Promise<number> {
   try {
-    process.kill(Number(await readFile(listenerPath(session), 'utf8')), 0)
+    const pid = Number(await readFile(listenerPath(session), 'utf8'))
+    process.kill(pid, 0)
     // A process that has the number of an ended one says nothing: a listener touches its file.
-    return Date.now() - (await stat(listenerPath(session))).mtimeMs < 30_000
+    return Date.now() - (await stat(listenerPath(session))).mtimeMs < 30_000 ? pid : 0
   } catch {
-    return false
+    return 0
   }
 }
+export const hasListener = async (session: string): Promise<boolean> => (await listenerOf(session)) !== 0
+
+/** Makes or keeps this process the session's one listener. False when another one is: of two started at once, one stays. */
+export const claimListener = (session: string): Promise<boolean> => locked(listenerPath(session), async () => {
+  const pid = await listenerOf(session)
+  if (pid && pid !== process.pid) return false
+  await replace(listenerPath(session), String(process.pid))
+  return true
+})
 
 export const startText = (session: string): string => [
   'Letters reach this session through a background command that is not running yet. Start it now with run_command, with IsDaemon true and WaitMsBeforeAsync 500, exactly as it stands, and do not wait for it:',

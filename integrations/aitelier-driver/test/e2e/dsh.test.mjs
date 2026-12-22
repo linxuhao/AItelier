@@ -19,7 +19,7 @@ const FIXTURE = String.raw`
 import { createRequire } from 'node:module'
 import { appendFileSync } from 'node:fs'
 const require = createRequire(process.env.FIXTURE_ENTRY)
-const { LlmAdapter, createUserMessage } = await import(require.resolve('@deepseek-ai/dsh-llm'))
+const { LlmAdapter, LlmError, createUserMessage } = await import(require.resolve('@deepseek-ai/dsh-llm'))
 export const name = 'driver-fixture'
 export const inject = ['llm', 'agents', 'compaction', 'commands', 'skills']
 const tell = line => appendFileSync(process.env.FIXTURE_LOG, JSON.stringify(line) + '\n')
@@ -33,6 +33,11 @@ export function apply(ctx) {
       const words = options.messages.filter(m => m.role === 'user').map(wordsOf)
       // The plugin's own lines follow the human's words.
       const wish = words.findLast(w => !/^(<driver-brief>|\[driver\] )/.test(w))
+      // The provider refuses the call until the conversation has been compacted.
+      if (options.tools?.length && wish === 'too long now' && !words.some(w => w.includes('SUMMARY'))) {
+        tell({ kind: 'refused' })
+        throw new LlmError('the context is too long', 'CONTEXT_WINDOW_EXCEEDED')
+      }
       const isAsked = last.role === 'user' && /^please (listen|pause)$/.test(wish)
       const block = !options.tools?.length ? { type: 'text', text: 'SUMMARY' }
         : isAsked ? { type: 'tool-call', id: 'c' + Math.random().toString(36).slice(2), name: wish === 'please listen' ? 'driver_listen' : 'driver_pause', arguments: JSON.stringify({ reason: 'the test' }) }
@@ -127,7 +132,8 @@ async function step(name, input) {
   if (error) throw new Error(error)
   return value
 }
-const requests = () => lines().filter(l => l.kind === 'request' && l.tools.length)
+/** The model's calls in the conversation, without those that write a summary. */
+const requests = () => lines().filter(l => l.kind === 'request' && l.tools.length && !l.words.at(-1).includes('CONTEXT CHECKPOINT COMPACTION'))
 const briefs = r => r.words.filter(w => w.includes('<driver-brief>')).length
 const isWake = r => r.words.some((w, i) => i >= r.words.length - 2 && w.startsWith('[driver d1'))
 const state = () => JSON.parse(readFileSync(join(home, '.local/state/aitelier-driver/sessions/root.json'), 'utf8'))
@@ -169,6 +175,16 @@ test('the model opens the letters; two letters are one wake of the idle session'
   assert.equal(woken.length, 1)
   assert.match(woken[0].words.join('\n'), /New: 2\.[\s\S]*Subject: first[\s\S]*Subject: second/)
   assert.equal(backend.world.maxOpenWaits, 1)
+})
+
+test('a compaction in the middle of a step brings the brief back with the same step\'s next request', async () => {
+  const before = requests().length
+  await step('say', 'too long now')
+  assert.equal(lines().filter(l => l.kind === 'refused').length, 1)
+  const after = requests().slice(before)
+  assert.equal(after.length, 1)
+  assert.equal(briefs(after[0]), 1)
+  assert.match(after[0].words.join('\n'), /e341 rule 341 /)
 })
 
 test('after a compaction the conversation holds the brief again', async () => {

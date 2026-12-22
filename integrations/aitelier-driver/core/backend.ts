@@ -18,7 +18,13 @@ export type Who = { driver: string; backend: string }
 
 /** `status` is 0 when the backend did not answer at all. `fix` is what the human can do about it. */
 export class BackendError extends Error {
-  constructor(readonly status: number, message: string, readonly fix = '') { super(message) }
+  readonly status: number
+  readonly fix: string
+  constructor(status: number, message: string, fix = '') {
+    super(message)
+    this.status = status
+    this.fix = fix
+  }
 }
 
 export async function homeOf($: Host): Promise<string> {

@@ -35,7 +35,13 @@ export type Answer = { text: string; isRefused: boolean }
 
 export class Driver {
   private readonly io: Host
-  constructor(private readonly h: Harness, private readonly live: Live) { this.io = h.io }
+  private readonly h: Harness
+  private readonly live: Live
+  constructor(h: Harness, live: Live) {
+    this.io = h.io
+    this.h = h
+    this.live = live
+  }
 
   private async publish(s: Session | undefined): Promise<void> {
     const trouble = !isBound(s) ? '' : movedText(s, address()) ? 'the backend changed: bind again' : s.mode === 'on' ? this.live.trouble || (s.trouble ?? '') : ''
@@ -88,7 +94,8 @@ export class Driver {
         held ??= { news: [], since: 0, cursor: s.cursor }
         if (isDue(held, await this.h.isIdle(), await this.io.clock.now())) {
           held = { ...held, news: await stillNews(this.io, s, held.news) }
-          if (!held.news.length) continue
+          // Another loop may have taken over, or the human closed, while that was asked.
+          if (!held.news.length || !(await mine())) continue
           // Where a wake passes no hook for prompts, a due brief goes with it here.
           const due = (await this.h.briefed.get()) === session ? [] : [await this.brief(s)]
           await this.h.deliver([...due, wakeText(held.news, s.driver, s.project)].join('\n\n')).catch(async () => {
@@ -147,7 +154,16 @@ export class Driver {
     if (refusal) return { text: refusal, isRefused: true }
     // The right first, then the switch: the session that had it closes itself when it sees the change.
     await editControl(this.io, c => ({ ...c, listener: { ...c.listener, [s.driver]: s.session } }))
-    await editSession(this.io, s.session, old => old && { ...listen(old, actor, reason, now), ...(this.h.isLoopHere ? {} : { loop: '' }) })
+    // Judged once more on what the file holds now: the human may have closed by hand since the look above.
+    let late: string | undefined
+    await editSession(this.io, s.session, old => {
+      late = old && refuseListen(old, actor, isTake, holder, now)
+      return !old || late ? old : { ...listen(old, actor, reason, now), ...(this.h.isLoopHere ? {} : { loop: '' }) }
+    })
+    if (late) {
+      await this.current()
+      return { text: late, isRefused: true }
+    }
     this.startLoop(s.session)
     this.live.told = ''
     this.live.trouble = ''

@@ -7,7 +7,7 @@ import { ID } from '../../core/command'
 import { Driver, Live } from '../../core/driver'
 import { backendSetting, nodeHost } from '../../node/host'
 import { clearSent, isUnderWay, markSent, readMemo } from '../../node/memo'
-import { HARNESS, hasListener, nameListener, useAntigravityNames } from './antigravity'
+import { HARNESS, claimListener, useAntigravityNames } from './antigravity'
 
 const run = promisify(execFile)
 const LOOK_MS = 3000
@@ -17,7 +17,7 @@ if (!ID.test(session) || !cli) {
   console.error('Only a session of Antigravity can start this, as a command of its own.')
   process.exit(1)
 }
-if (await hasListener(session)) process.exit(0)
+if (!(await claimListener(session))) process.exit(0)
 
 const live = new Live()
 const driver = new Driver({
@@ -40,14 +40,12 @@ const driver = new Driver({
 
 useAntigravityNames()
 const parent = process.ppid
-await nameListener(session)
 useBackend(await backendSetting())
 // The one before this is gone, though the session may still name its loop.
 await driver.activate().catch(() => undefined)
 for (;;) {
-  // Antigravity ended.
-  if (process.ppid !== parent) process.exit(0)
-  await nameListener(session)
+  // Antigravity ended, or another listener took over while this one stood still.
+  if (process.ppid !== parent || !(await claimListener(session))) process.exit(0)
   useBackend(await backendSetting())
   if (!live.loops.has(session)) await driver.adopt().catch(() => undefined)
   await new Promise(done => setTimeout(done, LOOK_MS))

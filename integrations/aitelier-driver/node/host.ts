@@ -25,7 +25,7 @@ async function versionOf(path: string): Promise<number> {
 const LOCK_STALE_MS = 10_000
 
 /** Runs with the file's lock held; a lock whose owner died is taken after ten seconds. */
-async function locked<T>(path: string, run: () => Promise<T>): Promise<T> {
+export async function locked<T>(path: string, run: () => Promise<T>): Promise<T> {
   const lock = `${path}.lock`
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   for (;;) {

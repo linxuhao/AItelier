@@ -124,7 +124,14 @@ export function apply(ctx: any): void {
     const here = isChild(agent) ? undefined : await at(agent)
     if (!here || here.isBriefed || !agent.session.append) return config
     const text = await here.driver.withPrompt(false)
-    if (text.length) await agent.session.append('user/message', message(text.join('\n\n')), { surfaceOp: 'append' })
+    if (!text.length) return config
+    try {
+      await agent.session.append('user/message', message(text.join('\n\n')), { surfaceOp: 'append' })
+    } catch (error) {
+      // The next prompt carries it.
+      here.isBriefed = false
+      warn(error)
+    }
     return config
   })
 

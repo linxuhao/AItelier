@@ -351,13 +351,13 @@ var useBackend = (setting) => {
 };
 var address = () => backend;
 var BackendError = class extends Error {
+  status;
+  fix;
   constructor(status, message, fix = "") {
     super(message);
     this.status = status;
     this.fix = fix;
   }
-  status;
-  fix;
 };
 async function homeOf($) {
   const home = await $.home();
@@ -585,14 +585,14 @@ var problem = (error) => error instanceof BackendError && error.fix ? `${error.m
 
 ${error.fix}` : error instanceof Error ? error.message : String(error);
 var Driver = class {
-  constructor(h, live2) {
-    this.h = h;
-    this.live = live2;
-    this.io = h.io;
-  }
+  io;
   h;
   live;
-  io;
+  constructor(h, live2) {
+    this.io = h.io;
+    this.h = h;
+    this.live = live2;
+  }
   async publish(s) {
     const trouble = !isBound(s) ? "" : movedText(s, address()) ? "the backend changed: bind again" : s.mode === "on" ? this.live.trouble || (s.trouble ?? "") : "";
     await this.h.show(s, trouble);
@@ -636,7 +636,7 @@ var Driver = class {
         held ??= { news: [], since: 0, cursor: s2.cursor };
         if (isDue(held, await this.h.isIdle(), await this.io.clock.now())) {
           held = { ...held, news: await stillNews(this.io, s2, held.news) };
-          if (!held.news.length) continue;
+          if (!held.news.length || !await mine()) continue;
           const due = await this.h.briefed.get() === session2 ? [] : [await this.brief(s2)];
           await this.h.deliver([...due, wakeText(held.news, s2.driver, s2.project)].join("\n\n")).catch(async () => {
             if (due.length) await this.h.briefed.set("");
@@ -687,7 +687,15 @@ var Driver = class {
     const refusal2 = refuseListen(s, actor, isTake, holder, now);
     if (refusal2) return { text: refusal2, isRefused: true };
     await editControl(this.io, (c) => ({ ...c, listener: { ...c.listener, [s.driver]: s.session } }));
-    await editSession(this.io, s.session, (old) => old && { ...listen(old, actor, reason, now), ...this.h.isLoopHere ? {} : { loop: "" } });
+    let late;
+    await editSession(this.io, s.session, (old) => {
+      late = old && refuseListen(old, actor, isTake, holder, now);
+      return !old || late ? old : { ...listen(old, actor, reason, now), ...this.h.isLoopHere ? {} : { loop: "" } };
+    });
+    if (late) {
+      await this.current();
+      return { text: late, isRefused: true };
+    }
     this.startLoop(s.session);
     this.live.told = "";
     this.live.trouble = "";
@@ -976,15 +984,21 @@ function useAntigravityNames() {
   ].join("\n");
 }
 var listenerPath = (session2) => join3(stateDir(), HARNESS, `${session2}.listener`);
-var nameListener = (session2) => replace(listenerPath(session2), String(process.pid));
-async function hasListener(session2) {
+async function listenerOf(session2) {
   try {
-    process.kill(Number(await readFile3(listenerPath(session2), "utf8")), 0);
-    return Date.now() - (await stat3(listenerPath(session2))).mtimeMs < 3e4;
+    const pid = Number(await readFile3(listenerPath(session2), "utf8"));
+    process.kill(pid, 0);
+    return Date.now() - (await stat3(listenerPath(session2))).mtimeMs < 3e4 ? pid : 0;
   } catch {
-    return false;
+    return 0;
   }
 }
+var claimListener = (session2) => locked(listenerPath(session2), async () => {
+  const pid = await listenerOf(session2);
+  if (pid && pid !== process.pid) return false;
+  await replace(listenerPath(session2), String(process.pid));
+  return true;
+});
 
 // antigravity/adapter/main-listen.ts
 var run = promisify(execFile);
@@ -995,7 +1009,7 @@ if (!ID.test(session) || !cli) {
   console.error("Only a session of Antigravity can start this, as a command of its own.");
   process.exit(1);
 }
-if (await hasListener(session)) process.exit(0);
+if (!await claimListener(session)) process.exit(0);
 var live = new Live();
 var driver = new Driver({
   io: nodeHost({ id: async () => session, cwd: async () => (await readMemo(HARNESS, session))?.cwd ?? "" }),
@@ -1016,12 +1030,10 @@ var driver = new Driver({
 }, live);
 useAntigravityNames();
 var parent = process.ppid;
-await nameListener(session);
 useBackend(await backendSetting());
 await driver.activate().catch(() => void 0);
 for (; ; ) {
-  if (process.ppid !== parent) process.exit(0);
-  await nameListener(session);
+  if (process.ppid !== parent || !await claimListener(session)) process.exit(0);
   useBackend(await backendSetting());
   if (!live.loops.has(session)) await driver.adopt().catch(() => void 0);
   await new Promise((done) => setTimeout(done, LOOK_MS));

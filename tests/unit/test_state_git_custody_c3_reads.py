@@ -1099,6 +1099,93 @@ def test_get_attempt_public_coexistence_and_effective_projection_boundary(
                 & set(state_privacy.PROJECTIONS))
 
 
+def test_effective_custody_projection_same_project_semantics_and_indexed_exists(service):
+    """The effective custody projection keeps same-project attempt semantics and
+    probes state_attempts through the indexed artifact_ref EXISTS lookup, not a
+    correlated IN that rescans every attempt of the project per custody row."""
+    from core import state_privacy
+
+    same_project = "a" * 40
+    shared = "b" * 40
+    no_attempt = "c" * 40
+    unopened = "d" * 40
+    unopened_ref = "e" * 40
+    repeated = "f" * 40
+    released_commit = "1" * 40
+
+    _external_attempt(service, "project-a", "review", commit=same_project)
+    _insert_custody(service, "project-a", same_project, "2" * 40, "3" * 64)
+
+    # project-a and project-b both have a custody row for this commit, while
+    # only project-a's attempt references it: same-project semantics project
+    # only project-a's row, even though both projects are opened.
+    _external_attempt(service, "project-a", "review2", commit=shared)
+    _insert_custody(service, "project-a", shared, "4" * 40, "5" * 64)
+    _insert_custody(service, "project-b", shared, "6" * 40, "7" * 64)
+
+    # No attempt anywhere references this custody row.
+    _insert_custody(service, "project-a", no_attempt, "8" * 40, "9" * 64)
+
+    # Custody row and attempt both belong to an unopened project.
+    _external_attempt(service, "project-c", "review", commit=unopened)
+    _insert_custody(service, "project-c", unopened, "0" * 40, "1" * 64)
+
+    # Opened project-a owns the custody row, but only unopened project-c's
+    # attempt references the commit: the same-project probe excludes it.
+    _external_attempt(service, "project-c", "review2", commit=unopened_ref)
+    _insert_custody(service, "project-a", unopened_ref, "a" * 40, "b" * 64)
+
+    # Two attempts of the same project reference one custody commit; the row
+    # appears once, not once per referencing attempt.
+    _external_attempt(service, "project-a", "review3", commit=repeated)
+    _external_attempt(service, "project-a", "review4", commit=repeated)
+    _insert_custody(service, "project-a", repeated, "c" * 40, "d" * 64)
+
+    # Released custody row of an opened project with a same-project attempt.
+    _external_attempt(service, "project-b", "review", commit=released_commit)
+    _insert_custody(service, "project-b", released_commit, "e" * 40, "f" * 64,
+                    state="released", released_at=NOW)
+
+    service.open_project("project-a")
+    service.open_project("project-b")
+    public = _public_service(service)
+    with public.store.transaction() as conn:
+        projected = [tuple(row) for row in conn.execute(
+            "SELECT project_id, commit_sha, tree_sha, closure_sha256, released_at "
+            f"FROM {state_privacy.ARTIFACT_EFFECTIVE_PROJECTION}").fetchall()]
+    assert sorted(projected) == sorted([
+        ("project-a", same_project, "2" * 40, "3" * 64, None),
+        ("project-a", shared, "4" * 40, "5" * 64, None),
+        ("project-a", repeated, "c" * 40, "d" * 64, None),
+        ("project-b", released_commit, "e" * 40, "f" * 64, NOW),
+    ])
+
+    # Deterministic plan witness: capture the exact CREATE TEMP TABLE statement
+    # _arm executes and assert its plan probes state_attempts through
+    # state_attempts_artifact_ref with no correlated rescan.
+    statements = []
+    raw = sqlite3.connect(service.db.db_path)
+    try:
+        raw.set_trace_callback(statements.append)
+        state_privacy._arm(raw, None)
+    finally:
+        raw.close()
+    creates = [sql for sql in statements
+               if state_privacy.ARTIFACT_EFFECTIVE_PROJECTION in sql
+               and sql.lstrip().upper().startswith("CREATE")]
+    assert len(creates) == 1
+    probe = sqlite3.connect(service.db.db_path)
+    try:
+        plan = [row[3] for row in probe.execute("EXPLAIN QUERY PLAN " + creates[0])]
+    finally:
+        probe.close()
+    plan_text = "\n".join(plan)
+    assert any("state_attempts_artifact_ref" in detail for detail in plan), plan_text
+    assert not any("state_attempts_node" in detail for detail in plan), plan_text
+    assert not any("CORRELATED LIST SUBQUERY" in detail.upper()
+                   for detail in plan), plan_text
+
+
 @pytest.mark.parametrize("ledger", ["old", "new"])
 def test_get_attempt_released_only_without_present_custody_and_actor_disclosure(
         service, ledger):

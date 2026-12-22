@@ -471,13 +471,16 @@ def _arm(connection, notebook):
             f"WHERE project_id IN ({_OPENED}))")
         readable[CUSTODY_RELEASE_PUBLIC_PROJECTION] = CUSTODY_RELEASE_PUBLIC_COLUMNS
     if "state_git_custody" in present:
+        # EXISTS resolves each custody row's same-project attempt through
+        # state_attempts_artifact_ref (artifact_ref=?), instead of rescanning
+        # every attempt of the project per custody row with a correlated IN.
         connection.execute(
             f"CREATE TEMP TABLE {ARTIFACT_EFFECTIVE_PROJECTION} AS "
             "SELECT c.project_id, c.commit_sha, c.tree_sha, c.closure_sha256, "
             "c.released_at FROM main.state_git_custody c "
-            f"WHERE c.project_id IN ({_OPENED}) AND c.commit_sha IN ("
-            "SELECT a.artifact_ref FROM main.state_attempts a "
-            f"WHERE a.project_id=c.project_id AND a.project_id IN ({_OPENED}))")
+            f"WHERE c.project_id IN ({_OPENED}) AND EXISTS ("
+            "SELECT 1 FROM main.state_attempts a "
+            "WHERE a.artifact_ref=c.commit_sha AND a.project_id=c.project_id)")
         readable[ARTIFACT_EFFECTIVE_PROJECTION] = ARTIFACT_EFFECTIVE_COLUMNS
     if notebook is not None:
         opened = connection.execute(

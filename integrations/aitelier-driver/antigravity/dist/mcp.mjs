@@ -1067,7 +1067,7 @@ var startText = (session) => [
 ].join("\n");
 
 // antigravity/plugin.json
-var version = "0.2.0";
+var version = "0.3.0";
 
 // antigravity/adapter/main-mcp.ts
 useAntigravityNames();

@@ -1,6 +1,6 @@
 {
   "name": "aitelier-driver-dsh",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Makes a DSH session that a human leads a steady AItelier driver: identity, state after a compaction, a letter switch and the release check.",
   "license": "MIT",
   "repository": {

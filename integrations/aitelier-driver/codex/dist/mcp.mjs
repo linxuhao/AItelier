@@ -1038,7 +1038,7 @@ function useCodexNames() {
 }
 
 // codex/.codex-plugin/plugin.json
-var version = "0.2.0";
+var version = "0.3.0";
 
 // codex/adapter/main-mcp.ts
 var run = promisify(execFile);

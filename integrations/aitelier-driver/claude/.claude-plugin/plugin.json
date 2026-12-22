@@ -1,6 +1,6 @@
 {
   "name": "aitelier-driver",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Lets a Claude Code session work as an AItelier driver: it knows who it is, picks up after a compaction, and is woken by its letters only while the switch is on.",
   "author": {
     "name": "linxuhao",

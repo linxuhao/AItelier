@@ -9,6 +9,7 @@ named the director and the game checkout by hand and went stale; this one names 
 - One writer per checkout and one controller per run. No `commit -a`, broad kills or shared GPU changes; force push and public releases need the owner's explicit authorization.
 - Production pipeline checkpoints=ask; use `debugctl.py await PROJECT --run RUN --follow`, no polling.
 - Run AItelier pytest only in a throwaway container (`docker run --rm ... aitelier:latest`, network none, 2 CPU / 2 GiB, one worker, at most 4 at once), never inside the production `aitelier` container — on 2026-09-23 a batch of suites there OOM-killed uvicorn. `docker exec aitelier` is only for git worktree add/remove, rev-parse, status and py_compile.
+- Before merging, pushing or restarting AItelier itself: `docs/release-checks.md`.
 - Independent tests must validate the final commit. Zero-assertion/skipped/blind gates do not pass; first failure evidence stays visible.
 - Commercial source and full content remain private. Only reviewed public/ manifests may publish; no complete PCK or copied design/. Old publicly released history cannot be assumed withdrawn.
 - Verify and print current timestamp before user-facing responses. Keep the State DAG current on assignment/queue/run changes.

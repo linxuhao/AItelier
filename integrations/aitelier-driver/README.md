@@ -6,7 +6,8 @@ token of its own. The plugin
 
 - binds the session to a driver, and puts the driver's state (tasks held, note index, standing
   guidance) back in front of the model after a compaction or a reopening;
-- wakes the session when a letter to the driver comes, but only while the letter switch is on.
+- wakes the session when a letter to the driver comes, but only while the letter switch is on;
+- has a check list for merges, releases and restarts, which takes its specifics from your project.
 
 You do not need it to use AItelier, nor to call its tools from Claude Code: the MCP server alone
 does that. It is for sessions that work with other drivers or directors over hours or days.
@@ -109,6 +110,24 @@ in AItelier, and your next words carry their number.
 /driver pause [session|all]                            close by hand: this session, another, or all
 /driver stop                                           close by hand and unbind
 /driver list                                           every bound session on this machine
+```
+
+## The release check
+
+`/aitelier-driver:release-check merge <commit>`, or `... restart <service>`, or your own words: the
+model checks whether that merge, push, release or restart is ready, reports each point as met, not
+met or unknown with its evidence, and looks again afterwards. It also starts this by itself before
+such an action. It approves nothing and needs no binding.
+
+The skill holds general questions only. What your project requires comes from the project: put it
+under a "Release checks" heading in its `AGENTS.md` or `CLAUDE.md`, or in a file one of them names.
+For example:
+
+```
+## Release checks
+- `make test` passes on the merged result.
+- A user-visible change has a line in CHANGELOG.md.
+- Restarting the worker cuts running jobs off: `bin/jobs --running` must be empty.
 ```
 
 ## What it costs

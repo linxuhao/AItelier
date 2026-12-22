@@ -12,7 +12,8 @@ approval. For a project that AItelier works on, use that project's own rules ins
 - Take top-level `final/`, `logs/` and review reports out of a candidate branch before it is merged.
 - The repository is public: no names or facts of other State projects, no State dumps, no host names.
 - The backend container mounts the checkout at `/app`. A merge there changes files under a running
-  backend. Python already loaded stays as it was; files the backend reads during use change at once. If the two do not fit together, merge and restart in one window.
+  backend. Python already loaded stays as it was; files the backend reads during use change at
+  once. If the two do not fit together, merge and restart in one window.
 
 ## What a change needs
 

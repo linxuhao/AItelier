@@ -41,8 +41,8 @@ what it would show and how long it takes, and let the user choose. Until then it
 - Did the user approve this action, on this exact version? An approval of an earlier version or of
   another step does not count.
 - Did someone other than the author review exactly this version?
-- What becomes visible to whom? Look through what is new for keys, personal data and private names (name the file, do not print the value),
-  above all when the destination is public.
+- What becomes visible to whom? Look through what is new for keys, personal data and private names,
+  above all when the destination is public. Name the file of a key; do not print the key.
 - What is the way back, and does it work without the thing that is about to change?
 
 **A merge or a push**

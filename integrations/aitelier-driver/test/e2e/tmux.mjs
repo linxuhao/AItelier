@@ -25,6 +25,13 @@ export function terminal(name, cwd, env, argv) {
       tmux('send-keys', '-t', 't', 'Enter')
     },
     key: k => tmux('send-keys', '-t', 't', k),
-    stop() { try { tmux('kill-server') } catch {} },
+    stop() {
+      try { tmux('kill-server') } catch {}
+      // It answers before it has ended, and a session started meanwhile would go down with it.
+      for (let tries = 0; tries < 50; tries++) {
+        try { tmux('list-sessions') } catch { return }
+        execFileSync('sleep', ['0.1'])
+      }
+    },
   }
 }

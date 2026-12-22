@@ -8,9 +8,8 @@ approval. For a project that AItelier works on, use that project's own rules ins
 - `python3 scripts/gate_modes.py --mode targeted --changed <paths>` names the tests a change needs,
   or refuses and prescribes `merge`, the whole suite (`tests/README.md`, "Gate modes"). They run on
   the merged result in a throwaway container, never in the production one; `AGENTS.md` has the limits.
-- One exception: a change confined to `integrations/aitelier-driver` and Markdown needs `npm test` in
-  that folder, on the host, and the whole-tree guards that `targeted` names. No Python test names
-  that folder.
+- A change to `integrations/aitelier-driver` needs `npm test` in that folder as well, on a machine
+  with Claude Code: the image has no `claude`.
 - Take top-level `final/`, `logs/` and `reports/` out of a candidate branch before it is merged.
 - The repository is public: no names or facts of other State projects, no State dumps, no host names.
 - The backend container mounts the checkout at `/app`. A merge there changes files under a running
@@ -21,7 +20,7 @@ approval. For a project that AItelier works on, use that project's own rules ins
 
 | Changed | Needs |
 |---|---|
-| docs and tests, also those under `integrations/` | nothing |
+| docs and tests, also those under `integrations/`, except what `integrations/aitelier-driver` ships | nothing |
 | Python the backend loads, `agent_configs/`, `model_routes.json` | recreate the backend |
 | anything under `web/` that is built, `Dockerfile`, `pyproject.toml` | build the backend image, then recreate |
 | `docker/godot` | recreate the Godot sidecar; after a change to `Dockerfile.godot`, build it first |
@@ -29,7 +28,7 @@ approval. For a project that AItelier works on, use that project's own rules ins
 | `core/dsh_host.py` | restart the DSH host |
 | `core/dsh_driver.py` and what it imports | both: the DSH host and the backend load it |
 | the DSH version or its lock file, `deploy/install_dsh_host.py` | run the installer again (`docs/dsh-driver.md`), and build the backend image |
-| `integrations/aitelier-driver` | no service; each user runs `claude plugin update aitelier-driver@aitelier` and restarts Claude Code. Without a new `version` in `plugin.json` they get nothing |
+| `integrations/aitelier-driver`, its skills included | no service; each user runs `claude plugin update aitelier-driver@aitelier` and restarts Claude Code. Without a new `version` in `plugin.json` they get nothing |
 
 | Action | Command | Interrupts |
 |---|---|---|
@@ -40,8 +39,9 @@ approval. For a project that AItelier works on, use that project's own rules ins
 
 ## Before a restart
 
-- `observe_deployment_quiescence` names the work in progress on the backend and the sidecars. It
-  leaves out details, and a quiet answer is not permission.
+- The MCP tool `observe_deployment_quiescence` names the work in progress: on the backend, on the
+  sidecars, and external attempts and leases in State. It is a write tool, needs a backend that has
+  finished starting, and leaves out commands and error texts. A quiet answer is not permission.
 - Directors with running child sessions or watched jobs agree to the time.
 
 ## After a restart

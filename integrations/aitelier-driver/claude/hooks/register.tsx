@@ -23,8 +23,8 @@ const S = {
   isIdle: true,
   /** The session that was offered the tools. */
   toolsFor: '',
-  /** The one loop that runs in this copy of the module. */
-  loop: undefined as { id: string; session: string } | undefined,
+  /** The sessions whose loop runs in this copy of the module: the one a process left goes on until its wait ends. */
+  loops: new Set<string>(),
   /** Why the loop is not receiving at the moment, for the band and the status. */
   trouble: '',
   /** The last line about letters that came while closed: the same one is not said twice. */
@@ -51,9 +51,9 @@ async function current($: $): Promise<Session | undefined> {
  * not wait on beside it: a reload cuts its request off (measured on 2.1.355).
  */
 function startLoop($: $, session: string) {
-  if (S.loop?.session === session) return
+  if (S.loops.has(session)) return
+  S.loops.add(session)
   const id = Math.random().toString(36).slice(2)
-  S.loop = { id, session }
   $.clock.after(1, () => void receive($, session, id).catch(() => undefined))
 }
 
@@ -118,7 +118,7 @@ async function receive($: $, session: string, loop: string) {
       await $.clock.sleep(ms)
     }
   }
-  if (S.loop?.id === loop) S.loop = undefined
+  S.loops.delete(session)
   if ((await $.session.id()) !== session) return
   const s = await current($)
   // Opened again while this one was ending, perhaps after a new binding.
@@ -133,7 +133,7 @@ async function open($: $, actor: Actor, isTake: boolean, reason: string): Promis
   const moved = movedText(s, address())
   if (moved) return { text: moved, isRefused: true }
   const now = await $.clock.now()
-  if (isAlive(s, now) && S.loop?.session === s.session) return { text: 'Already receiving.', isRefused: false }
+  if (isAlive(s, now) && S.loops.has(s.session)) return { text: 'Already receiving.', isRefused: false }
   const holderId = (await readControl($)).listener[s.driver]
   const holder = holderId && holderId !== s.session ? await readSession($, holderId) : undefined
   const refusal = refuseListen(s, actor, isTake, holder, now)

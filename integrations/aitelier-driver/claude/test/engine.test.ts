@@ -495,6 +495,27 @@ function receiving(w: World) {
   w.files.set(`${STATE}/control.json`, { version: 9001, text: JSON.stringify({ v: 1, pausedAll: 0, paused: {}, listener: { d1: A } }) })
 }
 
+test('leaving a session that receives and coming back within its wait leaves it one loop', async ($, on) => {
+  const w = await bound($, on)
+  await drive($, w, 'listen')
+  await pass(w, 10)
+  await reopen($, w, B)
+  await drive($, w, 'bind d1 p1')
+  await drive($, w, 'listen --take')
+  await pass(w, 10)
+  await reopen($, w, A)
+  await drive($, w, 'listen --take')
+  await pass(w, 10)
+  // The first wait of A and the one of B, which the engine does not cut off.
+  expect([w.openWaits, w.maxOpenWaits]).toEqual([2, 2])
+  await pass(w, 60)
+  w.maxOpenWaits = w.openWaits
+  send(w)
+  await pass(w, 200)
+  expect([w.maxOpenWaits, w.wakes.length]).toEqual([1, 1])
+  expect(file(w, A).mode).toBe('on')
+})
+
 test('after a reload the new loop takes the place of the one the old copy left in the file', async ($, on) => {
   const w = world(on)
   receiving(w)

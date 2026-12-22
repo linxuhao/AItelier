@@ -1,0 +1,10 @@
+{
+  "name": "aitelier-driver-monorepo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync": "node scripts/sync-core.mjs",
+    "check": "node scripts/sync-core.mjs --check",
+    "test": "node scripts/sync-core.mjs --check && node --import ./test/unit/resolve.mjs --test 'test/unit/*.spec.ts' && claude plugin test claude"
+  }
+}

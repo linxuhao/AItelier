@@ -998,6 +998,9 @@ var driver = new Driver({
 }, live);
 useAntigravityNames();
 var parent = process.ppid;
+await nameListener(session);
+useBackend(await backendSetting());
+await driver.activate().catch(() => void 0);
 for (; ; ) {
   if (process.ppid !== parent) process.exit(0);
   await nameListener(session);

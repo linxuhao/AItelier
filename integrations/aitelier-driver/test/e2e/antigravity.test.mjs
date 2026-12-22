@@ -68,9 +68,13 @@ const isReady = () => until('agy is ready', () => {
 test('/driver answers by itself: the guide, then the binding, and no model is called', async () => {
   agy.start()
   await isReady()
-  await agy.type('/driver')
-  // The first Enter takes the command from agy's menu.
-  await sleep(500)
+  // agy knows the command once its plugins are loaded. The first Enter takes it from the menu.
+  await until('the command is known', async () => {
+    agy.key('C-u')
+    await agy.type('/driver')
+    await sleep(1500)
+    return agy.screen().includes('> /aitelier-driver:driver')
+  }, 40)
   agy.key('Enter')
   await screenHas('Bind this session: /driver bind d1 <project>')
   await agy.type('/driver bind d1 p1')
@@ -87,6 +91,16 @@ test('the next prompt carries the brief, whole and once', async () => {
   await sleep(1000)
   assert.equal(readdirSync(join(stateDir, 'antigravity')).filter(f => f.endsWith('.json')).length, 1)
   assert.equal(backend.world.requests.filter(r => r.action === 'driver_note_index').length, 2, 'the binding and the one brief')
+})
+
+test('after a compaction the conversation holds the brief again', async () => {
+  const before = transcript().length
+  await agy.type('/compact')
+  await until('the summary', () => transcript().slice(before).some(s => s.type === 'CHECKPOINT'), 40)
+  await until('agy is ready', () => agy.screen().trimEnd().split('\n').at(-1).includes('for shortcuts'))
+  await agy.type('Which driver are you now, and what is the number of the last rule in your driver note index? Answer from the brief as NUMBER/ID, without tools.')
+  await screenHas('341/d1')
+  assert.equal(backend.world.requests.filter(r => r.action === 'driver_note_index').length, 3)
 })
 
 test('the model opens the letters and starts the listener; two letters are one wake', async () => {
@@ -116,6 +130,21 @@ test('closed by hand, the model cannot open; the human can', async () => {
   await agy.type('/driver listen')
   await screenHas('Receiving for d1')
   await until('the wake', () => state().wakes.count === 2, 60)
+})
+
+test('a session that is opened again receives once its model has started the listener', async () => {
+  const { session } = state()
+  agy.stop()
+  await until('no wait is left', () => backend.world.openWaits === 0, 60)
+  agy.start('--conversation', session)
+  await isReady()
+  await agy.type('Do what the system message says about letters, then stop.')
+  await until('one wait', () => backend.world.openWaits === 1, 60)
+  const { count } = state().wakes
+  await sleep(4000)
+  backend.letter('after the reopening')
+  await until('the wake', () => state().wakes.count > count, 30)
+  await until('the wake is in the conversation', () => said('Subject: after the reopening') >= 1)
 })
 
 test('the token is in no file but its own, and no hook failed', () => {

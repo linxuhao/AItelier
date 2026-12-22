@@ -1,0 +1,12 @@
+{
+  "name": "aitelier",
+  "interface": { "displayName": "AItelier" },
+  "plugins": [
+    {
+      "name": "aitelier-driver",
+      "source": { "source": "local", "path": "./integrations/aitelier-driver/codex" },
+      "policy": { "installation": "AVAILABLE" },
+      "category": "Productivity"
+    }
+  ]
+}

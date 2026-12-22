@@ -40,6 +40,10 @@ const driver = new Driver({
 
 useAntigravityNames()
 const parent = process.ppid
+await nameListener(session)
+useBackend(await backendSetting())
+// The one before this is gone, though the session may still name its loop.
+await driver.activate().catch(() => undefined)
 for (;;) {
   // Antigravity ended.
   if (process.ppid !== parent) process.exit(0)

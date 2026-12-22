@@ -2,7 +2,7 @@
 // A fixture plugin in the same process is the model and the human. DSH is found at $DSH_ENTRY, else
 // where AItelier installs it; without one the test fails.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -202,6 +202,18 @@ test('a session that is opened again goes on receiving and gets its brief', asyn
   assert.match(requests().at(-1).words.join('\n'), /Subject: third/)
   await step('say', 'please pause')
   assert.equal(state().mode, 'auto')
+})
+
+test('pause all from another program closes this session by hand', async () => {
+  assert.match((await step('command', '/driver listen')).text, /Receiving for d1/)
+  const answer = execFileSync(process.execPath, [fileURLToPath(new URL('../../codex/dist/hook.mjs', import.meta.url))], {
+    env: { PATH: process.env.PATH, HOME: home }, encoding: 'utf8',
+    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'a-codex-session', cwd: home, prompt: '$driver pause all' }),
+  })
+  assert.match(answer, /Closed by hand in every bound session \(1\)/)
+  assert.match((await step('command', '/driver')).text, /closed by hand/)
+  await step('say', 'please listen')
+  assert.match(requests().at(-1).results.at(-1), /Only the human can open them again/)
 })
 
 test('the token is in no file but its own', async () => {

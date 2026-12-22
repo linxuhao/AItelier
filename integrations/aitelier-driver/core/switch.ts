@@ -89,7 +89,10 @@ export const unbind = (s: Session, now: number): Session =>
 export function settle(s: Session, control: Control, now: number, backend = s.backend): Session {
   if (!isBound(s)) return s
   const pausedAt = Math.max(control.pausedAll, control.paused[s.session] ?? 0)
-  if (pausedAt > s.modeAt) return { ...set(s, 'manual', 'human', 'closed from another session', now), modeAt: pausedAt }
+  if (pausedAt > s.modeAt) {
+    const reason = pausedAt === control.pausedAll ? '/driver pause all' : 'closed from another session'
+    return { ...set(s, 'manual', 'human', reason, now), modeAt: pausedAt }
+  }
   if (s.mode === 'on' && s.backend !== backend) return set(s, 'auto', 'system', 'the backend setting changed', now)
   if (s.mode === 'on' && control.listener[s.driver] !== s.session) {
     return set(s, 'auto', 'system', `session ${short(control.listener[s.driver] ?? '?')} took over`, now)

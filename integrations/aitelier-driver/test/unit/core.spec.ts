@@ -52,6 +52,7 @@ test('a manual close survives a new binding, an unbinding and a reread; an open 
 test('pause all closes by hand every session bound before it, open or not, and none bound after', () => {
   const control = { ...holding('aaaaaaaa-1'), pausedAll: 500 }
   assert.equal(settle(listen(fresh(), 'model', '', 200), control, 9000).mode, 'manual')
+  assert.equal(settle(fresh(), control, 9000).reason, '/driver pause all')
   assert.equal(settle(fresh(), control, 9000).mode, 'manual')
   assert.equal(settle(fresh('bbbbbbbb-1', 600), control, 9000).mode, 'auto')
   // Opened again by the human afterwards: the old command does not come back.
@@ -61,6 +62,7 @@ test('pause all closes by hand every session bound before it, open or not, and n
 test('pausing one session from another closes that one alone', () => {
   const control = { ...EMPTY_CONTROL, paused: { 'aaaaaaaa-1': 500 } }
   assert.equal(settle(fresh(), control, 600).mode, 'manual')
+  assert.equal(settle(fresh(), control, 600).reason, 'closed from another session')
   assert.equal(settle(fresh('bbbbbbbb-1'), control, 600).mode, 'auto')
 })
 

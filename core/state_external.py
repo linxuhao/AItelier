@@ -16,7 +16,8 @@ import time
 from urllib.parse import unquote, urlparse
 
 from core.state_graph import StateConflict, StateGraphError, digest, integer, key, now, text
-from core import driver_presence, state_report_integrity
+from core import driver_presence
+from core import state_report_integrity
 from core.drivers import actor_continues
 from core.state_attempts import _public, release_bound_claims
 from core.state_claims import ClaimError

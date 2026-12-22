@@ -584,7 +584,6 @@ def test_repair_mismatch_refuses_and_leaves_corrupt_repository_unchanged(
         _deliver(service, "project-a", commit, wrong_bundle)
     assert _repo_snapshot(project_repo) == before
 
-    assert _repo_snapshot(project_repo) == before
     assert custody.ref_value(project_repo, custody.custody_ref(commit)) == commit
     assert _git(project_repo, "fsck", "--strict", "--no-reflogs",
                 check=False).returncode != 0

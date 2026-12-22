@@ -82,7 +82,9 @@ TEST_INTENTIONAL_REPEATS = [
     # Custody tests: c1 calls initialize twice to prove idempotence; c2 and
     # c3_hardening call sweep_intakes twice after the thread join (a re-sweep
     # that must find nothing new), so each repeat is the point.
+    # marker test also calls initialize twice to prove idempotence (schema unchanged).
     ("tests/unit/test_state_git_custody_c1.py", 'initialize(service.db, SCHEMA)', 1),
+    ("tests/unit/test_state_git_custody_migration_marker.py", 'initialize(service.db, SCHEMA)', 1),
     ("tests/unit/test_state_git_custody_c2.py", 'intake.sweep_intakes(service.store)', 1),
     ("tests/unit/test_state_git_custody_c3_hardening.py", 'intake.sweep_intakes(service.store)', 1),
     # Two refusal CASES with two different argument shapes (`node_key`, then
@@ -146,7 +148,7 @@ def test_named_test_repeats_are_pinned_and_current():
     # The length is pinned as well: a silently DROPPED entry is invisible to the
     # equality above (its site would simply stop being a repeat), so the list's
     # size is written down here too.
-    assert len(TEST_INTENTIONAL_REPEATS) == 30
+    assert len(TEST_INTENTIONAL_REPEATS) == 31
 
 
 

@@ -38,15 +38,32 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # measurement that decided it. Each was measured in the gate's own shape and
 # fails there, so declaring one turns a documented absence into a red gate --
 # which measures nothing and hides which suite is broken.
-# Empty on purpose. The one entry this table ever held,
-# "integrations/dsh-director", was re-measured in the gate's own shape: the
-# whole 23-file suite ran in 135 s with 464 tests / 463 pass / 1 fail / 0
-# cancelled, and the single red was structural -- the plugin's boundary walk
-# reported the `package-lock.json` that the gate's own `npm install` had just
-# written as an undeclared file. With that lockfile kept out of the walk (it is
-# generated, never shipped source) a gate-shaped install followed by `npm test`
-# is green, so the directory belongs in node_projects.json, not here.
-EXCEPTIONS = {}
+# The one entry this table previously held, "integrations/dsh-director", was
+# re-measured in the gate's own shape: the whole 23-file suite ran in 135 s with
+# 464 tests / 463 pass / 1 fail / 0 cancelled, and the single red was structural
+# -- the plugin's boundary walk reported the `package-lock.json` that the gate's
+# own `npm install` had just written as an undeclared file. With that lockfile
+# kept out of the walk (it is generated, never shipped source) a gate-shaped
+# install followed by `npm test` is green, so that directory belongs in
+# node_projects.json, not here. The entry below is the current one.
+EXCEPTIONS = {
+    "integrations/aitelier-driver": {
+        "reason": (
+            "the driver-plugin merge added this package.json, whose `npm test` "
+            "chain ends in `claude plugin test claude`; the gate image "
+            "(aitelier:latest) carries node/npm but no `claude` CLI, so the "
+            "suite cannot pass in the gate and declaring it in "
+            "node_projects.json would make the node gate red/park"
+        ),
+        "evidence": (
+            "gate-shaped run (`docker run --rm --network none --cpus 2 "
+            "--memory 2g --init -u 1000:1000`, node v24.24.0 / npm 9.2.0) of "
+            "`npm test`: `sync-core --check` passed, node --test ran 17 tests "
+            "with 17 pass / 0 fail / 0 cancelled, then `claude plugin test "
+            "claude` failed with `sh: 1: claude: not found`, npm test rc 127"
+        ),
+    },
+}
 
 # Evidence must carry a number from a run, not a feeling about the code -- and
 # the number has to be one only a FAILING run produces. `rc 0` is a suite that

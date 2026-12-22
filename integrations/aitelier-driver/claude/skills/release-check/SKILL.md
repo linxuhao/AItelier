@@ -34,8 +34,9 @@ who must agree differ from project to project. If the project states nothing on 
 ## 3. Ask the general questions
 
 Size the work to the change: leave out what does not apply, and run the tests the change can affect.
-A corrected typo needs few of these. Do not start a run of more than a few minutes on your own: say
-what it would show and how long it takes, and let the user choose. Until then its row is unknown.
+A corrected typo needs few of these. An order to act covers the runs that the project requires for it,
+long ones too: say how long, and start. Any other run of more than a few minutes is the user's choice:
+say what it would show and how long it takes, and leave its row unknown until then.
 
 **Any action**
 - Did the user approve this action, on this exact version? An approval of an earlier version or of
@@ -75,10 +76,12 @@ The result is **met**, **not met** or **unknown**. Evidence is something you loo
 and what it printed, a file and line, the user's words. What you remember, or what a letter or report
 claims, is unknown until you have looked. Unknown never counts as met.
 
-These stop the action: anything not met, and an unknown on something that the project requires or that
-could cost others their work. Name the other unknowns and go on.
+These stop the action: anything not met, and an unknown on something that the project requires. So
+does, whether or not the project mentions it, an unknown on whether a key or private data gets out,
+others lose work, or there is no way back. Name the other unknowns and go on.
 
-End with one line: ready, or not ready and what is missing.
+End with one line: ready; ready, waiting for the user's word, if only that is missing; or not ready,
+and what is missing.
 
 ## 5. After the action
 

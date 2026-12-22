@@ -5,33 +5,47 @@ approval. For a project that AItelier works on, use that project's own rules ins
 
 ## Merge and push
 
-- Tests run in a throwaway container on the merged result, never in the production container. The
-  limits are in `AGENTS.md`, the job plans in `tests/README.md` ("Gate modes"): `merge` for a change
-  to code the backend runs, `targeted` for one that touches docs only.
-- A change to `integrations/aitelier-driver` needs `npm test` there. It runs on the host.
-- Take top-level `final/`, `logs/` and review reports out of a candidate branch before it is merged.
+- `python3 scripts/gate_modes.py --mode targeted --changed <paths>` names the tests a change needs,
+  or refuses and prescribes `merge`, the whole suite (`tests/README.md`, "Gate modes"). They run on
+  the merged result in a throwaway container, never in the production one; `AGENTS.md` has the limits.
+- One exception: a change confined to `integrations/aitelier-driver` and Markdown needs `npm test` in
+  that folder, on the host, and the whole-tree guards that `targeted` names. No Python test names
+  that folder.
+- Take top-level `final/`, `logs/` and `reports/` out of a candidate branch before it is merged.
 - The repository is public: no names or facts of other State projects, no State dumps, no host names.
 - The backend container mounts the checkout at `/app`. A merge there changes files under a running
-  backend. Python already loaded stays as it was; files the backend reads during use change at
-  once. If the two do not fit together, merge and restart in one window.
+  backend. Python and configuration already loaded stay as they were; files read during use, such as
+  `templates/`, change at once. If the two do not fit together, merge and restart in one window.
 
 ## What a change needs
 
-| Changed | Needs | Interrupts |
+| Changed | Needs |
+|---|---|
+| docs and tests, also those under `integrations/` | nothing |
+| Python the backend loads, `agent_configs/`, `model_routes.json` | recreate the backend |
+| anything under `web/` that is built, `Dockerfile`, `pyproject.toml` | build the backend image, then recreate |
+| `docker/godot` | recreate the Godot sidecar; after a change to `Dockerfile.godot`, build it first |
+| code, prompts or roles in `integrations/dsh-driver` or `integrations/dsh-director` | restart the drivers that use it, or the DSH host |
+| `core/dsh_host.py` | restart the DSH host |
+| `core/dsh_driver.py` and what it imports | both: the DSH host and the backend load it |
+| the DSH version or its lock file, `deploy/install_dsh_host.py` | run the installer again (`docs/dsh-driver.md`), and build the backend image |
+| `integrations/aitelier-driver` | no service; each user runs `claude plugin update aitelier-driver@aitelier` and restarts Claude Code. Without a new `version` in `plugin.json` they get nothing |
+
+| Action | Command | Interrupts |
 |---|---|---|
-| docs, tests, `integrations/aitelier-driver` | nothing | nothing |
-| Python the backend loads | `docker compose up -d --no-deps --force-recreate aitelier`; plain `up -d` leaves the container alone if only mounted files changed | State, pipelines and model calls, for some seconds |
-| `web/src`, `Dockerfile`, `pyproject.toml` | `docker compose build aitelier` first, then the same | the same |
-| `docker/godot` | `docker compose up -d --no-deps --force-recreate godot-builder` | play tests |
-| `integrations/dsh-driver`, `integrations/dsh-director` | `systemctl --user restart aitelier-dsh-host.service` | every resident director and the steward, with all their child processes |
+| recreate the backend | `docker compose up -d --no-deps --force-recreate aitelier`; without `--force-recreate` a change to mounted files alone does nothing | State, pipelines and model calls, for some seconds |
+| recreate the Godot sidecar | the same with `godot-builder` | every compile, script check and play test in progress |
+| restart one driver | `SIGTERM` to its process; the host starts it again in the same session | that driver and its child processes |
+| restart the DSH host | `systemctl --user restart aitelier-dsh-host.service` | every resident director and the steward, with all their child processes |
 
 ## Before a restart
 
-- `observe_deployment_quiescence` names the work in progress on the backend.
+- `observe_deployment_quiescence` names the work in progress on the backend and the sidecars. It
+  leaves out details, and a quiet answer is not permission.
 - Directors with running child sessions or watched jobs agree to the time.
 
 ## After a restart
 
 - Backend: `GET /health` gives `status` and `state_door.verdict` as `ok`, `process.started_at` after
-  the restart, and `source_identity.vcs.commit` equal to the merged commit.
-- DSH host: each director's session log grows again. A live process is not enough.
+  the restart, and in `source_identity.vcs` the merged `commit` with `dirty` false.
+- DSH host or driver: each director's session log grows again. A live process is not enough.

@@ -1,0 +1,1 @@
+{ "mcpServers": { "driver": { "command": "node", "args": ["./dist/mcp.mjs"], "cwd": "." } } }

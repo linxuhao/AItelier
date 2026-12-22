@@ -252,6 +252,44 @@ test('a busy session is not woken; its letters wait for it to be idle', async ($
   expect(w.wakes[0]).toContain('New: 2.')
 })
 
+test('letters that a busy session dealt with by itself do not wake it afterwards', async ($, on) => {
+  const w = await bound($, on)
+  await drive($, w, 'listen')
+  await $.session.state({ status: 'busy' })
+  send(w, 'body A')
+  await pass(w, 100)
+  w.letters.at(-1).status = 'acknowledged'
+  await $.session.state({ status: 'idle' })
+  await pass(w, 100)
+  expect(w.wakes.length).toBe(0)
+  expect(file(w).cursor.inbox).toBe(w.letters.at(-1).seq)
+  await $.session.state({ status: 'busy' })
+  send(w, 'body B')
+  send(w, 'still open')
+  await pass(w, 100)
+  w.letters.at(-2).status = 'acknowledged'
+  await $.session.state({ status: 'idle' })
+  await pass(w, 10)
+  expect(w.wakes.length).toBe(1)
+  expect(w.wakes[0]).toContain('New: 1.')
+  expect(w.wakes[0]).toContain('still open')
+  expect(w.wakes[0]).not.toContain('body B')
+})
+
+test('so is a letter of the project mailbox that was dealt with meanwhile', async ($, on) => {
+  const w = await bound($, on, 'bind d1 p1 --letters p2')
+  await drive($, w, 'listen')
+  await $.session.state({ status: 'busy' })
+  for (const seq of [1, 2]) w.mail.push({ delivery: { delivery_seq: seq, status: 'unread', delivery_id: `m${seq}`, version: 1 }, message: { actor: 'driver:d2', director_identity: 'd2', subject: `public ${seq}`, body: 'b', created_at: 't' } })
+  await pass(w, 100)
+  w.mail[0].delivery.status = 'acknowledged'
+  await $.session.state({ status: 'idle' })
+  await pass(w, 10)
+  expect(w.wakes.length).toBe(1)
+  expect(w.wakes[0]).toContain('New: 1.')
+  expect(w.wakes[0]).toContain('public 2')
+})
+
 test('item 3: closed by hand, letters do not wake; the human\'s next words carry the count; opening delivers them', async ($, on) => {
   const w = await bound($, on)
   await say($)

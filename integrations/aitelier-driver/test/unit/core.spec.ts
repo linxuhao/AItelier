@@ -4,7 +4,7 @@ import { test } from 'node:test'
 
 import { parseCommand } from '../../core/command'
 import { backoffMs, endedAttempts, expiredLeases, isDue, PAUSE_HINT, privateLetters, projectLetters, waitSeconds, wakeText, type Letter } from '../../core/letters'
-import { ALIVE_MS, bind, countWake, EMPTY_CONTROL, listen, NO_CURSOR, pause, refuseListen, REFUSED_MANUAL, settle, unbind, type Control, type Session } from '../../core/switch'
+import { ALIVE_MS, bind, countWake, EMPTY_CONTROL, listen, NO_CURSOR, pause, refuseListen, refusedManual, settle, unbind, type Control, type Session } from '../../core/switch'
 import { checkAddress, DEFAULT_BACKEND, movedText } from '../../core/setup'
 import { closedLine, modeText, noteIndex } from '../../core/text'
 
@@ -30,7 +30,7 @@ test('the model\'s pause is automatic: the model may open again', () => {
 test('the human\'s pause is manual: only the human may open, and the model\'s pause does not soften it', () => {
   const s = pause(listen(fresh(), 'human', '', 200), 'human', '', 300)
   assert.equal(s.mode, 'manual')
-  assert.equal(refuseListen(s, 'model', false, undefined, 400), REFUSED_MANUAL)
+  assert.equal(refuseListen(s, 'model', false, undefined, 400), refusedManual())
   assert.equal(refuseListen(s, 'human', false, undefined, 400), undefined)
   assert.equal(pause(s, 'model', '', 400).mode, 'manual')
 })

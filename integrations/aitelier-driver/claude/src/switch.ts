@@ -1,6 +1,7 @@
 // GENERATED from core/switch.ts by scripts/sync-core.mjs. Do not edit: edit core/switch.ts and run npm run sync.
 // The letter switch: who may open and close it, and what another session's command does to it.
-// No I/O here: the adapter reads and writes the files, these functions say what goes in them.
+// No I/O here: files.ts reads and writes, these functions say what goes in the files.
+import { names } from './host'
 
 /** auto: off, the human or the model may open. on: receiving. manual: off, only the human may open. */
 export type Mode = 'auto' | 'on' | 'manual'
@@ -31,6 +32,8 @@ export type Session = {
   cursor: Cursor
   /** The one wait loop that may act for this session; a newer one replaces it. */
   loop: string
+  /** Why the loop is not receiving at the moment. */
+  trouble?: string
   /** When the loop last ran: a receiver that stopped running holds nothing. */
   aliveAt: number
   wakes: { day: string; count: number }
@@ -60,7 +63,7 @@ export const isBound = (s: Session | undefined): s is Session => Boolean(s?.driv
 export const isAlive = (s: Session, now: number): boolean => s.mode === 'on' && now - s.aliveAt < ALIVE_MS
 
 const set = (s: Session, mode: Mode, by: Session['by'], reason: string, now: number): Session =>
-  ({ ...s, mode, by, reason, modeAt: now, aliveAt: now, stopAsked: false })
+  ({ ...s, mode, by, reason, modeAt: now, aliveAt: now, stopAsked: false, trouble: '' })
 
 export type Binding = { session: string; cwd: string; backend: string; driver: string; project: string; letters: string; since: Cursor }
 
@@ -80,7 +83,7 @@ export function bind(old: Session | undefined, b: Binding, now: number): Session
 }
 
 export const unbind = (s: Session, now: number): Session =>
-  ({ ...set(s, 'manual', 'human', '/driver stop', now), driver: '', project: '', letters: '', loop: '' })
+  ({ ...set(s, 'manual', 'human', `${names.command} stop`, now), driver: '', project: '', letters: '', loop: '' })
 
 /**
  * The session as the other sessions' commands leave it: read this, never the file alone.
@@ -91,7 +94,7 @@ export function settle(s: Session, control: Control, now: number, backend = s.ba
   if (!isBound(s)) return s
   const pausedAt = Math.max(control.pausedAll, control.paused[s.session] ?? 0)
   if (pausedAt > s.modeAt) {
-    const reason = pausedAt === control.pausedAll ? '/driver pause all' : 'closed from another session'
+    const reason = pausedAt === control.pausedAll ? `${names.command} pause all` : 'closed from another session'
     return { ...set(s, 'manual', 'human', reason, now), modeAt: pausedAt }
   }
   if (s.mode === 'on' && s.backend !== backend) return set(s, 'auto', 'system', 'the backend setting changed', now)
@@ -101,18 +104,18 @@ export function settle(s: Session, control: Control, now: number, backend = s.ba
   return s
 }
 
-export const REFUSED_MANUAL = 'The human closed the letters by hand. Only the human can open them again, with `/driver listen`.'
+export const refusedManual = (): string => `The human closed the letters by hand. Only the human can open them again, with \`${names.command} listen\`.`
 
 /**
  * Why this session may not open now, or undefined. `holder` is the settled session that
  * holds the driver's receiving right, when it is another one.
  */
 export function refuseListen(s: Session, actor: Actor, isTake: boolean, holder: Session | undefined, now: number): string | undefined {
-  if (s.mode === 'manual' && actor !== 'human') return REFUSED_MANUAL
+  if (s.mode === 'manual' && actor !== 'human') return refusedManual()
   // The holder may have been bound to another driver since: it receives for that one, and this right is free.
   if (!holder || holder.session === s.session || holder.driver !== s.driver || !isAlive(holder, now)) return undefined
   if (isTake && actor === 'human') return undefined
-  return `Session ${short(holder.session)} (${holder.cwd}) is receiving for ${s.driver}, and only one session may receive for a driver. The human can take over with \`/driver listen --take\`.`
+  return `Session ${short(holder.session)} (${holder.cwd}) is receiving for ${s.driver}, and only one session may receive for a driver. The human can take over with \`${names.command} listen --take\`.`
 }
 
 export const listen = (s: Session, actor: Actor, reason: string, now: number): Session => set(s, 'on', actor, reason, now)

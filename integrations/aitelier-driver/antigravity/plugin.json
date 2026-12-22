@@ -1,0 +1,18 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "aitelier-driver",
+  "displayName": "AItelier driver",
+  "version": "0.3.0",
+  "description": "Makes an Antigravity session a steady AItelier driver: identity, state after a compaction, a letter switch, and a check before merges and restarts.",
+  "author": {
+    "name": "linxuhao",
+    "url": "https://github.com/linxuhao"
+  },
+  "homepage": "https://github.com/linxuhao/AItelier/tree/main/integrations/aitelier-driver",
+  "repository": "https://github.com/linxuhao/AItelier",
+  "license": "MIT",
+  "keywords": [
+    "aitelier",
+    "driver"
+  ]
+}

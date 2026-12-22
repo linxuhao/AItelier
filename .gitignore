@@ -16,6 +16,8 @@ node_modules
 build/
 develop-eggs/
 dist/
+# Plugins are installed straight from the repository: their bundles are part of it.
+!integrations/aitelier-driver/*/dist/
 downloads/
 eggs/
 .eggs/

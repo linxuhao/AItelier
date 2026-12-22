@@ -1,41 +1,79 @@
 # aitelier-driver
 
-A Claude Code plugin for people who run [AItelier](../../README.md) and want an ordinary Claude
-Code session, led by a human, to work on its State DAG as a *driver*: an agent with a name and a
-token of its own. The plugin
+A plugin for Claude Code, Codex, Antigravity and DSH, for people who run
+[AItelier](../../README.md) and want an ordinary session, led by a human, to work on its State DAG
+as a *driver*: an agent with a name and a token of its own. The plugin
 
 - binds the session to a driver, and puts the driver's state (tasks held, note index, standing
   guidance) back in front of the model after a compaction or a reopening;
 - wakes the session when a letter to the driver comes, but only while the letter switch is on;
 - has a check list for merges, releases and restarts, which takes its specifics from your project.
 
-You do not need it to use AItelier, nor to call its tools from Claude Code: the MCP server alone
-does that. It is for sessions that work with other drivers or directors over hours or days.
-`dsh-director` is the other kind of driver, a resident one that runs by itself. Codex support is
-planned; only `claude/` exists so far.
+You do not need it to use AItelier, nor to call its tools: the MCP server alone does that. It is for
+sessions that work with other drivers or directors over hours or days. `dsh-director` is the other
+kind of driver, a resident one that runs by itself.
+
+## The four editions
+
+The rules are the same in all of them. What the programs allow differs:
+
+| | Claude Code | Codex | Antigravity CLI | DSH |
+|---|---|---|---|---|
+| The command | `/driver` | `$driver` | `/driver` | `/driver` |
+| What a letter needs to wake the session | the session is open | the session is open | the session is open, and its model has started a background command | the session is loaded |
+| After reopening a session that was receiving | goes on by itself | goes on by itself | from your next message on, once the model has started that command again | goes on by itself |
+| The switch is shown | above the prompt, with a button | by the command | by the command | by the command |
+| Tested on Linux with | 2.1.354 | 0.177.4 | 1.6.2 | 0.3.0-rc.2 |
+
+- **Codex** runs a plugin's hooks only once you have trusted them: open `/hooks` after installing,
+  and again after each update of the plugin. The command must be the whole message.
+- **Antigravity** tells only the session's own commands how to send it a message. So the plugin asks
+  the model to start one, `node …/dist/listen.mjs <session>`; unless you allow commands in general,
+  Antigravity asks you for permission. It ends with Antigravity. Answers to `/driver` appear with a
+  warning sign, because that is the only way for a plugin to answer without calling a model.
+  The Antigravity app is untested.
+- Codex, Antigravity and DSH need `node` (built for version 22 or later, tested with 25). Windows and macOS are untested.
+
+On one machine all editions share their state: `pause all` closes the sessions of all four, and only
+one session at a time receives the letters of a driver.
 
 ## What you need
 
 - A running AItelier backend with the State DAG and driver identity. The plugin says so if the
   backend may be too old.
-- Claude Code with the function-hooks runtime. Tested on 2.1.354, on Linux. Windows is untested.
+- One of the four programs; Claude Code with the function-hooks runtime.
 - Shell access to the machine AItelier runs on, once, to register the driver.
 
 ## Set up
 
-Type `/driver` in a session at any point: it names the first thing that is missing and how to put
+Type `/driver` (in Codex `$driver`) in a session at any point: it names the first thing that is missing and how to put
 it right.
 
 **1. Install**, in a terminal:
 
 ```
+# Claude Code
 claude plugin install aitelier-driver --marketplace linxuhao/AItelier
+
+# Codex; then trust the hooks in /hooks
+codex plugin marketplace add linxuhao/AItelier
+codex plugin add aitelier-driver@aitelier
+
+# Antigravity
+agy plugin install https://github.com/linxuhao/AItelier/tree/main/integrations/aitelier-driver/antigravity
+
+# DSH; then restart the profile
+dsh plugin --profile <profile> add "github:linxuhao/AItelier#path:integrations/aitelier-driver/dsh"
 ```
 
 The backend is taken to be at `http://127.0.0.1:4444`. For another address, now or later:
 
 ```
+# Claude Code
 echo '{"backend_url":"<address>"}' | claude plugin configure aitelier-driver@aitelier --values-stdin
+
+# the others
+mkdir -p ~/.config/aitelier-driver && echo '<address>' > ~/.config/aitelier-driver/backend_url
 ```
 
 Plain `http` is accepted for this machine only, because your driver token goes with every request;
@@ -65,7 +103,7 @@ python3 scripts/driver_token.py self-register <driver> --display-name "<name>" -
 This writes `~/.aitelier-drivers/<driver>.token`, readable by you alone, and does not print it. More
 in [docs/driver-identity.md](../../docs/driver-identity.md).
 
-**4. If Claude Code runs on another machine**, copy the token file there and keep a tunnel open:
+**4. If your session runs on another machine**, copy the token file there and keep a tunnel open:
 
 ```
 mkdir -p -m 700 ~/.aitelier-drivers
@@ -78,8 +116,9 @@ With the tunnel the address stays `http://127.0.0.1:4444`. An AItelier published
 does not accept driver tokens on that route: use the tunnel.
 
 **5. Connect the MCP server** as the same driver, so that the model can acknowledge letters and work
-on the State DAG. The token stays out of your shell history and of Claude Code's configuration: the
-helper reads its file whenever a session connects.
+on the State DAG. For Codex, Antigravity and DSH, `/driver` prints what to write and where. For Claude
+Code, the token stays out of your shell history and of its configuration: the helper reads its file
+whenever a session connects.
 
 ```
 claude mcp add-json --scope user aitelier - <<'EOF'
@@ -114,7 +153,7 @@ in AItelier, and your next words carry their number.
 
 ## The release check
 
-`/aitelier-driver:release-check merge <commit>`, or `... restart <service>`, or your own words: the
+`/aitelier-driver:release-check merge <commit>` (in Codex `$release-check`), or `... restart <service>`, or your own words: the
 model checks whether that merge, push, release or restart is ready, reports each point as met, not
 met or unknown with its evidence, and looks again afterwards. It also starts this by itself before
 such an action. It approves nothing and needs no binding.
@@ -148,27 +187,50 @@ For example:
 - The token is read from its file for each request, and is written, logged and shown nowhere.
 - On this machine it keeps `~/.local/state/aitelier-driver/`: per session its folder, driver,
   project, address, switch and counts, and `control.json`, by which sessions pause each other. No
-  letters are kept there.
+  letters are kept there. Codex and Antigravity keep a few flags per session there too, and
+  `errors.log`, where a failed hook is written down.
 
 ## Uninstall
 
 ```
+# Claude Code
 claude plugin uninstall aitelier-driver@aitelier
 claude plugin marketplace remove aitelier
 claude mcp remove aitelier -s user
-rm -r ~/.local/state/aitelier-driver
+
+# Codex
+codex plugin remove aitelier-driver@aitelier
+codex plugin marketplace remove aitelier
+
+# Antigravity
+agy plugin uninstall aitelier-driver
+
+# DSH
+dsh plugin --profile <profile> remove aitelier-driver-dsh
+
+# once no edition is left
+rm -rf ~/.local/state/aitelier-driver ~/.config/aitelier-driver
 ```
+
+In Codex, Antigravity and DSH also take the MCP server out of the file you wrote it to.
 
 The token file in `~/.aitelier-drivers/` stays until you delete it. The driver stays registered on
 the backend; `docs/driver-identity.md` says how to suspend it.
 
 ## Development
 
-`core/` holds the rules and does no I/O. `claude/` is the plugin; its `src/` is a generated copy of
-`core/`, because an installed plugin has only its own folder. After changing `core/`, run
-`npm run sync`.
+`core/` holds the rules and reaches the outside only through the interfaces in `core/host.ts`.
+`claude/` is the Claude Code plugin; its `src/` is a generated copy of `core/`, because an installed
+plugin has only its own folder. `codex/`, `antigravity/` and `dsh/` hold an `adapter/` each and the
+bundle built from it in `dist/`, which is committed because it is what gets installed; `node/` is
+what they share. After a change in `core/`, `node/` or an adapter: `npm run sync && npm run build`.
 
 ```
-npm test                       # the copy, the core, and the plugin on the real engine with a fake backend
+npm ci
+npm test                       # the copies, the bundles, the core, and the Claude Code plugin on the real engine
+npm run test:codex             # the real program, with a stand-in backend and a scripted model
+npm run test:dsh               # the same for DSH
+npm run test:antigravity       # the real program and its real model: uses your sign-in, about ten short calls
 claude plugin validate claude
+agy plugin validate --strict antigravity
 ```

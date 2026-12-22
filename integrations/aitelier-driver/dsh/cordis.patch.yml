@@ -1,0 +1,4 @@
+# The bundle layer (package.json's dsh.bundle): the plugin after the profile's own ones.
+- insert:
+    - id: aitelier-driver
+      name: aitelier-driver-dsh

@@ -4,7 +4,14 @@
   "type": "module",
   "scripts": {
     "sync": "node scripts/sync-core.mjs",
-    "check": "node scripts/sync-core.mjs --check",
-    "test": "node scripts/sync-core.mjs --check && node --import ./test/unit/resolve.mjs --test 'test/unit/*.spec.ts' && claude plugin test claude"
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/sync-core.mjs --check && node scripts/build.mjs --check",
+    "test": "npm run check && node --import ./test/unit/resolve.mjs --test 'test/unit/*.spec.ts' && claude plugin test claude",
+    "test:codex": "npm run -s check && node --test test/e2e/codex.test.mjs",
+    "test:dsh": "npm run -s check && node --test test/e2e/dsh.test.mjs",
+    "test:antigravity": "npm run -s check && node --test test/e2e/antigravity.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.1"
   }
 }

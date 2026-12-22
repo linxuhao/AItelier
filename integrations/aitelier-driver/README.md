@@ -34,7 +34,7 @@ claude plugin install aitelier-driver --marketplace linxuhao/AItelier
 The backend is taken to be at `http://127.0.0.1:4444`. For another address, now or later:
 
 ```
-claude plugin install aitelier-driver@aitelier --config backend_url=<address>
+echo '{"backend_url":"<address>"}' | claude plugin configure aitelier-driver@aitelier --values-stdin
 ```
 
 Plain `http` is accepted for this machine only, because your driver token goes with every request;
@@ -49,7 +49,8 @@ python3 -c "import secrets; print(secrets.token_urlsafe(48))" > ~/.aitelier-secr
 chmod 600 ~/.aitelier-secrets/AITELIER_DRIVER_TOKEN_PEPPER
 ```
 
-Put `AITELIER_DRIVER_IDENTITY=on` in `.env`, and `AITELIER_ADMIN_TOKEN=<a long random text>` if it
+If the checkout has no `.env` yet, make it with `cp .env.example .env`. Put
+`AITELIER_DRIVER_IDENTITY=on` in it, and `AITELIER_ADMIN_TOKEN=<a long random text>` if it
 has none, because registering needs it. Then `docker compose up -d`. Do the first command once only:
 a new secret ends every driver token.
 
@@ -96,8 +97,8 @@ EOF
 | closed by hand | `/driver pause`, `/driver pause all`, `/driver stop`, or the button | the human only |
 
 A manual close survives compaction, reopening, unbinding, a new binding and a new address. While the
-switch is off nothing is polled; letters stay unread in AItelier, and your next words carry their
-number.
+switch is off no new wait starts, and one under way ends within about 50 seconds. Letters stay unread
+in AItelier, and your next words carry their number.
 
 ## Commands
 
@@ -117,7 +118,7 @@ number.
   prompt cache has expired, so a long session pays for its full context. News is gathered for a
   minute into one wake. There is no automatic limit: pause when you do not need letters. Each wake
   reminds the model of that.
-- The brief, once per start and after each compaction, holds the project's whole note index.
+- The brief, once per start, reopening and compaction, holds the project's whole note index.
 
 ## What is sent where
 

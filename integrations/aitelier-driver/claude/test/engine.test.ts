@@ -130,6 +130,7 @@ function world(on: any) {
   on('tool.register', (_: any, e: any) => { w.tools.push(e.name); return { value: { name: `mcp__aitelier-driver__${e.name}` } } })
   on('command.register', (_: any, e: any) => ({ value: { command: e.name } }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('session.end', (_: any, e: any) => ({ sessionId: e.sessionId }))
   on('session.state', (_: any, e: any) => ({ status: e.status }))
   on('session.compact', () => ({ messages: [{ role: 'user', text: 'summary', toolUses: [] }] }))
   on('ui.toast', (_: any, e: any) => { w.said.push(JSON.stringify(e)); return { value: undefined } })
@@ -180,10 +181,13 @@ async function bound($: any, on: any, args = 'bind d1 p1') {
   await drive($, w, args)
   return w
 }
-/** A new process of the same session: the mod's own memory is gone, the files stay. */
+/**
+ * The same process comes back to a session, or goes to another one. The test engine lets no test
+ * answer session.load, whose hook does what the start's does, so a start stands for it.
+ */
 async function reopen($: any, w: World, session = w.session) {
+  await $.session.end({ reason: 'resume', sessionId: w.session, resume: { id: w.session } })
   w.session = session
-  await $.session.load({ id: session }).catch(() => undefined)
   await start($)
   await w.clock.advance(1)
 }
@@ -300,11 +304,7 @@ test('item 4: the model pauses and is not woken, opens again and is; a reopened 
 
 test('a session reopened while receiving: the wake that starts its first turn carries the brief, once', async ($, on) => {
   const w = world(on)
-  const at = { inbox: 0, letters: 0, events: 0 }
-  w.files.set(`${STATE}/sessions/${A}.json`, { version: 9000, text: JSON.stringify({
-    v: 1, session: A, cwd: '/work', driver: 'd1', project: 'p1', backend: 'http://127.0.0.1:4444', letters: '', mode: 'on', modeAt: START - 9, by: 'model', reason: '',
-    since: at, cursor: at, loop: 'old', aliveAt: START - 9, wakes: { day: '', count: 0 }, lastHumanAt: 0, stopAsked: false }) })
-  w.files.set(`${STATE}/control.json`, { version: 9001, text: JSON.stringify({ v: 1, pausedAll: 0, paused: {}, listener: { d1: A } }) })
+  receiving(w)
   await start($)
   send(w)
   await pass(w, 70)
@@ -463,11 +463,17 @@ test('item 10: opening twice, reloading and reopening leave one loop', async ($,
   const w = await bound($, on)
   await drive($, w, 'listen')
   await pass(w, 10)
-  // A reload runs session.start again, in the middle of a wait.
+  // Each in the middle of a wait.
   await start($)
   await start($)
+  await reopen($, w)
+  await drive($, w, 'listen')
+  await drive($, w, 'pause')
+  await drive($, w, 'listen')
+  await pass(w, 20)
+  await drive($, w, 'bind d1 p1')
+  await drive($, w, 'listen')
   await pass(w, 60)
-  w.maxOpenWaits = w.openWaits
   const from = w.waits.length
   await pass(w, 500)
   expect(w.maxOpenWaits).toBe(1)
@@ -475,6 +481,71 @@ test('item 10: opening twice, reloading and reopening leave one loop', async ($,
   send(w)
   await pass(w, 130)
   expect(w.wakes.length).toBe(1)
+})
+
+/** The files of a session that receives, as a copy of the module that is gone left them. */
+function receiving(w: World) {
+  const at = { inbox: 0, letters: 0, events: 0 }
+  w.files.set(`${STATE}/sessions/${A}.json`, { version: 9000, text: JSON.stringify({
+    v: 1, session: A, cwd: '/work', driver: 'd1', project: 'p1', backend: 'http://127.0.0.1:4444', letters: '', mode: 'on', modeAt: START - 9, by: 'model', reason: '',
+    since: at, cursor: at, loop: 'old', aliveAt: START - 9, wakes: { day: '', count: 0 }, lastHumanAt: 0, stopAsked: false }) })
+  w.files.set(`${STATE}/control.json`, { version: 9001, text: JSON.stringify({ v: 1, pausedAll: 0, paused: {}, listener: { d1: A } }) })
+}
+
+test('after a reload the new loop takes the place of the one the old copy left in the file', async ($, on) => {
+  const w = world(on)
+  receiving(w)
+  await start($)
+  await pass(w, 5)
+  expect([file(w).loop === 'old', w.waits.length]).toEqual([false, 1])
+  // And one that finds a newer name there ends, and leaves it.
+  w.files.set(`${STATE}/sessions/${A}.json`, { version: ++w.versions + 10_000, text: JSON.stringify({ ...file(w), loop: 'newer' }) })
+  await pass(w, 200)
+  expect([file(w).loop, w.waits.length]).toEqual(['newer', 1])
+})
+
+test('a loop that could not start, because the state file failed, does not leave the switch on for nothing', async ($, on) => {
+  const w = await bound($, on)
+  await drive($, w, 'listen')
+  const good = w.files.get(`${STATE}/sessions/${A}.json`)!
+  w.files.set(`${STATE}/sessions/${A}.json`, { version: 9000, text: '{' })
+  await pass(w, 60)
+  w.files.set(`${STATE}/sessions/${A}.json`, { version: 9001, text: good.text })
+  send(w)
+  await pass(w, 200)
+  expect(w.wakes.length).toBe(1)
+})
+
+test('coming back to a session in the same process, its next words carry the brief again; a reload brings none', async ($, on) => {
+  const w = await bound($, on)
+  expect(await say($)).toBe('')
+  await start($)
+  expect(await say($)).toBe('')
+  await reopen($, w)
+  expect(await say($)).toContain('rule one')
+  expect(await say($)).toBe('')
+  await $.session.end({ reason: 'clear', sessionId: A, resume: { id: A } })
+  expect(await say($)).toContain('rule one')
+})
+
+test('each session of one process is offered the tools', async ($, on) => {
+  const w = await bound($, on)
+  expect(w.tools).toEqual(['driver_listen', 'driver_pause'])
+  // A /clear raises no session.start for the session that follows.
+  w.session = B
+  await drive($, w, 'bind d1 p1')
+  expect(w.tools.length).toBe(4)
+  await reopen($, w, A)
+  expect(w.tools.length).toBe(6)
+})
+
+test('the driver\'s own unread letters are not counted: they wake nobody', async ($, on) => {
+  const w = await bound($, on)
+  await drive($, w, 'pause')
+  send(w, 'to myself', 'd1')
+  expect(await say($)).toBe('')
+  send(w)
+  expect(await say($)).toContain('New since then: 1')
 })
 
 test('an outage slows the loop down, shows in the band and wakes nobody; then the letters come', async ($, on) => {

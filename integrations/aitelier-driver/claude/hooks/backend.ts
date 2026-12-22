@@ -165,10 +165,13 @@ export async function claimsOf($: EngineInterface, s: Session): Promise<Read<Cla
 /** The human's words wait for this one, so a slow backend may not hold them for long. */
 const UNREAD_MS = 4000
 
+/** Without the driver's own letters, which wake nobody either; past the first hundred they are not told apart. */
 async function countUnread($: EngineInterface, s: Session, from: Cursor): Promise<number> {
-  const own = await query($, s, 'list_driver_messages', { after: from.inbox, limit: 1, statuses: ['unread'] }, UNREAD_MS)
-  const mail = s.letters ? await projectMail($, s, { project_id: s.letters, after: from.letters, limit: 1, statuses: ['unread'] }, UNREAD_MS) : { matched_total: 0 }
-  return own.matched_total + mail.matched_total
+  const inbox = await query($, s, 'list_driver_messages', { after: from.inbox, limit: 100, statuses: ['unread'] }, UNREAD_MS)
+  const count = inbox.matched_total - inbox.messages.length + privateLetters(inbox.messages, s.driver).length
+  if (!s.letters) return count
+  const mail = await projectMail($, s, { project_id: s.letters, after: from.letters, limit: 100, statuses: ['unread'] }, UNREAD_MS)
+  return count + mail.matched_total - mail.items.length + projectLetters(mail.items, s.letters, s.driver).length
 }
 
 /** How many unread letters came after `from`. */

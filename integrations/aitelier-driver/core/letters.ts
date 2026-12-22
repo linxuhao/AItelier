@@ -55,8 +55,9 @@ export function projectLetters(items: readonly any[], project: string, driver: s
 const TERMINAL = new Set(['candidate', 'failed', 'superseded', 'abandoned'])
 
 /**
- * The attempts that others brought to an end. The events do not name the attempt's owner, so
- * the adapter asks for it and keeps those of its own driver.
+ * The attempts that ended by no act of this driver: another one abandoned or reported them, or
+ * a pipeline run finished, whose event names nobody. The events do not name the attempt's owner,
+ * so the adapter asks for it and keeps those of its own driver.
  */
 export function endedAttempts(events: readonly any[], driver: string): Outcome[] {
   return events.flatMap((e): Outcome[] => {

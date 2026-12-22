@@ -19,8 +19,12 @@ const REASON = { type: 'object', properties: { reason: { type: 'string', descrip
 
 // Module state: a reload starts it over, and nothing here has to outlive one.
 const S = {
+  /** The engine takes each load for idle, and raises `session.state` again if it is not. */
   isIdle: true,
-  hasTools: false,
+  /** The session that was offered the tools. */
+  toolsFor: '',
+  /** The one loop that runs in this copy of the module. */
+  loop: undefined as { id: string; session: string } | undefined,
   /** Why the loop is not receiving at the moment, for the band and the status. */
   trouble: '',
   /** The last line about letters that came while closed: the same one is not said twice. */
@@ -42,24 +46,34 @@ async function current($: $): Promise<Session | undefined> {
 
 // ---- receiving ---------------------------------------------------------------------
 
-/** Starts this session's one loop. An older one sees another name in the file and ends. */
-async function startLoop($: $, session: string) {
-  const loop = `${await $.clock.now()}-${Math.random().toString(36).slice(2)}`
-  await editSession($, session, s => s && { ...s, loop })
-  $.clock.after(1, () => void receive($, session, loop).catch(() => undefined))
+/**
+ * Starts this session's one loop, unless it runs already. One of an earlier copy of the module does
+ * not wait on beside it: a reload cuts its request off (measured on 2.1.355).
+ */
+function startLoop($: $, session: string) {
+  if (S.loop?.session === session) return
+  const id = Math.random().toString(36).slice(2)
+  S.loop = { id, session }
+  $.clock.after(1, () => void receive($, session, id).catch(() => undefined))
 }
 
 async function receive($: $, session: string, loop: string) {
   let held: Held | undefined
   let failures = 0
+  let isNamed = false
   const seenLeases = new Set<string>()
-  /** The session while this loop still acts for it. Cursors past mere noise are kept on the way. */
+  /**
+   * The session while this loop still acts for it. The first look puts the loop's name in the file,
+   * at which one that an earlier copy of the module left ends. Cursors past mere noise are kept on the way.
+   */
   const mine = async (): Promise<Session | undefined> => {
     if ((await $.session.id()) !== session) return undefined
     const now = await $.clock.now()
     const quiet = held && !held.news.length ? { cursor: held.cursor } : {}
-    const s = await editSession($, session, old => (old?.mode === 'on' && old.loop === loop ? { ...old, ...quiet, aliveAt: now } : old))
-    return s?.mode === 'on' && s.loop === loop ? s : undefined
+    const s = await editSession($, session, old => (old?.mode === 'on' && (!isNamed || old.loop === loop) ? { ...old, ...quiet, loop, aliveAt: now } : old))
+    if (s?.mode !== 'on' || s.loop !== loop) return undefined
+    isNamed = true
+    return s
   }
   for (;;) {
     try {
@@ -104,7 +118,11 @@ async function receive($: $, session: string, loop: string) {
       await $.clock.sleep(ms)
     }
   }
-  if ((await $.session.id()) === session) await current($)
+  if (S.loop?.id === loop) S.loop = undefined
+  if ((await $.session.id()) !== session) return
+  const s = await current($)
+  // Opened again while this one was ending, perhaps after a new binding.
+  if (s?.mode === 'on' && (s.loop === loop || !s.loop)) startLoop($, session)
 }
 
 // ---- opening and closing ------------------------------------------------------------
@@ -115,7 +133,7 @@ async function open($: $, actor: Actor, isTake: boolean, reason: string): Promis
   const moved = movedText(s, address())
   if (moved) return { text: moved, isRefused: true }
   const now = await $.clock.now()
-  if (isAlive(s, now)) return { text: 'Already receiving.', isRefused: false }
+  if (isAlive(s, now) && S.loop?.session === s.session) return { text: 'Already receiving.', isRefused: false }
   const holderId = (await readControl($)).listener[s.driver]
   const holder = holderId && holderId !== s.session ? await readSession($, holderId) : undefined
   const refusal = refuseListen(s, actor, isTake, holder, now)
@@ -123,7 +141,7 @@ async function open($: $, actor: Actor, isTake: boolean, reason: string): Promis
   // The right first, then the switch: the session that had it closes itself when it sees the change.
   await editControl($, c => ({ ...c, listener: { ...c.listener, [s.driver]: s.session } }))
   await editSession($, s.session, old => old && listen(old, actor, reason, now))
-  await startLoop($, s.session)
+  startLoop($, s.session)
   S.told = ''
   S.trouble = ''
   await current($)
@@ -151,15 +169,21 @@ async function brief($: $, s: Session): Promise<string> {
 
 /** At a start, a reopening and a /clear or resume: the tools, the band, and the loop if the switch was on. */
 async function activate($: $) {
+  S.toolsFor = ''
   const s = await current($)
   if (!isBound(s)) return
-  await registerTools($)
-  if (s.mode === 'on') await startLoop($, s.session)
+  await registerTools($, s.session)
+  if (s.mode === 'on') startLoop($, s.session)
 }
 
-async function registerTools($: $) {
-  if (S.hasTools) return
-  S.hasTools = true
+/** The conversation that comes may not hold the brief. A reload raises neither event that calls this: it brings none. */
+async function forgetBrief($: $) {
+  S.told = ''
+  await $.state.set(BRIEFED, '')
+}
+
+async function registerTools($: $, session: string) {
+  if (S.toolsFor === session) return
   await $.tool.register({
     name: 'driver_listen', isDeferred: false, inputSchema: REASON,
     description: 'Start receiving: new letters to you as this AItelier driver, attempts of yours that others ended and your expired leases then wake this session. Each wake costs the user quota, so open it only when you really wait for something. After the human closed it by hand you cannot open it.',
@@ -168,6 +192,7 @@ async function registerTools($: $) {
     name: 'driver_pause', isDeferred: false, inputSchema: REASON,
     description: 'Pause the letters: nothing wakes you, they stay in State and are not lost, and you can open them again. Use it when you do not need to wait for now, so as not to waste quota.',
   })
+  S.toolsFor = session
 }
 
 // ---- /driver -------------------------------------------------------------------------
@@ -218,7 +243,7 @@ async function bindSession($: $, driver: string, project: string, letters: strin
   const cwd = await $.session.cwd()
   const now = await $.clock.now()
   const s = (await editSession($, session, old => bind(old, { session, cwd, backend: backend.url, driver, project, letters, since }, now)))!
-  await registerTools($)
+  await registerTools($, session)
   S.told = ''
   await current($)
   const how = s.mode === 'manual' ? 'You closed the letters by hand before, and they stay closed; /driver listen opens them.' : 'Letters are off until you type /driver listen, or the model opens them when it needs to wait.'
@@ -303,8 +328,15 @@ export const register: Register = (on, options) => {
     return ran
   })
 
+  on('session.end', async ($, e, next) => {
+    await forgetBrief($).catch(() => undefined)
+    return next(e)
+  })
+
   on('session.load', async ($, e, next) => {
     const ran = await next(e)
+    if (ran.skip !== undefined) return ran
+    await forgetBrief($).catch(() => undefined)
     await activate($).catch(error => $.ui.toast(`aitelier-driver: ${problem(error)}`))
     return ran
   })
@@ -362,7 +394,7 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: 'driver' }, async ($, e) =>
-    driverCommand($, e.args, HUMAN_ORIGINS.has(e.origin.kind)).catch(error => ({ text: problem(error) })))
+    driverCommand($, e.args, HUMAN_ORIGINS.has(e.origin?.kind)).catch(error => ({ text: problem(error) })))
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const view = await read($, viewAtom)

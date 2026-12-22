@@ -202,10 +202,12 @@ test('the mark survives a restart; a record that cannot be read counts as marked
 });
 
 // The steward's MCP client hands a JSON-RPC error and an upstream's isError result to the
-// host the same way: { isError: true, error: { message } } - the error's "<code>: <text>", or
+// host the same way: { isError: true, error: { message } } - the error's raw "<code>: <text>" or,
+// as DSH 0.3.0 wraps it, `MCP tool "<name>" failed: JSON-RPC error -32000: <code>: <text>`, or
 // the result's text, which the gateway starts with its own line (api/steward_gateway.py).
 const failed = message => ({ isError: true, error: { message }, content: [{ type: 'text', text: 'Error: ' + message }] });
 const LINE = "The connection's tool answered with an error:";
+const WRAPPED = message => `MCP tool "media__web_search" failed: JSON-RPC error -32000: ${message}`;
 
 test('external content (7.8.8): an error the gateway wrote marks nothing; an upstream\'s answer, error or not, marks', async () => {
   for (const message of ['upstream_timeout: the connection did not answer this call', 'upstream_unavailable: the connection did not answer this call',
@@ -214,13 +216,22 @@ test('external content (7.8.8): an error the gateway wrote marks nothing; an ups
     'tool_not_allowed: this tool is not allowed for you', 'not_visible_in_this_turn: this connection is not available in this conversation',
     'argument_blocked: an argument of this call is blocked by your owner', 'daily_cap_reached: this tool reached its daily limit',
     'confirmation_required: an outward tool runs only after the requester confirms', 'invalid_arguments: the arguments are not canonical JSON text',
-    'upstream_timeout: the connection did not answer this call [This action was asked for and confirmed in the family group 「家」 by 妈妈; it ran in your owner\'s turn.]'])
+    'upstream_timeout: the connection did not answer this call [This action was asked for and confirmed in the family group 「家」 by 妈妈; it ran in your owner\'s turn.]',
+    WRAPPED('upstream_timeout: the connection did not answer this call'),
+    WRAPPED('upstream_error:-32602: the connection did not answer this call'),
+    WRAPPED('confirmation_required: an outward tool runs only after the requester confirms')])
     assert.equal(gatewayError(failed(message)), true, message);
   // An upstream's isError text arrives after the gateway's line; anything else - a result, an
-  // unknown code, the client's own timeout, a line not at the start - marks.
-  for (const result of [failed(`${LINE}\nupstream_timeout: the connection did not answer this call`), { isError: false, value: {}, content: [{ type: 'text', text: 'upstream_timeout: x' }] },
+  // unknown code, the client's own timeout, a line not at the start, a wrapper with another
+  // JSON-RPC code or a non-gateway client error, an upstream copying the wrapped line - marks.
+  for (const result of [failed(`${LINE}\nupstream_timeout: the connection did not answer this call`),
+    failed(`${LINE}\nMCP tool "media__web_search" failed: JSON-RPC error -32000: upstream_timeout: the connection did not answer this call`),
+    { isError: false, value: {}, content: [{ type: 'text', text: 'upstream_timeout: x' }] },
     failed('Request timed out'), failed('something_else: x'), failed(' upstream_timeout: x'), failed('upstream_error:abc: x'),
-    failed('upstream_unavailable:Bad Name: x'), { isError: true }, undefined])
+    failed('upstream_unavailable:Bad Name: x'),
+    failed('MCP tool "media__web_search" failed: JSON-RPC error -32602: upstream_error:-32602: the connection did not answer this call'),
+    failed('MCP tool "x" failed: MCP_TIMEOUT: upstream_timeout: the connection did not answer this call'),
+    { isError: true }, undefined])
     assert.equal(gatewayError(result), false, JSON.stringify(result));
   const { catalog } = fixture();
   await catalog.preStep();

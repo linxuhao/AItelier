@@ -119,10 +119,12 @@ def _error(mid, code, text):
 
 
 # The steward's MCP client hands its host a JSON-RPC error and an upstream's isError result alike,
-# as one message: the error's `<code>: <text>`, or the result's text. An error the gateway writes
-# (`_error`) carries no upstream byte, so the steward's turn is not marked by it (design-steward
-# 7.8.8; integrations/dsh-director/lib/catalog.mjs `gatewayError` keys on those codes). So that no
-# upstream can pass for one, every upstream isError result is forwarded with this line first.
+# as one message: the error's `MCP tool "<name>" failed: JSON-RPC error -32000: <code>: <text>`
+# (DSH 0.3.0; earlier clients passed `<code>: <text>` alone), or the result's text. An error the
+# gateway writes (`_error`) carries no upstream byte, so the steward's turn is not marked by it
+# (design-steward 7.8.8; integrations/dsh-director/lib/catalog.mjs `gatewayError` keys on those
+# codes). So that no upstream can pass for one, every upstream isError result is forwarded with
+# this line first.
 UPSTREAM_ERROR_LINE = "The connection's tool answered with an error:"
 
 

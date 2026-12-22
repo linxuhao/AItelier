@@ -25,6 +25,8 @@ function world(on: any) {
     modelTools: ['Bash', 'mcp__aitelier__state_graph_read', 'mcp__aitelier__state_graph_write'],
     /** The backend answers every request with an error that repeats the token. */
     isEchoing: false,
+    /** How many more writes the disk takes. */
+    room: Infinity,
     letters: [] as any[],
     mail: [] as any[],
     events: [] as any[],
@@ -55,6 +57,7 @@ function world(on: any) {
     value: [...w.files.keys()].filter(p => p.startsWith(`${e.path}/`)).map(p => ({ name: p.slice(e.path.length + 1), kind: 'file', size: 1, mtimeMs: 0, isLink: false })),
   }))
   on('fs.write', (_: any, e: any) => {
+    if (w.room-- <= 0) throw new Error('no space left')
     const version = w.files.get(e.path)?.version ?? 0
     if (e.ifVersion !== undefined && e.ifVersion !== version) return { value: { isSet: false, version } }
     put(e.path, e.text)
@@ -504,15 +507,16 @@ test('after a reload the new loop takes the place of the one the old copy left i
   expect([file(w).loop, w.waits.length]).toEqual(['newer', 1])
 })
 
-test('a loop that could not start, because the state file failed, does not leave the switch on for nothing', async ($, on) => {
+test('a disk that fails while the switch opens does not leave it on with nothing behind it', async ($, on) => {
   const w = await bound($, on)
-  await drive($, w, 'listen')
-  const good = w.files.get(`${STATE}/sessions/${A}.json`)!
-  w.files.set(`${STATE}/sessions/${A}.json`, { version: 9000, text: '{' })
-  await pass(w, 60)
-  w.files.set(`${STATE}/sessions/${A}.json`, { version: 9001, text: good.text })
+  // The receiving right and the switch are written; the loop's own first write is not.
+  w.room = 2
+  await drive($, w, 'listen').catch(() => undefined)
+  expect(file(w).mode).toBe('on')
+  await pass(w, 10)
+  w.room = Infinity
   send(w)
-  await pass(w, 200)
+  await pass(w, 130)
   expect(w.wakes.length).toBe(1)
 })
 

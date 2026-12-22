@@ -174,10 +174,14 @@
     {#if loading && !rows.length}<p aria-live="polite">{st('loading')}</p>
     {:else if !rows.length && !error}<article><p>{st('empty')}</p></article>{/if}
     {#if hasSteward}
+      {@const stewardPhase = drivers?.projects[stewardId]?.managed?.phase}
       <!-- Pinned first: the steward is not one of the projects, it looks after them. -->
       <button type="button" class="project-card steward-card" data-steward-card aria-pressed={stewardOpen}
         aria-label={t('steward.open')} onclick={() => { stewardOpen = true; }}>
         <h2>{t('steward.name')}</h2>
+        <!-- The steward's live driver state, from the same /api/dsh-drivers table
+             the ordinary cards read, on the card before any click opens the pane. -->
+        <p class="driver-line steward-state"><DriverStateBadge phase={stewardPhase} /></p>
         <span class="driver-facts steward-facts">
           <span class="fact"><strong data-steward-fact="busy">{busyDriverCount(drivers)}</strong> {t('steward.busyDrivers')}</span>
           <span class="fact"><strong data-steward-fact="questions">{totalOpenQuestions(questions)}</strong> {t('steward.openQuestions')}</span>

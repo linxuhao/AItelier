@@ -394,6 +394,7 @@ test('a session reopened while receiving: the wake that starts its first turn ca
   expect(w.wakes.length).toBe(1)
   expect(w.wakes[0]!.split('<driver-brief>').length).toBe(2)
   expect(w.wakes[0]).toContain('rule one')
+  expect(w.wakes[0]).toContain('State keeps the work')
   expect(await say($)).toBe('')
 })
 

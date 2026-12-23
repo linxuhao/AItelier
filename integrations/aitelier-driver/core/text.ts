@@ -43,7 +43,7 @@ const wakesToday = (s: Session, day: string): number => (s.wakes.day === day ? s
 export type Restored = { claims: Read<Claim[]>; unread: Read<number>; index: Read<NoteIndex>; guidance: Read<string> }
 
 /** Who keeps what, for a session that has a plan of its own as well. */
-const BOOKS = 'State keeps the work: which tasks there are, who does them, and when one is done. A plan kept in this session, by pm-runtime or another, only names a task\'s id, and a letter does not move its focus.'
+const BOOKS = 'State keeps the work: which tasks there are, who does them, and when one is done. If this session also keeps a plan of its own, the plan names a task\'s id and does not copy the task, and a letter does not move its focus.'
 
 /** What a session needs to go on as the driver, at its start, its reopening and after a compaction. */
 export function briefText(s: Session, r: Restored): string {

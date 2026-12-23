@@ -288,7 +288,7 @@ function modeText(s) {
 var unreadLine = (unread) => unread.ok ? `Unread since the binding: ${unread.value}` : failed("Unread letters", unread.why);
 var heldNow = (s, now) => s.mode === "on" && isAlive(s, now) ? s.held ?? 0 : 0;
 var wakesToday = (s, day) => s.wakes.day === day ? s.wakes.count : 0;
-var BOOKS = "State keeps the work: which tasks there are, who does them, and when one is done. A plan kept in this session, by pm-runtime or another, only names a task's id, and a letter does not move its focus.";
+var BOOKS = "State keeps the work: which tasks there are, who does them, and when one is done. If this session also keeps a plan of its own, the plan names a task's id and does not copy the task, and a letter does not move its focus.";
 function briefText(s, r) {
   const index = !r.index.ok ? [failed(`Driver note index of ${s.project}`, r.index.why)] : [
     `Driver note index of ${s.project} (${r.index.value.lines.length} current entries, one per line: entry_id assertion). Where one contradicts your plan, trust it first, then verify. get_driver_note_entry reads an entry whole:`,

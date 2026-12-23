@@ -39,7 +39,17 @@ const harness = ($: $): Harness => ({
       exists: path => $.fs.exists(path), list: path => $.fs.list(path), read: path => $.fs.read(path), stat: path => $.fs.stat(path),
       write: (path, text, options) => $.fs.write(path, text, options),
     },
-    http: { fetch: (url, init) => $.http.fetch(url, init) },
+    http: {
+      // As a stream: a turn does not end for the next prompt while a `fetch` is open, and the wait for
+      // letters is open nearly always, so the human's words waited up to 50 s (measured on 2.1.354 and 2.1.355).
+      async fetch(url, init) {
+        const feed = $.http.stream(url, init)
+        let text = ''
+        for await (const piece of feed) text += piece.text
+        const { ok, status } = await feed.result
+        return { ok, status, text }
+      },
+    },
     session: { id: () => $.session.id(), cwd: () => $.session.cwd() },
   },
   isIdle: async () => isIdle,

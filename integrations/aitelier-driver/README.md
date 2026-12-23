@@ -13,6 +13,11 @@ You do not need it to use AItelier, nor to call its tools: the MCP server alone 
 sessions that work with other drivers or directors over hours or days. `dsh-director` is the other
 kind of driver, a resident one that runs by itself.
 
+It goes together with [pm-runtime](https://github.com/linxuhao/pm-runtime), which keeps the plan of one
+session. State keeps the work, for everyone: which tasks there are, who does them, and when one is
+done. pm-runtime keeps this session on its focus: a node of its plan names a State task by its id, and
+a letter that wakes the session comes with the focus beside it (from pm-runtime 0.5.1).
+
 ## The four editions
 
 The rules are the same in all of them. What the programs allow differs:

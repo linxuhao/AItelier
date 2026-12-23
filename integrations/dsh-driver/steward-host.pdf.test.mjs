@@ -138,14 +138,39 @@ setInterval(() => {}, 1000);`);
 
 /** A node reader child that first starts `/bin/sleep 600` in a session of its own (it leaves the
  *  process group, as a hijacked child's fork + setsid would) holding the child's stdout and stderr,
- *  writes its pid to side/escapee, then runs `body`. */
+ *  writes its pid to side/escapee (through a temporary file renamed onto it, so a reader sees
+ *  either no file or the complete pid), then runs `body`. */
 function escapingChild(b, name, body) {
   return nodeChild(b, name, `const escapee = cp.spawn('/bin/sleep', ['600'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
-fs.writeFileSync(path.join(SIDE, 'escapee'), String(escapee.pid));
+const pidTmp = path.join(SIDE, 'escapee.' + process.pid + '.tmp');
+fs.writeFileSync(pidTmp, String(escapee.pid));
+fs.renameSync(pidTmp, path.join(SIDE, 'escapee'));
 escapee.unref();
 ${body}`);
 }
-const killEscapee = b => { try { process.kill(Number(readFileSync(join(b.side, 'escapee'), 'utf8')), 'SIGKILL'); } catch { /* gone */ } };
+/** The pid in side/escapee, or null when the text is not a strictly base-10 integer above 1:
+ *  empty, whitespace, '0', negative and non-numeric content must never reach process.kill (0 is
+ *  the caller's whole process group). */
+function pidFromEscapee(text) {
+  const trimmed = text.trim();
+  if (!/^[0-9]+$/.test(trimmed)) return null;
+  const pid = Number(trimmed);
+  return pid > 1 ? pid : null;
+}
+const killEscapee = b => {
+  try {
+    const pid = pidFromEscapee(readFileSync(join(b.side, 'escapee'), 'utf8'));
+    if (pid !== null) process.kill(pid, 'SIGKILL');
+  } catch { /* gone */ }
+};
+
+test('killEscapee\'s pid parser: empty, whitespace, 0, negative and non-numeric text is no pid; a positive pid above 1 is accepted', () => {
+  for (const text of ['', '   ', '\n\t', '0', '00', '-5', 'abc', '12x', '0x10', '1']) {
+    assert.equal(pidFromEscapee(text), null, JSON.stringify(text));
+  }
+  assert.equal(pidFromEscapee('123'), 123);
+  assert.equal(pidFromEscapee(' 123\n'), 123);
+});
 
 test('SEC-3: a descendant that left the group holding stdout does not hold the call - the child exited: broken at the close grace, the directory removed, the slot free', { timeout: 20000 }, async () => {
   const b = bench();

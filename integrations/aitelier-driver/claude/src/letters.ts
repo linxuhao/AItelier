@@ -6,7 +6,9 @@ import type { Cursor } from './switch'
 export const WAIT_S = 50
 /** While something is held for a busy session, look this often whether it is idle. */
 export const HELD_WAIT_S = 5
-/** After the first piece of news, wait this long for more, so that one wake carries them all. */
+/** News leaves once nothing more came for this long, so that letters sent together are one wake. */
+export const QUIET_MS = 10_000
+/** But no later than this after the first piece, however many follow. */
 export const GATHER_MS = 60_000
 export const BODY_CHARS = 4000
 /** All bodies of one wake together: a backlog opened at once names its later letters by subject only. */
@@ -78,16 +80,18 @@ export function expiredLeases(events: readonly any[], driver: string): Lease[] {
   }))
 }
 
-export type Held = { news: News[]; since: number; cursor: Cursor }
+/** News not yet given to the model: when the first and the latest piece came. */
+export type Held = { news: News[]; since: number; last: number; cursor: Cursor }
+
+const dueAt = (held: Held): number => Math.min(held.last + QUIET_MS, held.since + GATHER_MS)
 
 /** Whether the held news goes to the model now. */
-export const isDue = (held: Held, isIdle: boolean, now: number): boolean =>
-  held.news.length > 0 && isIdle && now - held.since >= GATHER_MS
+export const isDue = (held: Held, isIdle: boolean, now: number): boolean => held.news.length > 0 && isIdle && now >= dueAt(held)
 
 /** How long the next wait may take, in whole seconds, so that held news leaves on time. */
 export function waitSeconds(held: Held, isIdle: boolean, now: number): number {
   if (!held.news.length) return WAIT_S
-  const left = Math.ceil((held.since + GATHER_MS - now) / 1000)
+  const left = Math.ceil((dueAt(held) - now) / 1000)
   return left > 0 ? Math.min(WAIT_S, left) : isIdle ? 1 : HELD_WAIT_S
 }
 

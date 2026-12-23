@@ -5,7 +5,7 @@ import { useBackend } from '../src/backend'
 import { Driver, Live, problem, REASON, TOOLS } from '../src/driver'
 import { names, type Harness } from '../src/host'
 import { isBound } from '../src/switch'
-import { dayOf, toView, type View } from '../src/text'
+import { toView, type View } from '../src/text'
 
 type $ = EngineInterface
 
@@ -49,7 +49,7 @@ const harness = ($: $): Harness => ({
     if (entered.drop !== undefined) throw new Error('dropped')
   },
   async show(s, trouble) {
-    const view = isBound(s) ? toView(s, dayOf(await $.clock.now()), trouble) : null
+    const view = isBound(s) ? toView(s, await $.clock.now(), trouble) : null
     await update($, viewAtom, () => view)
   },
   async offerTools(session) {

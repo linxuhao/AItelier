@@ -52,6 +52,7 @@ function parseCommand(args) {
 // core/letters.ts
 var WAIT_S = 50;
 var HELD_WAIT_S = 5;
+var QUIET_MS = 1e4;
 var GATHER_MS = 6e4;
 var BODY_CHARS = 4e3;
 var WAKE_CHARS = 2e4;
@@ -105,10 +106,11 @@ function expiredLeases(events, driver2) {
     reclaimableAt: str(e.payload.reclaimable_at)
   }));
 }
-var isDue = (held, isIdle, now) => held.news.length > 0 && isIdle && now - held.since >= GATHER_MS;
+var dueAt = (held) => Math.min(held.last + QUIET_MS, held.since + GATHER_MS);
+var isDue = (held, isIdle, now) => held.news.length > 0 && isIdle && now >= dueAt(held);
 function waitSeconds(held, isIdle, now) {
   if (!held.news.length) return WAIT_S;
-  const left = Math.ceil((held.since + GATHER_MS - now) / 1e3);
+  const left = Math.ceil((dueAt(held) - now) / 1e3);
   return left > 0 ? Math.min(WAIT_S, left) : isIdle ? 1 : HELD_WAIT_S;
 }
 var PAUSE_HINT = "If this session does not need letters for now, pause them with `driver_pause`, so that they do not waste the user's quota. They can be opened again when they are needed.";
@@ -288,6 +290,7 @@ function modeText(s) {
   return `off${why ? ` (${why})` : ""}`;
 }
 var unreadLine = (unread) => unread.ok ? `Unread since the binding: ${unread.value}` : failed("Unread letters", unread.why);
+var heldNow = (s, now) => s.mode === "on" && isAlive(s, now) ? s.held ?? 0 : 0;
 var wakesToday = (s, day) => s.wakes.day === day ? s.wakes.count : 0;
 function briefText(s, r) {
   const index = !r.index.ok ? [failed(`Driver note index of ${s.project}`, r.index.why)] : [
@@ -308,11 +311,12 @@ ${r.guidance.value || "none"}` : failed("Standing guidance", r.guidance.why),
     "</driver-brief>"
   ].join("\n");
 }
-function statusText(s, day, unread, claims, trouble) {
+function statusText(s, now, unread, claims, trouble) {
   return [
     `driver ${s.driver} \xB7 project ${s.project}${s.letters ? ` \xB7 mailbox of ${s.letters}` : ""} \xB7 session ${short(s.session)} \xB7 ${s.backend}`,
     `Letters: ${modeText(s)}${trouble ? ` \xB7 ${trouble}` : ""}`,
-    `Wakes today: ${wakesToday(s, day)}`,
+    ...heldNow(s, now) ? [`Received and held: ${heldNow(s, now)}. They wake this session once it is idle, without those dealt with by then.`] : [],
+    `Wakes today: ${wakesToday(s, dayOf(now))}`,
     unreadLine(unread),
     ...claimLines(claims)
   ].join("\n");
@@ -619,21 +623,25 @@ var Driver = class {
     let held;
     let failures = 0;
     let isNamed = false;
+    let shown = -1;
     const seenLeases = /* @__PURE__ */ new Set();
     const mine = async () => {
       if (await this.io.session.id() !== session2) return void 0;
       const now = await this.io.clock.now();
       const quiet = held && !held.news.length ? { cursor: held.cursor } : {};
-      const s2 = await editSession(this.io, session2, (old) => old?.mode === "on" && (!isNamed || old.loop === loop) ? { ...old, ...quiet, loop, aliveAt: now } : old);
+      const count = held?.news.length ?? 0;
+      const s2 = await editSession(this.io, session2, (old) => old?.mode === "on" && (!isNamed || old.loop === loop) ? { ...old, ...quiet, loop, aliveAt: now, held: count } : old);
       if (s2?.mode !== "on" || s2.loop !== loop) return void 0;
       isNamed = true;
+      if (count !== shown) await this.publish(s2);
+      shown = count;
       return s2;
     };
     for (; ; ) {
       try {
         const s2 = await mine();
         if (!s2) break;
-        held ??= { news: [], since: 0, cursor: s2.cursor };
+        held ??= { news: [], since: 0, last: 0, cursor: s2.cursor };
         if (isDue(held, await this.h.isIdle(), await this.io.clock.now())) {
           held = { ...held, news: await stillNews(this.io, s2, held.news) };
           if (!held.news.length || !await mine()) continue;
@@ -645,7 +653,8 @@ var Driver = class {
           const { cursor } = held;
           const day = dayOf(await this.io.clock.now());
           held = void 0;
-          await this.publish(await editSession(this.io, session2, (old) => old && countWake(old, cursor, day)));
+          await this.publish(await editSession(this.io, session2, (old) => old && { ...countWake(old, cursor, day), held: 0 }));
+          shown = 0;
           continue;
         }
         const got = await waitForNews(this.io, s2, held.cursor, waitSeconds(held, await this.h.isIdle(), await this.io.clock.now()));
@@ -654,8 +663,8 @@ var Driver = class {
           const term = `${n.id}@${n.expiresAt}`;
           return !seenLeases.has(term) && Boolean(seenLeases.add(term));
         });
-        const since = held.news.length ? held.since : await this.io.clock.now();
-        held = { news: [...held.news, ...news], since, cursor: got.cursor };
+        const now = await this.io.clock.now();
+        held = { news: [...held.news, ...news], since: held.news.length ? held.since : now, last: news.length ? now : held.last, cursor: got.cursor };
         failures = 0;
         if (this.live.trouble) {
           this.live.trouble = "";
@@ -879,7 +888,7 @@ ${usage()}` };
         const s = await this.current();
         if (!isBound(s)) return { text: await this.guide() };
         const [unread, claims] = await Promise.all([unreadAfter(this.io, s, s.since), claimsOf(this.io, s)]);
-        const status = statusText(s, dayOf(now), unread, claims, s.mode === "on" ? this.live.trouble || (s.trouble ?? "") : "");
+        const status = statusText(s, now, unread, claims, s.mode === "on" ? this.live.trouble || (s.trouble ?? "") : "");
         return { text: [movedText(s, address()), status].filter(Boolean).join("\n\n") };
       }
     }

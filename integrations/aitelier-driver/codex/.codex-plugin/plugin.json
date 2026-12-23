@@ -1,6 +1,6 @@
 {
   "name": "aitelier-driver",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Makes a Codex session a steady AItelier driver: it knows who it is, picks up after a compaction, receives letters when the switch is on, and checks what a merge, push or restart needs.",
   "keywords": ["aitelier", "driver", "state-dag"],
   "interface": {

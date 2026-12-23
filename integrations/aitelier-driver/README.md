@@ -173,8 +173,8 @@ For example:
 
 - Waiting is an HTTP request to your backend and uses no model tokens.
 - A wake is a turn: the model reads the whole conversation again, and after a long idle time the
-  prompt cache has expired, so a long session pays for its full context. News is gathered for a
-  minute into one wake. There is no automatic limit: pause when you do not need letters. Each wake
+  prompt cache has expired, so a long session pays for its full context. Letters that come
+  less than ten seconds apart are one wake, for at most a minute. There is no automatic limit: pause when you do not need letters. Each wake
   reminds the model of that.
 - The brief, once per start, reopening and compaction, holds the project's whole note index.
 

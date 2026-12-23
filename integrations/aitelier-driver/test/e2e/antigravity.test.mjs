@@ -3,7 +3,7 @@
 // agy itself keeps its own home, where its login is; the plugin's processes get one of their own.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -26,7 +26,7 @@ const edit = (path, from, to) => {
   writeFileSync(join(plugin, path), text.replace(from, to))
 }
 // One wake gathers a minute of news; five seconds do for a test.
-edit('dist/listen.mjs', 'GATHER_MS = 6e4', 'GATHER_MS = 5e3')
+edit('dist/listen.mjs', 'QUIET_MS = 1e4', 'QUIET_MS = 5e3')
 edit('hooks.json', 'node ', `HOME=${home} node `)
 edit('mcp_config.json', '"command"', `"env": {"HOME": "${home}"}, "command"`)
 for (const file of ['dist/hook.mjs', 'dist/mcp.mjs']) edit(file, '`node "', `\`HOME=${home} node "`)
@@ -36,7 +36,11 @@ mkdirSync(join(home, '.config/aitelier-driver'), { recursive: true })
 writeFileSync(join(home, '.config/aitelier-driver/backend_url'), `${backend.url}\n`)
 execFileSync('git', ['init', '-q', work])
 
-const env = { HOME: homedir(), PATH: process.env.PATH, TERM: 'xterm-256color' }
+// agy gets a home of its own, with the real login linked in: from the real one it would also load an
+// installed aitelier-driver, whose tools have the same names and would answer in place of these.
+mkdirSync(join(home, '.gemini'))
+symlinkSync(join(homedir(), '.gemini/antigravity-cli'), join(home, '.gemini/antigravity-cli'))
+const env = { HOME: home, PATH: process.env.PATH, TERM: 'xterm-256color' }
 const agy = terminal(`aitelier-driver-agy-${process.pid}`, work, env, ['agy', '--model', 'gemini-helium-low', '--dangerously-skip-permissions'])
 after(async () => {
   agy.stop()

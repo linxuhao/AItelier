@@ -6,7 +6,7 @@ import { parseCommand } from '../../core/command'
 import { backoffMs, endedAttempts, expiredLeases, isDue, PAUSE_HINT, privateLetters, projectLetters, waitSeconds, wakeText, type Letter } from '../../core/letters'
 import { ALIVE_MS, bind, countWake, EMPTY_CONTROL, listen, NO_CURSOR, pause, refuseListen, refusedManual, settle, unbind, type Control, type Session } from '../../core/switch'
 import { checkAddress, DEFAULT_BACKEND, movedText } from '../../core/setup'
-import { closedLine, modeText, noteIndex } from '../../core/text'
+import { closedLine, modeText, noteIndex, statusText } from '../../core/text'
 
 const binding = (session: string, driver = 'd1') => ({ session, cwd: '/w', backend: DEFAULT_BACKEND, driver, project: 'p1', letters: '', since: { inbox: 5, letters: 0, events: 9 } })
 const fresh = (session = 'aaaaaaaa-1', now = 100): Session => bind(undefined, binding(session), now)
@@ -108,13 +108,14 @@ test('events: only an attempt others ended and the driver\'s own expired lease',
 
 const letter = (seq: number, body = 'hello'): Letter => ({ kind: 'letter', mailbox: '', seq, id: `d-${seq}`, version: 3, from: 'd2', type: 'note', subject: `s${seq}`, body, at: 't' })
 
-test('gathering: 60 seconds after the first news, and only while idle', () => {
-  const held = { news: [letter(1)], since: 1000, cursor: NO_CURSOR }
-  assert.equal(isDue(held, true, 60_999), false)
-  assert.equal(isDue(held, true, 61_000), true)
+test('gathering: ten seconds after the latest news, a minute after the first at most, and only while idle', () => {
+  const held = { news: [letter(1)], since: 1000, last: 1000, cursor: NO_CURSOR }
+  assert.deepEqual([10_999, 11_000].map(now => isDue(held, true, now)), [false, true])
+  assert.deepEqual([18_999, 19_000].map(now => isDue({ ...held, last: 9000 }, true, now)), [false, true])
+  assert.deepEqual([60_999, 61_000].map(now => isDue({ ...held, last: 58_000 }, true, now)), [false, true])
   assert.equal(isDue(held, false, 99_000), false)
   assert.equal(isDue({ ...held, news: [] }, true, 99_000), false)
-  assert.deepEqual([waitSeconds({ ...held, news: [] }, true, 0), waitSeconds(held, true, 1000), waitSeconds(held, true, 51_000), waitSeconds(held, false, 99_000)], [50, 50, 10, 5])
+  assert.deepEqual([waitSeconds({ ...held, news: [] }, true, 0), waitSeconds(held, true, 1000), waitSeconds({ ...held, last: 58_000 }, true, 58_000), waitSeconds(held, false, 99_000)], [50, 10, 3, 5])
   assert.deepEqual([1, 2, 3, 4, 5, 9].map(backoffMs), [5000, 10_000, 20_000, 40_000, 60_000, 60_000])
 })
 
@@ -180,4 +181,11 @@ test('another backend closes an open switch automatically, and leaves a manual c
   assert.equal(movedText(s, checkAddress('')), '')
   assert.match(movedText(s, checkAddress(other)), /must bind again: \/driver bind d1 p1$/)
   assert.match(movedText(s, checkAddress('http://10.0.0.5')), /in the clear/)
+})
+
+test('the status names what is held, but not what a stopped loop left behind', () => {
+  const s = { ...listen(bind(undefined, { session: 's1', cwd: '/w', backend: 'b', driver: 'd1', project: 'p1', letters: '', since: NO_CURSOR }, 0), 'human', '', 0), aliveAt: 0, held: 2 }
+  const status = (now: number) => statusText(s, now, { ok: true, value: 2 }, { ok: true, value: [] }, '')
+  assert.match(status(1000), /Received and held: 2\./)
+  assert.doesNotMatch(status(600_000), /held/)
 })

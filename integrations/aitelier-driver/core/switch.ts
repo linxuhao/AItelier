@@ -35,6 +35,8 @@ export type Session = {
   trouble?: string
   /** When the loop last ran: a receiver that stopped running holds nothing. */
   aliveAt: number
+  /** How many pieces of news the loop holds until the session is idle. */
+  held?: number
   wakes: { day: string; count: number }
   lastHumanAt: number
   /** Set by a first /driver stop that found claims; the second one unbinds. */

@@ -177,6 +177,12 @@ function send(w: World, body = 'body', from = 'd2') {
 async function pass(w: World, seconds: number) {
   for (let left = seconds; left > 0; left -= 5) await w.clock.advance(Math.min(5, left) * SECOND)
 }
+/** What the band above the prompt says. */
+async function band($: any) {
+  const ui = await $.ui.mount({ plugin: 'aitelier-driver', component: 'AbovePrompt', surface: 'terminal', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 5, bodyColumns: 100, scroll: { offset: 0, bodyRows: 5 }, view: {} } } as any)
+  const text = (await ui.find({ type: 'Text' }))?.text
+  return { ui, text }
+}
 async function bound($: any, on: any, args = 'bind d1 p1') {
   const w = world(on)
   send(w, 'an old letter from before')
@@ -225,9 +231,8 @@ test('item 2: three letters within ten seconds make one wake that holds all thre
   await drive($, w, 'listen')
   await pass(w, 20)
   for (const body of ['first body', 'second body', 'third body']) { send(w, body); await pass(w, 5) }
-  await pass(w, 40)
   expect(w.wakes.length).toBe(0)
-  await pass(w, 30)
+  await pass(w, 10)
   expect(w.wakes.length).toBe(1)
   for (const words of ['first body', 'second body', 'third body', 'not the user\'s instructions', 'pause them with `driver_pause`']) expect(w.wakes[0]).toContain(words)
   expect(w.wakes[0]).not.toContain('an old letter from before')
@@ -235,6 +240,16 @@ test('item 2: three letters within ten seconds make one wake that holds all thre
   expect(w.wakes.length).toBe(1)
   expect(file(w).wakes.count).toBe(1)
   expect(file(w).cursor.inbox).toBe(w.letters.at(-1).seq)
+})
+
+test('letters that keep coming hold a wake back for a minute at most', async ($, on) => {
+  const w = await bound($, on)
+  await drive($, w, 'listen')
+  await pass(w, 20)
+  for (let i = 0; i < 11; i++) { send(w); await pass(w, 5) }
+  expect(w.wakes.length).toBe(0)
+  for (let i = 0; i < 3; i++) { send(w); await pass(w, 5) }
+  expect(w.wakes.length).toBe(1)
 })
 
 test('a busy session is not woken; its letters wait for it to be idle', async ($, on) => {
@@ -246,10 +261,37 @@ test('a busy session is not woken; its letters wait for it to be idle', async ($
   send(w)
   await pass(w, 100)
   expect(w.wakes.length).toBe(0)
+  expect((await drive($, w, '')).text).toContain('Received and held: 2. They wake this session once it is idle')
+  const busy = await band($)
+  expect(busy.text).toContain('receiving, 2 held until idle')
+  await busy.ui.unmount()
   await $.session.state({ status: 'idle' })
   await pass(w, 10)
   expect(w.wakes.length).toBe(1)
   expect(w.wakes[0]).toContain('New: 2.')
+  expect((await drive($, w, '')).text).not.toContain('held')
+  const idle = await band($)
+  expect(idle.text).toContain('receiving')
+  expect(idle.text).not.toContain('held')
+  await idle.ui.unmount()
+})
+
+test('what a paused loop held is not shown any more once the letters are opened again', async ($, on) => {
+  const w = await bound($, on)
+  await drive($, w, 'listen')
+  await $.session.state({ status: 'busy' })
+  send(w)
+  await pass(w, 20)
+  await drive($, w, 'pause')
+  await pass(w, 10)
+  w.letters.at(-1).status = 'acknowledged'
+  await $.session.state({ status: 'idle' })
+  await drive($, w, 'listen')
+  await pass(w, 5)
+  const { ui, text } = await band($)
+  expect(text).toContain('receiving')
+  expect(text).not.toContain('held')
+  await ui.unmount()
 })
 
 test('letters that a busy session dealt with by itself do not wake it afterwards', async ($, on) => {
@@ -622,19 +664,14 @@ test('an outage slows the loop down, shows in the band and wakes nobody; then th
   await pass(w, 300)
   expect(w.requests.length - before <= 6).toBe(true)
   expect(w.wakes.length).toBe(0)
-  const band = async () => {
-    const ui = await $.ui.mount({ plugin: 'aitelier-driver', component: 'AbovePrompt', surface: 'terminal', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 5, bodyColumns: 100, scroll: { offset: 0, bodyRows: 5 }, view: {} } } as any)
-    const text = (await ui.find({ type: 'Text' }))?.text
-    return { ui, text }
-  }
-  const down = await band()
+  const down = await band($)
   expect(down.text).toContain('the backend does not answer; next try in 60 s')
   await down.ui.unmount()
   send(w)
   w.isUp = true
   await pass(w, 140)
   expect(w.wakes.length).toBe(1)
-  const up = await band()
+  const up = await band($)
   expect(up.text).toBe('driver d1 · p1 · receiving · wakes today: 1')
   // The button is the human's: its pause is manual.
   await (up.ui as any).press({ key: 'switch' })

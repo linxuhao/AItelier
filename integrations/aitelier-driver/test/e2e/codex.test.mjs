@@ -35,8 +35,8 @@ cpSync(PLUGIN, join(home, 'market/codex'), { recursive: true })
 // One wake gathers a minute of news; five seconds do for a test.
 const mcp = join(home, 'market/codex/dist/mcp.mjs')
 const built = readFileSync(mcp, 'utf8')
-assert.match(built, /GATHER_MS = 6e4/)
-writeFileSync(mcp, built.replace('GATHER_MS = 6e4', 'GATHER_MS = 5e3'))
+assert.match(built, /QUIET_MS = 1e4/)
+writeFileSync(mcp, built.replace('QUIET_MS = 1e4', 'QUIET_MS = 5e3'))
 writeFileSync(join(home, 'market/.agents/plugins/marketplace.json'), JSON.stringify({
   name: 'aitelier', plugins: [{ name: 'aitelier-driver', source: { source: 'local', path: './codex' }, policy: { installation: 'AVAILABLE' }, category: 'Productivity' }],
 }))
@@ -70,7 +70,10 @@ after(async () => {
   rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 })
 
-const screenHas = (text, seconds = 15) => until(`"${text}" on the screen; it shows:\n${codex.screen()}`, () => codex.screen().includes(text), seconds)
+const screenHas = (text, seconds = 15) => until(`"${text}" on the screen`, () => codex.screen().includes(text), seconds)
+  .catch(error => { throw new Error(`${error.message}; it shows:\n${codex.screen()}`) })
+/** The prompt is drawn before the start is over, and what is typed until then can be lost. */
+const isReady = () => until('Codex is ready', () => codex.screen().includes('Ask Codex') && !/^\s+loading\s*$/m.test(codex.screen()), 30)
 const request = async (words, from = model.requests.length) => {
   await codex.type(words)
   return until(`the model gets "${words}"`, () => model.requests.slice(from).find(r => lastWords(r.body) === words))
@@ -82,8 +85,9 @@ const state = () => {
 
 test('$driver answers by itself: the guide, then the binding, and no model is called', async () => {
   codex.start()
-  await screenHas('Ask Codex', 30)
-  await codex.type('$driver')
+  await isReady()
+  // The space closes the list of completions, in which the first Enter would only choose one.
+  await codex.type('$driver ')
   await screenHas('Bind this session: $driver bind d1 <project>')
   await codex.type('$driver bind d1 p1')
   await screenHas('Bound: d1 · p1')
@@ -123,7 +127,7 @@ test('a session that is opened again goes on receiving', async () => {
   codex.stop()
   await until('no wait is left', () => backend.world.openWaits === 0)
   codex.start('resume', session)
-  await screenHas('Ask Codex', 30)
+  await isReady()
   await codex.type('back again')
   await until('one wait', () => backend.world.openWaits === 1)
   const before = wakes().length

@@ -74,7 +74,8 @@ export class Driver {
     let held: Held | undefined
     let failures = 0
     let isNamed = false
-    let shown = 0
+    /** The number on screen; an earlier loop may have left one there, so the first look draws it anew. */
+    let shown = -1
     const seenLeases = new Set<string>()
     /**
      * The session while this loop still acts for it. The first look puts the loop's name in the file,

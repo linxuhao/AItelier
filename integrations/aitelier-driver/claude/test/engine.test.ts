@@ -276,6 +276,24 @@ test('a busy session is not woken; its letters wait for it to be idle', async ($
   await idle.ui.unmount()
 })
 
+test('what a paused loop held is not shown any more once the letters are opened again', async ($, on) => {
+  const w = await bound($, on)
+  await drive($, w, 'listen')
+  await $.session.state({ status: 'busy' })
+  send(w)
+  await pass(w, 20)
+  await drive($, w, 'pause')
+  await pass(w, 10)
+  w.letters.at(-1).status = 'acknowledged'
+  await $.session.state({ status: 'idle' })
+  await drive($, w, 'listen')
+  await pass(w, 5)
+  const { ui, text } = await band($)
+  expect(text).toContain('receiving')
+  expect(text).not.toContain('held')
+  await ui.unmount()
+})
+
 test('letters that a busy session dealt with by itself do not wake it afterwards', async ($, on) => {
   const w = await bound($, on)
   await drive($, w, 'listen')

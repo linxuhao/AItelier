@@ -698,7 +698,7 @@ var Driver = class {
     let held;
     let failures = 0;
     let isNamed = false;
-    let shown = 0;
+    let shown = -1;
     const seenLeases = /* @__PURE__ */ new Set();
     const mine = async () => {
       if (await this.io.session.id() !== session) return void 0;

@@ -2,7 +2,9 @@
 
 A minimal, generic version of each: an in-process absence ledger with fixed bounds, the
 `repo_gate_absent` flag read from a gate's own JSON report, a structural check of the
-candidate report, and no template directory of its own. A host with its own gate policy points DSH_TODO_HOOKS at its module instead.
+candidate report, no template directory of its own and no candidate base commits for
+delta bundles. A host with its own gate policy or present custody bases points
+DSH_TODO_HOOKS at its module instead.
 """
 from __future__ import annotations
 
@@ -108,6 +110,11 @@ def read_absence(report_path) -> dict | None:
         return None
     gate = data.get("repo_gate") or {}
     return {"gate": str(gate.get("script") or "the repository gate")}
+
+
+def bundle_bases() -> list[str] | None:
+    """Candidate base commits (newest first) for delta bundles; None when the host supplies none."""
+    return None
 
 
 def candidate_rejection(report_bytes: bytes, status: str, artifact: str | None) -> str | None:

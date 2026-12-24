@@ -1,6 +1,6 @@
 """The host's half of the todo runtime: the one injection point of this package.
 
-Five names are the host's to supply, because they are policy the host already owns:
+Six names are the host's to supply, because they are policy the host already owns:
 
 * `DeferralLedger` - the bounded absence EPISODE (wait, ceiling, the sentence an expired
   absence ends with). The runtime hands every unmeasurable predicate to it and invents no
@@ -19,6 +19,12 @@ Five names are the host's to supply, because they are policy the host already ow
 * `setting(name) -> str | None` - the package's three settings, STATE_DIR (the plan store's
   parent), TEMPLATES (a template directory) and CLOCK_OVERRIDE ("1" lets `--now` move the
   clock). The default reads DSH_TODO_<name>; a host may also honour names of its own.
+* `bundle_bases() -> list[str] | None` - optional read-only host list of candidate base
+  commits (40-hex, newest first) that a delta bundle may be created against; None when the
+  host supplies none, and the CLI then writes a full bundle. A host hook may raise to
+  report a configuration or read failure; the CLI records `hook-failed: <exception>:
+  <short reason>` (never URL or token) and writes a full bundle. A host module that
+  predates this hook gets None from the package defaults.
 
 DSH_TODO_HOOKS names the module that supplies them (a host that imports dsh_todo in-process may
 set `dsh_todo.HOOKS` instead); DSH_TODO_HOOKS_PATH, if set, is appended to sys.path first so that
@@ -54,3 +60,7 @@ if getattr(_HOST, "setting", None) is not None:
     setting = _HOST.setting
 else:
     from dsh_todo.default_hooks import setting  # noqa: E402 - a host that predates the hook
+if getattr(_HOST, "bundle_bases", None) is not None:
+    bundle_bases = _HOST.bundle_bases
+else:
+    from dsh_todo.default_hooks import bundle_bases  # noqa: E402 - a host that predates the hook

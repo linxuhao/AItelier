@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -48,7 +49,7 @@ from typing import Any, Iterator
 from dsh_todo.plan import (MAX_NOTES, PlanStore, Refusal, TodoPlan, item_state, load_run,
                            new_document, require_library_version, save_observations)
 from dsh_todo import batch as todo_batch, templates
-from dsh_todo.hooks import candidate_rejection, setting
+from dsh_todo.hooks import bundle_bases, candidate_rejection, setting
 from dsh_todo.runtime import UNTRACKED_CACHES, builtin_library
 
 _BRIEF_CHARS = 600
@@ -438,12 +439,185 @@ def _finish_batch(args, store: PlanStore, now: float) -> dict:
                           certified=certified.pop())
 
 
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
+_BUNDLE_HEADER_MAX_BYTES = 1 << 20
+_BUNDLE_HEADER_LINE_MAX = 4096
+
+
+class _DeltaBundleError(Exception):
+    """A delta bundle could not be created or verified; the caller falls back to full."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _resolve_commit(workspace: str, rev: str) -> str | None:
+    try:
+        done = subprocess.run(["git", "-C", workspace, "rev-parse", "-q", "--verify", f"{rev}^{{commit}}"],
+                              capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def _is_ancestor(workspace: str, ancestor: str, descendant: str) -> bool:
+    try:
+        done = subprocess.run(["git", "-C", workspace, "merge-base", "--is-ancestor", ancestor, descendant],
+                              capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0
+
+
+def _choose_delta_base(workspace: str, head: str) -> tuple[str | None, str | None]:
+    """First host base that resolves in the workspace and is a strict ancestor of HEAD."""
+    try:
+        raw = bundle_bases()
+    except Exception as exc:  # noqa: BLE001 - a host hook failure falls back to a full bundle
+        detail = " ".join(str(exc).split())[:120]
+        reason = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+        return None, f"hook-failed: {reason}"
+    if raw is None:
+        return None, "no-host-base-hook"
+    if (not isinstance(raw, (list, tuple)) or not raw
+            or not all(isinstance(item, str) and _COMMIT_RE.fullmatch(item) for item in raw)):
+        return None, "no-usable-base"
+    usable = []
+    for base in raw:
+        if base == head:
+            continue
+        if _resolve_commit(workspace, base) == base:
+            usable.append(base)
+    if not usable:
+        return None, "no-usable-base"
+    for base in usable:
+        if _is_ancestor(workspace, base, head):
+            return base, None
+    return None, "no-ancestor-base"
+
+
+def _bundle_header(path: Path) -> tuple[list[str], list[str], int]:
+    """Parse a generated v2 bundle header: (prerequisite oids, head oids, pack offset)."""
+    try:
+        with open(path, "rb") as handle:
+            first = handle.readline(_BUNDLE_HEADER_LINE_MAX + 1)
+            if len(first) > _BUNDLE_HEADER_LINE_MAX or first != b"# v2 git bundle\n":
+                raise _DeltaBundleError("delta-verification-failed")
+            total = len(first)
+            prereqs: list[str] = []
+            heads: list[str] = []
+            while True:
+                line = handle.readline(_BUNDLE_HEADER_LINE_MAX + 1)
+                if not line:
+                    raise _DeltaBundleError("delta-verification-failed")
+                total += len(line)
+                if total > _BUNDLE_HEADER_MAX_BYTES or len(line) > _BUNDLE_HEADER_LINE_MAX:
+                    raise _DeltaBundleError("delta-verification-failed")
+                if not line.endswith(b"\n"):
+                    raise _DeltaBundleError("delta-verification-failed")
+                if line == b"\n":
+                    break
+                content = line[:-1]
+                if b"\r" in content or content.startswith(b"@"):
+                    raise _DeltaBundleError("delta-verification-failed")
+                if content.startswith(b"-"):
+                    oid_raw = content[1:].split(b" ", 1)[0]
+                    try:
+                        oid = oid_raw.decode("ascii")
+                    except UnicodeDecodeError:
+                        raise _DeltaBundleError("delta-verification-failed") from None
+                    if not _COMMIT_RE.fullmatch(oid):
+                        raise _DeltaBundleError("delta-verification-failed")
+                    prereqs.append(oid)
+                    continue
+                if content[40:41] == b" ":
+                    oid_raw = content[:40]
+                    try:
+                        oid = oid_raw.decode("ascii")
+                    except UnicodeDecodeError:
+                        oid = None
+                    if oid is not None and _COMMIT_RE.fullmatch(oid):
+                        ref_raw = content[41:]
+                        if (not ref_raw or b".." in ref_raw
+                                or any(byte in b" \t\n\r\v\f" for byte in ref_raw)):
+                            raise _DeltaBundleError("delta-verification-failed")
+                        heads.append(oid)
+                        continue
+                raise _DeltaBundleError("delta-verification-failed")
+    except OSError:
+        raise _DeltaBundleError("delta-verification-failed") from None
+    return prereqs, heads, total
+
+
+def _verify_delta_pack(workspace: str, staged: Path, offset: int) -> None:
+    """Index-verify the bundle's pack bytes against the workspace's existing objects.
+
+    A throwaway bare repository uses the workspace's object directory as an alternate,
+    so thin pack references to prerequisites resolve without copying the base history.
+    """
+    common = _git(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    common_path = Path(common)
+    if not common_path.is_absolute():
+        common_path = (Path(workspace) / common_path).resolve()
+    env = dict(os.environ)
+    env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(common_path / "objects")
+    try:
+        with tempfile.TemporaryDirectory(prefix="todo-bundle-delta-verify-") as scratch:
+            _git(scratch, "init", "--bare", "-q", ".")
+            with open(staged, "rb") as handle:
+                handle.seek(offset)
+                done = subprocess.run(
+                    ["git", "-C", scratch, "index-pack", "--fix-thin", "--stdin"],
+                    stdin=handle, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=env, timeout=300)
+            if done.returncode:
+                raise _DeltaBundleError("delta-verification-failed")
+    except _DeltaBundleError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - OSError/timeout/Refusal mean fall back to full
+        raise _DeltaBundleError("delta-verification-failed") from exc
+
+
+def _verify_delta_bundle(workspace: str, head: str, base: str, staged: Path) -> None:
+    prereqs, heads, offset = _bundle_header(staged)
+    if not prereqs or len(heads) != 1 or heads[0] != head:
+        raise _DeltaBundleError("delta-verification-failed")
+    for prereq in prereqs:
+        if _resolve_commit(workspace, prereq) != prereq:
+            raise _DeltaBundleError("delta-verification-failed")
+        if prereq != base and not _is_ancestor(workspace, prereq, base):
+            raise _DeltaBundleError("delta-verification-failed")
+    if not _is_ancestor(workspace, base, head):
+        raise _DeltaBundleError("delta-verification-failed")
+    try:
+        _git(workspace, "bundle", "verify", str(staged))
+        _verify_delta_pack(workspace, staged, offset)
+    except _DeltaBundleError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - Refusal/OSError/timeout all mean fall back to full
+        raise _DeltaBundleError("delta-verification-failed") from exc
+
+
+def _create_delta_bundle(workspace: str, head: str, ref: str, base: str, staged: Path) -> None:
+    staged.unlink(missing_ok=True)
+    try:
+        _git(workspace, "bundle", "create", str(staged), ref, f"^{base}")
+    except Refusal as exc:
+        raise _DeltaBundleError("delta-failed: " + str(exc)[:200]) from None
+    _verify_delta_bundle(workspace, head, base, staged)
+
+
 def _candidate(out: str, workspace: str, attempt_id: str, plan_hash: str, observations: list, brief: str,
                extra: dict | None = None, certified: str | None = None) -> dict:
     """Bundle the workspace's HEAD and write the candidate report - for a plan and a batch alike.
 
     `certified` (a batch): the commit the verifiers certified. HEAD must BE that commit,
-    checked before bundling and again on the bundle's tip, or nothing is produced."""
+    checked before bundling and again on the bundle's tip, or nothing is produced.
+
+    A delta bundle is attempted against the first host-supplied base that is a strict
+    ancestor of HEAD; any delta failure falls back to the unchanged full-bundle path
+    and names the reason in the answer's top-level `bundle_fallback_reason`."""
     head = _git(workspace, "rev-parse", "HEAD")
     if certified is not None:
         resolved = subprocess.run(["git", "-C", workspace, "rev-parse", "-q", "--verify", f"{certified}^{{commit}}"],
@@ -455,17 +629,38 @@ def _candidate(out: str, workspace: str, attempt_id: str, plan_hash: str, observ
                           head=head, certified=certified)
     branch = subprocess.run(["git", "-C", workspace, "symbolic-ref", "--short", "-q", "HEAD"],
                             capture_output=True, text=True).stdout.strip()
+    ref = branch and f"refs/heads/{branch}" or "HEAD"
     out_dir = Path(out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     bundle = out_dir / f"{attempt_id}.bundle"
     staged = bundle.with_name(f".{bundle.name}.{os.getpid()}.tmp")
+    bundle_form, base_commit, fallback_reason = "full", None, None
     try:
-        # No `base..head` range: the bundle carries the whole history it needs, so
-        # `git bundle verify` passes in a repository that has none of it.
-        _git(workspace, "bundle", "create", str(staged), branch and f"refs/heads/{branch}" or "HEAD")
-        with tempfile.TemporaryDirectory(prefix="todo-bundle-verify-") as empty:
-            _git(empty, "init", "--bare", "-q", ".")
-            _git(empty, "bundle", "verify", str(staged))
+        try:
+            base, reason = _choose_delta_base(workspace, head)
+        except Exception:  # noqa: BLE001 - base selection failure falls back to full
+            base, reason = None, "base-selection-failed"
+        if base is None:
+            fallback_reason = reason
+        else:
+            try:
+                _create_delta_bundle(workspace, head, ref, base, staged)
+            except _DeltaBundleError as exc:
+                staged.unlink(missing_ok=True)
+                fallback_reason = exc.reason
+            except Exception:  # noqa: BLE001 - any delta failure falls back to the full path
+                staged.unlink(missing_ok=True)
+                fallback_reason = "delta-verification-failed"
+            else:
+                bundle_form, base_commit = "delta", base
+        if bundle_form == "full":
+            staged.unlink(missing_ok=True)
+            # No `base..head` range: the bundle carries the whole history it needs, so
+            # `git bundle verify` passes in a repository that has none of it.
+            _git(workspace, "bundle", "create", str(staged), ref)
+            with tempfile.TemporaryDirectory(prefix="todo-bundle-verify-") as empty:
+                _git(empty, "init", "--bare", "-q", ".")
+                _git(empty, "bundle", "verify", str(staged))
         tips = {line.split()[0] for line in _git(workspace, "bundle", "list-heads", str(staged)).splitlines()
                 if line.strip()}
         if head not in tips:
@@ -484,12 +679,20 @@ def _candidate(out: str, workspace: str, attempt_id: str, plan_hash: str, observ
         os.replace(staged, bundle)
     finally:
         staged.unlink(missing_ok=True)
-    bundle_sha = hashlib.sha256(bundle.read_bytes()).hexdigest()
+    bundle_bytes = bundle.stat().st_size
+    digest = hashlib.sha256()
+    with open(bundle, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    bundle_sha = digest.hexdigest()
+    git_bundle = {"path": str(bundle), "sha256": bundle_sha}
+    if bundle_form == "delta":
+        git_bundle["base_commit"] = base_commit
 
     report_doc = {
         "status": "candidate", "settled": True, "usable": True,
         "artifact": head, "artifact_kind": "git-sha1",
-        "git_bundle": {"path": str(bundle), "sha256": bundle_sha},
+        "git_bundle": git_bundle,
         "quiescent": True, "plan_hash": plan_hash, "observations": observations, **(extra or {}),
     }
     report_bytes = (json.dumps(report_doc, sort_keys=True, indent=2) + "\n").encode("utf-8")
@@ -498,10 +701,13 @@ def _candidate(out: str, workspace: str, attempt_id: str, plan_hash: str, observ
         raise Refusal("report_rejected", rejection)
     report_path = out_dir / f"{attempt_id}-candidate.json"
     _write_atomic(report_path, report_bytes)
-    return {"candidate": True, "artifact": head, "artifact_kind": "git-sha1",
-            "report": str(report_path), "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
-            "git_bundle": report_doc["git_bundle"], "plan_hash": plan_hash,
-            **(extra or {}), "brief": brief}
+    answer = {"candidate": True, "artifact": head, "artifact_kind": "git-sha1",
+              "report": str(report_path), "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
+              "git_bundle": git_bundle, "bundle_form": bundle_form, "bundle_bytes": bundle_bytes,
+              "plan_hash": plan_hash, **(extra or {}), "brief": brief}
+    if bundle_form == "full":
+        answer["bundle_fallback_reason"] = fallback_reason or "unknown"
+    return answer
 
 
 def _live(args) -> set[str] | None:

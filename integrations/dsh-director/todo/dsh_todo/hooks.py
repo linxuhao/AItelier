@@ -21,8 +21,10 @@ Six names are the host's to supply, because they are policy the host already own
   clock). The default reads DSH_TODO_<name>; a host may also honour names of its own.
 * `bundle_bases() -> list[str] | None` - optional read-only host list of candidate base
   commits (40-hex, newest first) that a delta bundle may be created against; None when the
-  host supplies none, and the CLI then writes a full bundle. A host module that predates
-  this hook gets None from the package defaults.
+  host supplies none, and the CLI then writes a full bundle. A host hook may raise to
+  report a configuration or read failure; the CLI records `hook-failed: <exception>:
+  <short reason>` (never URL or token) and writes a full bundle. A host module that
+  predates this hook gets None from the package defaults.
 
 DSH_TODO_HOOKS names the module that supplies them (a host that imports dsh_todo in-process may
 set `dsh_todo.HOOKS` instead); DSH_TODO_HOOKS_PATH, if set, is appended to sys.path first so that

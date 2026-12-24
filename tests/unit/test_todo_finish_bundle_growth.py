@@ -287,33 +287,48 @@ def test_core_bundle_bases_posts_state_query_and_validates_response(tmp_path, mo
     headers = {k.lower(): v for k, v in calls[0][0].header_items()}
     assert headers["x-aitelier-driver-token"] == "file-token"
 
-    # Missing env / token file / malformed answers all return None and never raise.
+    # Missing configuration / token file / malformed answers raise a short reason,
+    # never carrying the URL or token, and without making a request where unconfigured.
     monkeypatch.delenv("AITELIER_DRIVER_TOKEN_FILE")
     calls.clear()
-    assert dsh_todo_hooks.bundle_bases() is None and calls == []
+    with pytest.raises(RuntimeError, match="^token not configured$"):
+        dsh_todo_hooks.bundle_bases()
+    assert calls == []
     monkeypatch.setenv("AITELIER_DRIVER_TOKEN_FILE", str(tmp_path / "missing.token"))
-    assert dsh_todo_hooks.bundle_bases() is None
+    with pytest.raises(RuntimeError, match="^token file unreadable$"):
+        dsh_todo_hooks.bundle_bases()
     monkeypatch.setenv("AITELIER_DRIVER_TOKEN", "secret-token")
     monkeypatch.delenv("AITELIER_URL")
-    assert dsh_todo_hooks.bundle_bases() is None
+    with pytest.raises(RuntimeError, match="^not configured$"):
+        dsh_todo_hooks.bundle_bases()
     monkeypatch.setenv("AITELIER_URL", "http://state.example")
 
-    for body in (b"not-json", b"[]", b'{"bases": {}}', b'{"bases": [{"other": "a"}]}',
-                 b'{"bases": [{"commit_sha": "A" * 40}]}',
-                 b'{"bases": [{"commit_sha": "abc"}]}',
-                 b'{"bases": ["' + b"a" * 40 + b'"]}'):
+    for body, message in (
+            (b"not-json", "invalid JSON"),
+            (b"[]", "invalid response"),
+            (b'{"bases": {}}', "invalid response"),
+            (b'{"bases": [{"other": "a"}]}', "invalid response"),
+            (b'{"bases": [{"commit_sha": "' + b"A" * 40 + b'"}]}', "invalid response"),
+            (b'{"bases": [{"commit_sha": "abc"}]}', "invalid response"),
+            (b'{"bases": ["' + b"a" * 40 + b'"]}', "invalid response")):
         install_urlopen(body)
-        assert dsh_todo_hooks.bundle_bases() is None, body
+        with pytest.raises(RuntimeError, match=f"^{message}$"):
+            dsh_todo_hooks.bundle_bases()
 
-    for failure in (urllib.error.URLError("down"), TimeoutError("slow"),
-                    urllib.error.HTTPError("http://state.example", 503, "busy", {}, None)):
+    for failure, message in (
+            (urllib.error.URLError("down"), "URLError"),
+            (TimeoutError("slow"), "TimeoutError"),
+            (urllib.error.HTTPError("http://state.example", 503, "busy", {}, None), "HTTP 503")):
         def failing_urlopen(request, timeout=None, _failure=failure):
             raise _failure
         monkeypatch.setattr(dsh_todo_hooks.urllib.request, "urlopen", failing_urlopen)
-        assert dsh_todo_hooks.bundle_bases() is None
+        with pytest.raises(RuntimeError, match=f"^{message}$") as exc:
+            dsh_todo_hooks.bundle_bases()
+        assert "secret-token" not in str(exc.value) and "http://" not in str(exc.value)
 
     install_urlopen(b"x" * (dsh_todo_hooks.BUNDLE_BASES_MAX_RESPONSE + 1))
-    assert dsh_todo_hooks.bundle_bases() is None
+    with pytest.raises(RuntimeError, match="^response too large$"):
+        dsh_todo_hooks.bundle_bases()
 
 
 # ------------------------------------------------------------------ delta CLI
@@ -346,7 +361,8 @@ def test_finish_answer_reports_full_fallback_reasons_and_delta_form(tmp_path, mo
 
     cases = [
         ("none", None, "no-host-base-hook"),
-        ("hookraise", RuntimeError("boom"), "hook-failed"),
+        ("hookraise", RuntimeError("boom"), "hook-failed: RuntimeError: boom"),
+        ("hookhttp", RuntimeError("HTTP 503"), "hook-failed: RuntimeError: HTTP 503"),
         ("empty", [], "no-usable-base"),
         ("malformed", ["not-a-sha"], "no-usable-base"),
         ("unknown", ["f" * 40], "no-usable-base"),
@@ -452,9 +468,43 @@ def test_delta_verification_requires_prerequisites_of_declared_base_and_ancestry
         todo_cli._verify_delta_bundle(str(repo), head, side, valid)
 
     todo_cli._verify_delta_bundle(str(repo), head, mid, valid)
-    # Relative workspace paths are resolved before seeding the verification repository.
+    # Relative workspace paths are rejected before verification.
     with pytest.raises(todo_cli._DeltaBundleError):
         todo_cli._verify_delta_bundle("does-not-exist", head, mid, valid)
+
+
+def test_delta_with_damaged_pack_fails_verification_and_falls_back_to_full(tmp_path, monkeypatch):
+    todo_cli = _todo_cli()
+    repo, base = make_repo(tmp_path)
+    head = commit(repo, {"app.py": "value = 2\n"}, "candidate")
+    good = tmp_path / "good.bundle"
+    git(repo, "bundle", "create", str(good), "refs/heads/main", "^" + base)
+    data = bytearray(good.read_bytes())
+    _, _, offset = todo_cli._bundle_header(good)
+    assert len(data) > offset + 40
+    data[offset + (len(data) - offset) // 2] ^= 0x01
+    damaged = tmp_path / "damaged.bundle"
+    damaged.write_bytes(data)
+    with pytest.raises(todo_cli._DeltaBundleError, match="delta-verification-failed"):
+        todo_cli._verify_delta_bundle(str(repo), head, base, damaged)
+
+    # Through _candidate: a delta whose pack fails verification falls back to full.
+    real_verify = todo_cli._verify_delta_bundle
+
+    def verify_damaged(workspace, head_arg, base_arg, staged):
+        raw = bytearray(staged.read_bytes())
+        _, _, pack_offset = todo_cli._bundle_header(staged)
+        raw[pack_offset + (len(raw) - pack_offset) // 2] ^= 0x01
+        staged.write_bytes(raw)
+        return real_verify(workspace, head_arg, base_arg, staged)
+
+    monkeypatch.setattr(todo_cli, "bundle_bases", lambda: [base])
+    monkeypatch.setattr(todo_cli, "_verify_delta_bundle", verify_damaged)
+    answer = todo_cli._candidate(str(tmp_path / "out-damaged"), str(repo), "attempt-damaged",
+                                 "p" * 64, [], "brief")
+    assert answer["bundle_form"] == "full"
+    assert answer["bundle_fallback_reason"] == "delta-verification-failed"
+    assert set(answer["git_bundle"]) == {"path", "sha256"}
 
 
 # ------------------------------------------------- end-to-end real custody path

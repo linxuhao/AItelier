@@ -474,8 +474,10 @@ def _choose_delta_base(workspace: str, head: str) -> tuple[str | None, str | Non
     """First host base that resolves in the workspace and is a strict ancestor of HEAD."""
     try:
         raw = bundle_bases()
-    except Exception:  # noqa: BLE001 - a host hook failure falls back to a full bundle
-        return None, "hook-failed"
+    except Exception as exc:  # noqa: BLE001 - a host hook failure falls back to a full bundle
+        detail = " ".join(str(exc).split())[:120]
+        reason = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+        return None, f"hook-failed: {reason}"
     if raw is None:
         return None, "no-host-base-hook"
     if (not isinstance(raw, (list, tuple)) or not raw
@@ -495,8 +497,8 @@ def _choose_delta_base(workspace: str, head: str) -> tuple[str | None, str | Non
     return None, "no-ancestor-base"
 
 
-def _bundle_header(path: Path) -> tuple[list[str], list[str]]:
-    """Parse a generated v2 bundle header: (prerequisite oids, head oids)."""
+def _bundle_header(path: Path) -> tuple[list[str], list[str], int]:
+    """Parse a generated v2 bundle header: (prerequisite oids, head oids, pack offset)."""
     try:
         with open(path, "rb") as handle:
             first = handle.readline(_BUNDLE_HEADER_LINE_MAX + 1)
@@ -545,11 +547,40 @@ def _bundle_header(path: Path) -> tuple[list[str], list[str]]:
                 raise _DeltaBundleError("delta-verification-failed")
     except OSError:
         raise _DeltaBundleError("delta-verification-failed") from None
-    return prereqs, heads
+    return prereqs, heads, total
+
+
+def _verify_delta_pack(workspace: str, staged: Path, offset: int) -> None:
+    """Index-verify the bundle's pack bytes against the workspace's existing objects.
+
+    A throwaway bare repository uses the workspace's object directory as an alternate,
+    so thin pack references to prerequisites resolve without copying the base history.
+    """
+    common = _git(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    common_path = Path(common)
+    if not common_path.is_absolute():
+        common_path = (Path(workspace) / common_path).resolve()
+    env = dict(os.environ)
+    env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(common_path / "objects")
+    try:
+        with tempfile.TemporaryDirectory(prefix="todo-bundle-delta-verify-") as scratch:
+            _git(scratch, "init", "--bare", "-q", ".")
+            with open(staged, "rb") as handle:
+                handle.seek(offset)
+                done = subprocess.run(
+                    ["git", "-C", scratch, "index-pack", "--fix-thin", "--stdin"],
+                    stdin=handle, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=env, timeout=300)
+            if done.returncode:
+                raise _DeltaBundleError("delta-verification-failed")
+    except _DeltaBundleError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - OSError/timeout/Refusal mean fall back to full
+        raise _DeltaBundleError("delta-verification-failed") from exc
 
 
 def _verify_delta_bundle(workspace: str, head: str, base: str, staged: Path) -> None:
-    prereqs, heads = _bundle_header(staged)
+    prereqs, heads, offset = _bundle_header(staged)
     if not prereqs or len(heads) != 1 or heads[0] != head:
         raise _DeltaBundleError("delta-verification-failed")
     for prereq in prereqs:
@@ -559,14 +590,9 @@ def _verify_delta_bundle(workspace: str, head: str, base: str, staged: Path) -> 
             raise _DeltaBundleError("delta-verification-failed")
     if not _is_ancestor(workspace, base, head):
         raise _DeltaBundleError("delta-verification-failed")
-    source = str(Path(workspace).resolve())
     try:
-        with tempfile.TemporaryDirectory(prefix="todo-bundle-delta-verify-") as seeded:
-            _git(seeded, "init", "--bare", "-q", ".")
-            _git(seeded, "fetch", "--no-tags", source, base)
-            if _git(seeded, "rev-parse", "--verify", f"{base}^{{commit}}") != base:
-                raise _DeltaBundleError("delta-verification-failed")
-            _git(seeded, "bundle", "verify", str(staged))
+        _git(workspace, "bundle", "verify", str(staged))
+        _verify_delta_pack(workspace, staged, offset)
     except _DeltaBundleError:
         raise
     except Exception as exc:  # noqa: BLE001 - Refusal/OSError/timeout all mean fall back to full

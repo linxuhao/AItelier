@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import urllib.error
 import urllib.request
 
 from core.gate_deferral import DeferralLedger, read_absence  # noqa: F401 - the hooks dsh_todo reads
@@ -65,34 +66,41 @@ BUNDLE_BASES_MAX_RESPONSE = 1 << 20
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 
 
-def _driver_token() -> str | None:
-    """The driver token from the environment, else from AITELIER_DRIVER_TOKEN_FILE."""
+def _driver_token() -> str:
+    """The driver token from the environment, else from AITELIER_DRIVER_TOKEN_FILE.
+
+    Raises RuntimeError with a short, secret-free reason when no token is configured
+    or the configured file cannot be read.
+    """
     token = (os.environ.get("AITELIER_DRIVER_TOKEN") or "").strip()
     if token:
         return token
     path = (os.environ.get("AITELIER_DRIVER_TOKEN_FILE") or "").strip()
     if not path:
-        return None
+        raise RuntimeError("token not configured")
     try:
         token = Path(path).expanduser().read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return None
-    return token or None
+    except (OSError, UnicodeDecodeError, RuntimeError):
+        raise RuntimeError("token file unreadable") from None
+    if not token:
+        raise RuntimeError("token file empty")
+    return token
 
 
-def bundle_bases() -> list[str] | None:
+def bundle_bases() -> list[str]:
     """Host-supplied candidate base commits for a delta finish bundle.
 
     Reads the project-scoped State read ``bundle_bases`` (newest first, at most
-    40). Any missing environment, network, HTTP, JSON, shape or validation
-    failure returns None and the CLI falls back to a full bundle; this hook
-    never raises and never writes to disk or State.
+    40). Failures raise RuntimeError carrying a short reason (HTTP status or an
+    exception/validation name, never the URL or token), which the CLI records
+    visibly in ``bundle_fallback_reason`` while falling back to a full bundle.
+    This hook never writes to disk or State.
     """
     base = (os.environ.get("AITELIER_URL") or "").strip()
     project = (os.environ.get("AITELIER_DSH_PROJECT") or "").strip()
+    if not base or not project:
+        raise RuntimeError("not configured")
     token = _driver_token()
-    if not base or not project or not token:
-        return None
     body = json.dumps({"project_id": project, "limit": BUNDLE_BASES_LIMIT}).encode("utf-8")
     request = urllib.request.Request(
         base.rstrip("/") + BUNDLE_BASES_PATH, data=body, method="POST",
@@ -100,21 +108,23 @@ def bundle_bases() -> list[str] | None:
     try:
         with urllib.request.urlopen(request, timeout=BUNDLE_BASES_TIMEOUT_SEC) as response:
             raw = response.read(BUNDLE_BASES_MAX_RESPONSE + 1)
-    except Exception:  # noqa: BLE001 - any transport/HTTP failure falls back to a full bundle
-        return None
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code}") from None
+    except Exception as exc:  # noqa: BLE001 - report only the exception name, never URL/token
+        raise RuntimeError(type(exc).__name__) from None
     if len(raw) > BUNDLE_BASES_MAX_RESPONSE:
-        return None
+        raise RuntimeError("response too large")
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return None
+        raise RuntimeError("invalid JSON") from None
     if not isinstance(parsed, dict) or not isinstance(parsed.get("bases"), list):
-        return None
+        raise RuntimeError("invalid response")
     commits = []
     for entry in parsed["bases"]:
         commit = entry.get("commit_sha") if isinstance(entry, dict) else None
         if not isinstance(commit, str) or not _COMMIT_RE.fullmatch(commit):
-            return None
+            raise RuntimeError("invalid response")
         commits.append(commit)
     return commits
 

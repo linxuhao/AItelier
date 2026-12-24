@@ -4,10 +4,10 @@ import { address, BackendError, claimsOf, heads, identityState, restore, tokenId
 import { parseCommand, usage } from './command'
 import { allSessions, editControl, editSession, readControl, readSession } from './files'
 import { names, type Harness, type Host } from './host'
-import { backoffMs, isDue, waitSeconds, wakeText, type Held } from './letters'
+import { backoffMs, isDue, RECHECK_MS, tally, waitSeconds, wakeText, type Held } from './letters'
 import { FIX, guideText, movedText, type Step } from './setup'
 import { bind, countWake, isAlive, isBound, listen, pause, refuseListen, short, unbind, type Actor, type Session } from './switch'
-import { briefText, claimLines, closedLine, dayOf, listText, modeText, statusText, timeOf } from './text'
+import { briefText, claimLines, closedLine, dayOf, listText, modeText, statusText, tallyText, timeOf } from './text'
 
 const unbound = (): string => `This session is not bound to a driver. The human can type \`${names.command}\` to see what is needed.`
 
@@ -74,8 +74,10 @@ export class Driver {
     let held: Held | undefined
     let failures = 0
     let isNamed = false
-    /** The number on screen; an earlier loop may have left one there, so the first look draws it anew. */
-    let shown = -1
+    /** When the backend last said which of the held letters are still open. */
+    let checkedAt = 0
+    /** The count on screen; an earlier loop may have left one there, so the first look draws it anew. */
+    let shown: string | undefined
     const seenLeases = new Set<string>()
     /**
      * The session while this loop still acts for it. The first look puts the loop's name in the file,
@@ -85,10 +87,11 @@ export class Driver {
       if ((await this.io.session.id()) !== session) return undefined
       const now = await this.io.clock.now()
       const quiet = held && !held.news.length ? { cursor: held.cursor } : {}
-      const count = held?.news.length ?? 0
-      const s = await editSession(this.io, session, old => (old?.mode === 'on' && (!isNamed || old.loop === loop) ? { ...old, ...quiet, loop, aliveAt: now, held: count } : old))
+      const holding = tally(held?.news ?? [])
+      const s = await editSession(this.io, session, old => (old?.mode === 'on' && (!isNamed || old.loop === loop) ? { ...old, ...quiet, loop, aliveAt: now, holding } : old))
       if (s?.mode !== 'on' || s.loop !== loop) return undefined
       isNamed = true
+      const count = tallyText(holding)
       if (count !== shown) await this.publish(s)
       shown = count
       return s
@@ -112,8 +115,13 @@ export class Driver {
           const { cursor } = held
           const day = dayOf(await this.io.clock.now())
           held = undefined
-          await this.publish(await editSession(this.io, session, old => old && { ...countWake(old, cursor, day), held: 0 }))
-          shown = 0
+          await this.publish(await editSession(this.io, session, old => old && { ...countWake(old, cursor, day), holding: undefined }))
+          shown = ''
+          continue
+        }
+        if (held.news.length && (await this.io.clock.now()) - checkedAt >= RECHECK_MS) {
+          held = { ...held, news: await stillNews(this.io, s, held.news) }
+          checkedAt = await this.io.clock.now()
           continue
         }
         // Closed or taken over while this waits: the next look ends the loop, and what came stays unread in State.
@@ -125,6 +133,7 @@ export class Driver {
           return !seenLeases.has(term) && Boolean(seenLeases.add(term))
         })
         const now = await this.io.clock.now()
+        if (!held.news.length) checkedAt = now
         held = { news: [...held.news, ...news], since: held.news.length ? held.since : now, last: news.length ? now : held.last, cursor: got.cursor }
         failures = 0
         if (this.live.trouble) {

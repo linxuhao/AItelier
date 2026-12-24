@@ -135,6 +135,8 @@ function world(on: any) {
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('session.end', (_: any, e: any) => ({ sessionId: e.sessionId }))
   on('session.state', (_: any, e: any) => ({ status: e.status }))
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   on('session.compact', () => ({ messages: [{ role: 'user', text: 'summary', toolUses: [] }] }))
   on('ui.toast', (_: any, e: any) => { w.said.push(JSON.stringify(e)); return { value: undefined } })
   on('prompt.submit', (_: any, e: any) => {
@@ -173,6 +175,12 @@ function send(w: World, body = 'body', from = 'd2') {
   const seq = (w.letters.at(-1)?.seq ?? 100) + 1
   w.letters.push({ seq, status: 'unread', delivery_id: `dl-${seq}`, version: 1, sender_driver_id: from, sender_kind: 'driver', kind: 'note', subject: `subject ${seq}`, body, created_at: 't' })
 }
+function post(w: World, project = 'public') {
+  const seq = (w.mail.at(-1)?.delivery.delivery_seq ?? 0) + 1
+  w.mail.push({ delivery: { delivery_seq: seq, status: 'unread', delivery_id: `m${seq}`, version: 1 }, message: { actor: 'driver:d2', director_identity: 'd2', subject: `${project} ${seq}`, body: 'b', created_at: 't' } })
+}
+const turnStarts = ($: any, turnId: string, agentId?: string) => $.turn.start({ text: 't', turnId, ...(agentId ? { agentId } : {}) })
+const turnEnds = ($: any, turnId: string, agentId?: string) => $.turn.complete({ answer: 'a', durationMs: 1, isAborted: false, reason: 'answer', turnId, ...(agentId ? { agentId } : {}) })
 /** Moves on in steps, as time passes: long jumps would hold every wait at once. */
 async function pass(w: World, seconds: number) {
   for (let left = seconds; left > 0; left -= 5) await w.clock.advance(Math.min(5, left) * SECOND)
@@ -261,19 +269,92 @@ test('a busy session is not woken; its letters wait for it to be idle', async ($
   send(w)
   await pass(w, 100)
   expect(w.wakes.length).toBe(0)
-  expect((await drive($, w, '')).text).toContain('Received and held: 2. They wake this session once it is idle')
+  expect((await drive($, w, '')).text).toContain('Not dealt with yet: 2 private letters. They wake this session when its turn ends')
   const busy = await band($)
-  expect(busy.text).toContain('receiving, 2 held until idle')
+  expect(busy.text).toContain('receiving, not dealt with yet: 2 private letters')
   await busy.ui.unmount()
   await $.session.state({ status: 'idle' })
   await pass(w, 10)
   expect(w.wakes.length).toBe(1)
   expect(w.wakes[0]).toContain('New: 2.')
-  expect((await drive($, w, '')).text).not.toContain('held')
+  expect((await drive($, w, '')).text).not.toContain('Not dealt with yet')
   const idle = await band($)
   expect(idle.text).toContain('receiving')
-  expect(idle.text).not.toContain('held')
+  expect(idle.text).not.toContain('not dealt with yet')
   await idle.ui.unmount()
+})
+
+// The events as they came in 2.1.355, in the terminal and with an SDK host: while a background agent or a workflow
+// runs, the end of the turn raises no `idle`. That comes once the last of them has ended.
+test('a finished turn counts as idle while background agents run; a running one is not interrupted', async ($, on) => {
+  const w = await bound($, on)
+  await drive($, w, 'listen')
+  await $.session.state({ status: 'busy' })
+  await turnStarts($, 't1')
+  await turnStarts($, 'a1', 'agent-1')
+  for (let i = 0; i < 3; i++) { send(w); await pass(w, 5) }
+  // Another agent's end is not the end of the turn.
+  await turnStarts($, 'a2', 'agent-2')
+  await turnEnds($, 'a2', 'agent-2')
+  await pass(w, 100)
+  expect(w.wakes.length).toBe(0)
+  await turnEnds($, 't1')
+  await pass(w, 10)
+  expect(w.wakes.length).toBe(1)
+  expect(w.wakes[0]).toContain('New: 3.')
+  // The wake is a turn of its own, and the agent still runs.
+  await turnStarts($, 't2')
+  send(w)
+  await pass(w, 100)
+  expect(w.wakes.length).toBe(1)
+  await turnEnds($, 't2')
+  await pass(w, 10)
+  expect(w.wakes.length).toBe(2)
+  // A question of the agent's stands before the human: no wake over it.
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  send(w)
+  await pass(w, 100)
+  expect(w.wakes.length).toBe(2)
+  await $.session.state({ status: 'busy' })
+  await pass(w, 10)
+  expect(w.wakes.length).toBe(3)
+  expect(file(w).cursor.inbox).toBe(w.letters.at(-1).seq)
+})
+
+test('the band counts what is not dealt with yet, private and public apart, and follows the session\'s own acknowledgements', async ($, on) => {
+  const w = await bound($, on, 'bind d1 p1 --letters p2')
+  await drive($, w, 'listen')
+  await $.session.state({ status: 'busy' })
+  await turnStarts($, 't1')
+  // More than the backend gives on one page.
+  for (let i = 0; i < 130; i++) send(w)
+  post(w); post(w)
+  const line = async () => { const { ui, text } = await band($); await ui.unmount(); return text }
+  await pass(w, 60)
+  expect(await line()).toContain('receiving, not dealt with yet: 130 private letters, 2 public letters · ')
+  for (const l of w.letters.slice(-128)) l.status = 'acknowledged'
+  // A letter to everyone stays unread until all have acknowledged it.
+  w.mail[0].acked_by_me = true
+  await pass(w, 40)
+  expect(await line()).toContain('receiving, not dealt with yet: 2 private letters, 1 public letter · ')
+  expect((await drive($, w, '')).text).toContain('Not dealt with yet: 2 private letters, 1 public letter. They wake this session when its turn ends')
+  for (const l of w.letters) l.status = 'acknowledged'
+  await pass(w, 40)
+  expect(await line()).toContain('receiving, not dealt with yet: 1 public letter · ')
+  w.mail[1].delivery.status = 'resolved'
+  await pass(w, 40)
+  expect(await line()).toBe('driver d1 · p1 · receiving · wakes today: 0')
+  // Asked now and then, not at every look.
+  send(w)
+  await pass(w, 10)
+  const asked = () => w.requests.filter(r => r.url.endsWith('list_driver_messages')).length
+  const before = asked()
+  await pass(w, 300)
+  expect(asked() - before >= 5 && asked() - before <= 10).toBe(true)
+  await turnEnds($, 't1')
+  await pass(w, 10)
+  expect(w.wakes.length).toBe(1)
+  expect(w.wakes[0]).toContain('New: 1.')
 })
 
 test('what a paused loop held is not shown any more once the letters are opened again', async ($, on) => {
@@ -290,7 +371,7 @@ test('what a paused loop held is not shown any more once the letters are opened 
   await pass(w, 5)
   const { ui, text } = await band($)
   expect(text).toContain('receiving')
-  expect(text).not.toContain('held')
+  expect(text).not.toContain('not dealt with yet')
   await ui.unmount()
 })
 

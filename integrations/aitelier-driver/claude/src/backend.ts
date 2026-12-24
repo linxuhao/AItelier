@@ -162,19 +162,23 @@ export async function waitForNews($: Host, s: Session, from: Cursor, seconds: nu
 
 /**
  * The held news without the letters that were dealt with meanwhile: a busy session may have read and
- * acknowledged them by itself. With more unread letters than one page shows, all of them stay.
+ * acknowledged them by itself.
  */
 export async function stillNews($: Host, s: Session, news: News[]): Promise<News[]> {
   const unread = async (mailbox: string): Promise<Set<string> | undefined> => {
     const seqs = news.flatMap(n => (n.kind === 'letter' && n.mailbox === mailbox ? [n.seq] : []))
     if (!seqs.length) return undefined
-    const body = { after: Math.min(...seqs) - 1, limit: 100, statuses: ['unread'] }
-    if (mailbox) {
-      const { items, matched_total } = await projectMail($, s, { project_id: mailbox, ...body })
-      return matched_total > items.length ? undefined : new Set(items.map((i: any) => String(i.delivery.delivery_id)))
+    const last = Math.max(...seqs)
+    const ids = new Set<string>()
+    for (let after = Math.min(...seqs) - 1, more = true; more;) {
+      const body = { after, limit: 100, statuses: ['unread'] }
+      const page = mailbox ? await projectMail($, s, { project_id: mailbox, ...body }) : await query($, s, 'list_driver_messages', body)
+      const rows: any[] = mailbox ? page.items : page.messages
+      for (const row of rows) if (!row.acked_by_me) ids.add(String((row.delivery ?? row).delivery_id))
+      after = page.next_after
+      more = page.matched_total > rows.length && after < last
     }
-    const { messages, matched_total } = await query($, s, 'list_driver_messages', body)
-    return matched_total > messages.length ? undefined : new Set(messages.map((m: any) => String(m.delivery_id)))
+    return ids
   }
   const inbox = await unread('')
   const mail = s.letters ? await unread(s.letters) : undefined

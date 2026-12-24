@@ -24,8 +24,10 @@ names.connect = (url, driver) => [
 
 // Module state: a reload starts it over.
 const live = new Live()
-/** The engine takes each load for idle, and raises `session.state` again if it is not. */
-let isIdle = true
+/** What `session.state` last said. The engine takes each load for idle, and raises it again if it is not. */
+let status = 'idle'
+/** Whether a turn of the main conversation runs; undefined until this load has heard one begin or end. */
+let isInTurn: boolean | undefined
 /** The session that was offered the tools. */
 let toolsFor = ''
 
@@ -52,7 +54,9 @@ const harness = ($: $): Harness => ({
     },
     session: { id: () => $.session.id(), cwd: () => $.session.cwd() },
   },
-  isIdle: async () => isIdle,
+  // Background agents and workflows keep the session `busy` after the turn has ended; a prompt
+  // submitted then starts its turn at once, and one submitted during a /compact right after it (measured on 2.1.355).
+  isIdle: async () => status === 'idle' || (status === 'busy' && isInTurn === false),
   isLoopHere: true,
   async deliver(text) {
     const entered = await $.prompt.submit({ text })
@@ -117,7 +121,18 @@ export const register: Register = (on, options) => {
   })
 
   on('session.state', async ($, e, next) => {
-    isIdle = e.status === 'idle'
+    status = e.status
+    return next(e)
+  })
+
+  // A subagent's turns raise both as well.
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) isInTurn = true
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (!e.agentId) isInTurn = false
     return next(e)
   })
 

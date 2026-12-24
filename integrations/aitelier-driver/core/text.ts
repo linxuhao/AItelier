@@ -1,6 +1,6 @@
 // The words the human and the model read: the restore brief, the status, the list, the band.
 import { isAlive, isBound, short, type Session } from './switch'
-import { NOT_INSTRUCTIONS } from './letters'
+import { NOT_INSTRUCTIONS, type Tally } from './letters'
 
 /** A read from the backend: its value, or why there is none. A failed read is never shown as "none". */
 export type Read<T> = { ok: true; value: T } | { ok: false; why: string }
@@ -36,8 +36,11 @@ export function modeText(s: Session): string {
 }
 
 const unreadLine = (unread: Read<number>): string => (unread.ok ? `Unread since the binding: ${unread.value}` : failed('Unread letters', unread.why))
-/** What the loop has fetched and not yet given to the model; nothing once the loop has stopped. */
-const heldNow = (s: Session, now: number): number => (s.mode === 'on' && isAlive(s, now) ? s.held ?? 0 : 0)
+const some = (n: number, what: string): string[] => (n ? [`${n} ${what}${n === 1 ? '' : 's'}`] : [])
+/** In words, and empty for nothing. */
+export const tallyText = (t: Tally): string => [...some(t.private, 'private letter'), ...some(t.public, 'public letter'), ...some(t.notices, 'notice')].join(', ')
+/** What the loop has fetched, not yet given to the model, and not found dealt with; nothing once the loop has stopped. */
+const heldNow = (s: Session, now: number): string => (s.mode === 'on' && isAlive(s, now) && s.holding ? tallyText(s.holding) : '')
 const wakesToday = (s: Session, day: string): number => (s.wakes.day === day ? s.wakes.count : 0)
 
 export type Restored = { claims: Read<Claim[]>; unread: Read<number>; index: Read<NoteIndex>; guidance: Read<string> }
@@ -70,7 +73,7 @@ export function statusText(s: Session, now: number, unread: Read<number>, claims
   return [
     `driver ${s.driver} · project ${s.project}${s.letters ? ` · mailbox of ${s.letters}` : ''} · session ${short(s.session)} · ${s.backend}`,
     `Letters: ${modeText(s)}${trouble ? ` · ${trouble}` : ''}`,
-    ...(heldNow(s, now) ? [`Received and held: ${heldNow(s, now)}. They wake this session once it is idle, without those dealt with by then.`] : []),
+    ...(heldNow(s, now) ? [`Not dealt with yet: ${heldNow(s, now)}. They wake this session when its turn ends, without those dealt with by then. Private is what came to this driver, public what came to a project's mailbox; a notice is an ended attempt or an expired lease.`] : []),
     `Wakes today: ${wakesToday(s, dayOf(now))}`,
     unreadLine(unread),
     ...claimLines(claims),
@@ -99,7 +102,7 @@ export type View = { line: string; isOn: boolean }
 
 export function toView(s: Session, now: number, trouble: string): View {
   const held = heldNow(s, now)
-  const mode = s.mode === 'on' ? `receiving${held ? `, ${held} held until idle` : ''}` : s.mode === 'manual' ? 'letters closed by hand' : 'letters off'
+  const mode = s.mode === 'on' ? `receiving${held ? `, not dealt with yet: ${held}` : ''}` : s.mode === 'manual' ? 'letters closed by hand' : 'letters off'
   return {
     line: ['driver ' + s.driver, s.project, trouble ? `${mode}, ${trouble}` : mode, `wakes today: ${wakesToday(s, dayOf(now))}`].join(' · '),
     isOn: s.mode === 'on',

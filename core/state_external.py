@@ -311,6 +311,27 @@ class ExternalAttempts:
             result['cleanup_errors'] = list(promotion.get('cleanup_errors') or [])
             logger.warning('candidate bundle retention cleanup pending: intake=%s errors=%s',
                            promotion.get('intake_id'), promotion.get('cleanup_errors'))
+        # Local producer finish bundle: removed only after the custody transaction
+        # committed and a fresh read proves candidate + git-sha1 artifact + present
+        # platform custody, deriving its path from State's owner driver and attempt
+        # id (never the report descriptor). Outside every State write lock; any
+        # cleanup or logging failure is a warning and never changes the result.
+        try:
+            from core import datadir, todo_bundle_cleanup
+            cleaned = todo_bundle_cleanup.cleanup_candidate_bundle(
+                self.store, attempt_id, home=datadir.aitelier_home())
+            if cleaned is not None and cleaned.category == todo_bundle_cleanup.ELIGIBLE:
+                if cleaned.deleted:
+                    logger.info('finish bundle cleaned after custody commit: path=%s bytes=%d',
+                                cleaned.path, cleaned.bytes)
+                else:
+                    logger.warning('finish bundle cleanup failed: path=%s error=%s',
+                                   cleaned.path, cleaned.unlink_error or 'unlink failed')
+        except Exception as exc:  # noqa: BLE001 - cleanup must never change the report result
+            try:
+                logger.warning('finish bundle cleanup skipped: %s', type(exc).__name__)
+            except Exception:
+                pass
         return result
 
     def register_relay_handoff(self, project_id, node_key, expected_revision,

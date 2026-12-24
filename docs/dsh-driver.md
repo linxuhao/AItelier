@@ -652,8 +652,23 @@ Director only, registered on the root agent's scope (children never see them):
   param is the CLI's refusal.
 - `todo_finish(attempt_id)` → `finish --out <state dir>/todo/finish/<attempt_id>`:
   re-evaluates every item and, only if all pass, writes the git bundle, its
-  sha256 and the candidate report for `report_external_attempt`. An attempt_id
-  that is not a plain file name is refused before any path is built.
+  sha256 and the candidate report for `report_external_attempt`. The bundle is
+  a delta against the first host-supplied present base (`bundle_bases` hook,
+  newest first from State, at most 40) that resolves in the workspace and is a
+  strict ancestor of HEAD; any delta creation/verification failure falls back
+  to the unchanged full-bundle path. The answer's top-level `bundle_form`
+  (`delta` or `full`), `bundle_bytes` and, for full, `bundle_fallback_reason`
+  make the chosen form and any fallback visible; `git_bundle` itself is
+  `{path, sha256}` for full and adds `base_commit` for delta. Once State
+  commits the platform-custody candidate, it may remove the exact finish bundle
+  `<home>/dsh-drivers/<driver>/todo/finish/<attempt_id>/<attempt_id>.bundle`
+  after a fresh read proves candidate + matching git-sha1 artifact + present
+  custody; `candidate.json` and every other file stay, and an identical
+  `report_external_attempt` resend after that returns `idempotent=true` without
+  reopening either path. The CLI runs fresh checkout code on every call; the
+  tool description text is loaded when a resident driver boots, so a wording
+  change appears after that driver's next restart. An attempt_id that is not a
+  plain file name is refused before any path is built.
 
 Root and every native child, registered host-wide like `project_work`; the
 caller is the executing agent (`exec.agent.session.id`), never the root:

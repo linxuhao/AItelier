@@ -1,6 +1,6 @@
 """AItelier's side of the dsh_todo package (integrations/dsh-director/todo/dsh_todo).
 
-dsh_todo imports nothing from AItelier; it asks its host for four hooks (dsh_todo/hooks.py).
+dsh_todo imports nothing from AItelier; it asks its host for six hooks (dsh_todo/hooks.py).
 This module is that host module, so the todo runtime runs exactly the policy it ran as
 core/todo_*.py:
 
@@ -11,15 +11,21 @@ core/todo_*.py:
   other exception stays the CLI's `internal` refusal.
 * `TEMPLATES_DIR` - the repository's todo_templates/, the directory core/todo_templates.py
   defaulted to (the templates are not moved in this step).
+* `bundle_bases` - optional newest-first present platform-custody commits for the driver's
+  project, read over HTTP from State's project-scoped `bundle_bases` read; any failure returns
+  None so `finish` falls back to a full bundle.
 
 Two ways in. In-process (the core.todo_* forwards): `install()`. The driver's
 `python -m dsh_todo`, run from `TODO_ROOT`: the environment `CLI_ENV` (core/dsh_driver.py).
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import re
 import sys
+import urllib.request
 
 from core.gate_deferral import DeferralLedger, read_absence  # noqa: F401 - the hooks dsh_todo reads
 
@@ -50,6 +56,67 @@ def candidate_rejection(report_bytes: bytes, status: str, artifact: str | None) 
     except StateConflict as exc:
         return str(exc)
     return None
+
+
+BUNDLE_BASES_PATH = "/api/state/query/bundle_bases"
+BUNDLE_BASES_LIMIT = 40
+BUNDLE_BASES_TIMEOUT_SEC = 10.0
+BUNDLE_BASES_MAX_RESPONSE = 1 << 20
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def _driver_token() -> str | None:
+    """The driver token from the environment, else from AITELIER_DRIVER_TOKEN_FILE."""
+    token = (os.environ.get("AITELIER_DRIVER_TOKEN") or "").strip()
+    if token:
+        return token
+    path = (os.environ.get("AITELIER_DRIVER_TOKEN_FILE") or "").strip()
+    if not path:
+        return None
+    try:
+        token = Path(path).expanduser().read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return token or None
+
+
+def bundle_bases() -> list[str] | None:
+    """Host-supplied candidate base commits for a delta finish bundle.
+
+    Reads the project-scoped State read ``bundle_bases`` (newest first, at most
+    40). Any missing environment, network, HTTP, JSON, shape or validation
+    failure returns None and the CLI falls back to a full bundle; this hook
+    never raises and never writes to disk or State.
+    """
+    base = (os.environ.get("AITELIER_URL") or "").strip()
+    project = (os.environ.get("AITELIER_DSH_PROJECT") or "").strip()
+    token = _driver_token()
+    if not base or not project or not token:
+        return None
+    body = json.dumps({"project_id": project, "limit": BUNDLE_BASES_LIMIT}).encode("utf-8")
+    request = urllib.request.Request(
+        base.rstrip("/") + BUNDLE_BASES_PATH, data=body, method="POST",
+        headers={"Content-Type": "application/json", "X-AItelier-Driver-Token": token})
+    try:
+        with urllib.request.urlopen(request, timeout=BUNDLE_BASES_TIMEOUT_SEC) as response:
+            raw = response.read(BUNDLE_BASES_MAX_RESPONSE + 1)
+    except Exception:  # noqa: BLE001 - any transport/HTTP failure falls back to a full bundle
+        return None
+    if len(raw) > BUNDLE_BASES_MAX_RESPONSE:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("bases"), list):
+        return None
+    commits = []
+    for entry in parsed["bases"]:
+        commit = entry.get("commit_sha") if isinstance(entry, dict) else None
+        if not isinstance(commit, str) or not _COMMIT_RE.fullmatch(commit):
+            return None
+        commits.append(commit)
+    return commits
 
 
 def install() -> None:

@@ -53,7 +53,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 from core import drivers
-from core.off_loop_sqlite import locked_database, retry_while_locked
+from core.off_loop_sqlite import commit_without_fsync, locked_database, retry_while_locked
 
 WAIT_GRACE_ENV = "AITELIER_PRESENCE_WAIT_GRACE_SECONDS"
 WAIT_GRACE_DEFAULT = 120
@@ -305,6 +305,9 @@ def _wait_begin(db, driver_id, timeout_seconds) -> str:
             with db.get_connection() as conn:
                 remaining = max(0.05, deadline - time.monotonic())
                 conn.execute(f"PRAGMA busy_timeout={int(min(2.0, remaining) * 1000)}")
+                cheap = _declaration(conn, driver_id) is None   # ending one is audited: that commit stays FULL
+                if cheap:
+                    commit_without_fsync(conn)
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     _ensure(conn)
@@ -312,7 +315,8 @@ def _wait_begin(db, driver_id, timeout_seconds) -> str:
                                  (driver_id, keep))
                     conn.execute("INSERT INTO driver_presence_waits(wait_id,driver_id,started_at,until,ended_at) "
                                  "VALUES(?,?,?,?,NULL)", (wait_id, driver_id, _stamp(current), until))
-                    _clear(conn, driver_id, "wait", f"driver:{driver_id}")
+                    if _clear(conn, driver_id, "wait", f"driver:{driver_id}") and cheap:
+                        raise sqlite3.OperationalError("declared offline since the check: retry with an fsync")
                     conn.commit()
                 except BaseException:
                     conn.rollback()
@@ -345,6 +349,7 @@ def _wait_end(db, wait_id) -> None:
             # Short: the wait's answer is held until this returns. A miss is safe -
             # the driver stays online until the row's `until`, never longer.
             conn.execute("PRAGMA busy_timeout=500")
+            commit_without_fsync(conn)
             conn.execute("UPDATE driver_presence_waits SET ended_at=? WHERE wait_id=?", (_stamp(_clock()), wait_id))
             conn.commit()
 

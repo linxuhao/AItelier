@@ -373,6 +373,23 @@ BEGIN SELECT RAISE(ABORT,'release records are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS state_git_bundle_releases_no_delete
 BEFORE DELETE ON state_git_bundle_releases
 BEGIN SELECT RAISE(ABORT,'release records are append-only'); END;
+CREATE TABLE IF NOT EXISTS state_git_bundle_retirements (
+    bundle_sha256 TEXT PRIMARY KEY
+        CHECK(length(bundle_sha256)=64 AND bundle_sha256 NOT GLOB '*[^0-9a-f]*'),
+    commit_sha TEXT NOT NULL,
+    custody_projects TEXT NOT NULL CHECK(length(custody_projects) > 0),
+    codec TEXT NOT NULL CHECK(codec IN ('raw','zstd-prefix')),
+    base_sha256 TEXT,
+    raw_size INTEGER NOT NULL CHECK(raw_size > 0),
+    payload_bytes INTEGER NOT NULL CHECK(payload_bytes > 0),
+    retired_at TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS state_git_bundle_retirements_no_update
+BEFORE UPDATE ON state_git_bundle_retirements
+BEGIN SELECT RAISE(ABORT,'retirement records are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS state_git_bundle_retirements_no_delete
+BEFORE DELETE ON state_git_bundle_retirements
+BEGIN SELECT RAISE(ABORT,'retirement records are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS state_git_bundle_store_no_delete
 BEFORE DELETE ON state_git_bundle_store
 WHEN NOT EXISTS (SELECT 1 FROM state_git_bundle_releases r WHERE r.bundle_sha256=OLD.bundle_sha256)

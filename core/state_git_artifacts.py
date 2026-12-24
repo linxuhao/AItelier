@@ -492,6 +492,12 @@ def load_stored_bundle(conn, digest):
         released = bundle_release(conn, digest)
         if released is not None:
             raise StateConflict(_released_refusal(digest, released))
+        retired = bundle_retirement(conn, digest)
+        if retired is not None:
+            raise StateConflict(
+                f"Git bundle {digest} left the old bundle store {retired['retired_at']}; commit "
+                f"{retired['commit_sha']} is held by platform custody of project(s) "
+                f"{retired['custody_projects']}")
         raise StateConflict("Git bundle store has no bytes for this digest")
     key, codec, base_digest, size, payload = entry
     if key != digest or not isinstance(size, int) or not 0 < size <= MAX_BUNDLE_BYTES \
@@ -835,6 +841,9 @@ RELEASE_RULE = "no-live-consumer@2"
 # somebody forgot must fall back to keeping them rather than to the ruling.
 RETENTION_DAYS = 30
 RELEASE_TABLE = "state_git_bundle_releases"
+RETIREMENT_TABLE = "state_git_bundle_retirements"
+RETIREMENT_COLUMNS = ("bundle_sha256", "commit_sha", "custody_projects", "codec", "base_sha256",
+                      "raw_size", "payload_bytes", "retired_at", "actor", "reason")
 CUSTODY_RELEASE_TABLE = "state_git_custody_releases"
 CUSTODY_RELEASE_COLUMNS = ("bundle_sha256", "commit_sha", "tree_sha", "released_at", "actor", "rule")
 CUSTODY_RELEASE_PUBLIC_COLUMNS = ("bundle_sha256", "commit_sha", "released_at", "rule")
@@ -1031,6 +1040,16 @@ def bundle_release(conn, digest, *, disclose_actor=True):
         return projected
     new_row, _ = _release_from(conn, CUSTODY_RELEASE_TABLE, CUSTODY_RELEASE_PUBLIC_COLUMNS, digest)
     return new_row
+
+
+def bundle_retirement(conn, digest):
+    """The append-only M5 retirement record for ``digest``, or None. Never reads a byte.
+
+    Retired is not released: the commit is still present, in the per-project
+    platform custody the record names; only the old store's copy is gone. A
+    database that predates the ledger has no such table, which reads as None."""
+    row, _ = _release_from(conn, RETIREMENT_TABLE, RETIREMENT_COLUMNS, digest)
+    return row
 
 
 def _released_refusal(digest, release):

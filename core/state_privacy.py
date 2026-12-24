@@ -92,6 +92,10 @@ PRIVATE_STATE_TABLES = frozenset({
     # same verdict, because SQLite expands it into reads of the tables
     # themselves.
     "state_git_bundle_releases",
+    # Which old-store bundles were dropped because per-project platform custody
+    # holds their commit (migration step M5), with the holding projects and the
+    # actor. Private on the same terms as the release ledger. No projection.
+    "state_git_bundle_retirements",
     # Per-project platform Git custody (design/state_platform_git_custody.md
     # section 2.2): the project-to-repository mapping, every custody row (which
     # project holds which commit's objects and its closure digest), the intake

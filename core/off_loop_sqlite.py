@@ -107,6 +107,29 @@ def close_connection(conn, on_loop: bool | None = None) -> None:
     _defer_close(conn)
 
 
+def commit_without_fsync(conn) -> None:
+    """Let ``conn``'s commits return without waiting for the disk (WAL).
+
+    ONLY for presence bookkeeping (a wait row, a last-seen stamp). At the
+    default, FULL, every commit holds the database's one write lock through its
+    fsync - two of them on a fresh connection, which also syncs the directory -
+    so on a slow disk a row that only says "still here" stops every other
+    writer. With NORMAL a power failure may lose the last such rows, never
+    corrupt the file, and the next FULL commit of any connection syncs them too.
+
+    Two waits for the disk remain. The first commit after a WAL restart syncs
+    the WAL header (and the directory), under the write lock. A commit that
+    leaves the WAL past the autocheckpoint limit runs the checkpoint, which
+    syncs the WAL and the database file: that delays this caller, but it runs
+    after the write lock is released.
+
+    The setting belongs to this connection alone, and ``get_connection`` opens
+    one per operation: call it on the operation's own connection, before its
+    transaction, and never on one that goes on to write task data.
+    """
+    conn.execute("PRAGMA synchronous=NORMAL")
+
+
 def locked_database(exc: BaseException) -> bool:
     """True ONLY for SQLite's "another connection holds the write lock".
 

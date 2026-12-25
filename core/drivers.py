@@ -34,6 +34,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from core.off_loop_sqlite import commit_without_fsync
+
 PEPPER_SECRET_NAME = "AITELIER_DRIVER_TOKEN_PEPPER"
 FEATURE_ENV = "AITELIER_DRIVER_IDENTITY"
 LEGACY_ACTOR = "authorized-state-operator"
@@ -674,6 +676,7 @@ def _stamp_last_seen(conn, db_path: str, driver_id: str, retry_seconds: int | No
     if clock - _LAST_SEEN.get(key, -1e9) < LAST_SEEN_THROTTLE_SECONDS:
         return
     try:
+        commit_without_fsync(conn)
         conn.execute("UPDATE drivers SET last_seen_at=? WHERE driver_id=?", (now(), driver_id))
         conn.commit()
     except sqlite3.Error:

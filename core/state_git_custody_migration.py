@@ -1970,6 +1970,7 @@ def verify(db_path, *, root=None, free_floor=None) -> dict:
             "present_custody_rows": 0,
             "unowned": 0,
             "c1_release_overridden": 0,
+            "old_retired": 0,
         }
         unowned = []
         # 1. Old artifact store bytes/digest for unreleased present old rows.
@@ -2017,6 +2018,11 @@ def verify(db_path, *, root=None, free_floor=None) -> dict:
                     failures.append({
                         "commit_sha": commit, "kind": "legacy_inline",
                         "reason": _bounded_error(exc)})
+            elif item["present_custody_projects"] \
+                    and artifacts.bundle_retirement(conn, digest) is not None:
+                # M5 dropped the old copy on purpose; the custody passes below
+                # verify the one that remains.
+                counts["old_retired"] += 1
             else:
                 if item["status"] != "failed":
                     failures.append({

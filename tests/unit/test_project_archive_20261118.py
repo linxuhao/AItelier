@@ -488,6 +488,8 @@ def test_the_change_migrates_a_database_written_by_the_previous_code(tmp_path):
                  # The Git bundle release ledger (evidence/bundle-store-release-20261120):
                  # one append-only row per released candidate digest.
                  "state_git_bundle_releases",
+                 # M5: which old-store bundles platform custody replaced.
+                 "state_git_bundle_retirements",
                  # Per-project platform Git custody (design/state_platform_git_custody.md):
                  # the project-to-repository mapping, custody rows, intake/pin rows,
                  # migration checkpoints, the append-only release ledger and the

@@ -860,6 +860,13 @@ stays in the old store (not deleted at M5) until mapped.
   explicitly with `tools/release_bundle_store.py --clear-migration-marker --actor
   NAME` only at M5 after old-store retirement completes (or on an owner-authorized
   abort); it is never cleared implicitly by a restart or by a release attempt.
+  **As implemented** (`tools/retire_old_bundle_store.py`): the rows are not
+  deleted in place. With the backend and every opener stopped, the tool reads the
+  old file read-only and writes a new one that has every row, index, trigger and
+  view except the retired payload rows, plus one `state_git_bundle_retirements`
+  row per retired digest; no trigger is dropped, and the old file stays as it
+  was. This replaces the `DELETE` + `VACUUM INTO` pair, because freeing a payload
+  in place reads every one of its overflow pages. The switch is one atomic rename.
 
 Interruptible guarantees: every phase is idempotent by commit/closure identity,
 checkpoints before/after each commit's Git work, never mutates old rows until M5,

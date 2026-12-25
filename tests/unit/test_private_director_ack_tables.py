@@ -28,7 +28,9 @@ ARCHIVE_PUBLIC={'state_project_archive'}
 # and the release ledger names those digests (with their commit) and says when and
 # by whom each candidate's bytes stopped being held, so it is private on the same
 # terms. W9 of evidence/bundle-store-release-20261120/report.json.
-BUNDLE_STORE_PRIVATE={'state_git_bundle_store','state_git_bundle_releases'}
+BUNDLE_STORE_PRIVATE={'state_git_bundle_store','state_git_bundle_releases',
+                      # M5: the old-store retirement ledger, private on the same terms.
+                      'state_git_bundle_retirements'}
 # Audited retirement of cross-project context run protection (3f817f6fe7): the
 # retirement rows name the project, reference and node a protection was lifted
 # from — the same private fields as the protections themselves — so the table is

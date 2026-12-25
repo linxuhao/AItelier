@@ -139,6 +139,13 @@ def _plan():
             "payload_after) VALUES(?,?,'raw',NULL,1,1,?,?,'no-live-consumer@1',1,1,0,0)",
             (hashlib.sha256(c("state_git_bundle_releases").encode()).hexdigest(),
              c("state_git_bundle_releases") + "-commit", now, c("state_git_bundle_releases"))),
+        # The M5 retirement ledger: the canary is the actor, as above.
+        "state_git_bundle_retirements": (
+            "INSERT INTO state_git_bundle_retirements(bundle_sha256,commit_sha,custody_projects,"
+            "codec,base_sha256,raw_size,payload_bytes,retired_at,actor,reason) "
+            "VALUES(?,?,'p','raw',NULL,1,1,?,?,'r')",
+            (hashlib.sha256(c("state_git_bundle_retirements").encode()).hexdigest(),
+             c("state_git_bundle_retirements") + "-commit", now, c("state_git_bundle_retirements"))),
         # Per-project platform Git custody (design/state_platform_git_custody.md):
         # the project-to-repository mapping, custody rows, intake/pin rows,
         # migration checkpoints, the append-only custody release ledger, and the

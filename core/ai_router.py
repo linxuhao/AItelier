@@ -182,6 +182,7 @@ def _endpoint_window(concrete: str, provs: dict | None) -> int | None:
 # the same questions on a path that must not import litellm.
 from core.llm_quota import (is_quota_exhausted, is_spend_limit_refusal,
                             quota_reset_at)
+from core import token_usage
 
 
 def _canonical_request_value(value) -> str:
@@ -1782,6 +1783,7 @@ class AIGateway:
                     usage["model_route"] = self.internal_model
                 if self._failovers:
                     usage["failed_over_from"] = [f for f, _ in self._failovers]
+                token_usage.record(usage)
             self.last_usage = usage
             # Pre-emptive, on the SUCCESSFUL path: the next turn's prompt is
             # this one plus the answer plus a tool result, so "it fit this

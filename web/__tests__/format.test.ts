@@ -92,6 +92,12 @@ describe('formatTokens', () => {
     expect(formatTokens(3_456_789)).toBe('3.5M');
   });
 
+  it('formats billions as B', () => {
+    expect(formatTokens(1_000_000_000)).toBe('1B');
+    expect(formatTokens(10_000_000_000)).toBe('10B');
+    expect(formatTokens(46_534_000_000)).toBe('46.53B');
+  });
+
   it("returns '' for null/undefined/NaN", () => {
     expect(formatTokens(null)).toBe('');
     expect(formatTokens(undefined)).toBe('');

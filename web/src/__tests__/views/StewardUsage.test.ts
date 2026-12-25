@@ -12,6 +12,8 @@ import type { UsageSnapshot } from '../../lib/api';
 import StewardUsage from '../../views/StewardUsage.svelte';
 
 const snapshot: UsageSnapshot = {
+  tokens: {today: {input: 594_361_706, output: 2_683_402, cache_ratio: 0.9791}, month: {input: 41_000_000_000, output: 190_000_000, cache_ratio: 0.981},
+    daily_avg: {input: 1_720_000_000, output: 8_200_000, cache_ratio: null}, monthly_avg: null, days: 30, months: 0},
   checked_at: '2026-12-14T14:00:00Z', tz: 'Europe/Paris', lines_zh: [],
   summary_zh: '总括：最紧的是 Go 账号3 本月 100%，01/03重置。',
   providers: [
@@ -55,11 +57,25 @@ describe('StewardUsage', () => {
     expect(api.getUsageStatus).toHaveBeenCalledTimes(1);
   });
 
+  it('shows tokens in, out and the cache ratio, with a dash for what is not known', async () => {
+    langStore.set('en');
+    api.getUsageStatus.mockResolvedValue(snapshot);
+    const { container } = render(StewardUsage);
+    await waitFor(() => expect(container.querySelector('.tokens')).not.toBeNull());
+    const row = (id: string) => [...container.querySelectorAll(`[data-row="${id}"] > *`)].map(e => e.textContent);
+    expect(row('today')).toEqual(['Today', '594.4M', '2.7M', '97.9%']);
+    expect(row('month')).toEqual(['This month', '41B', '190M', '98.1%']);
+    expect(row('daily')).toEqual(['Daily average', '1.72B', '8.2M', '—']);
+    expect(row('monthly')).toEqual(['Monthly average', '—', '—', '—']);
+    expect(container.querySelector('.tokens small')?.textContent).toContain('last 30 finished days');
+  });
+
   it('says not checked yet before the first poll', async () => {
     langStore.set('en');
     api.getUsageStatus.mockResolvedValue({checked_at: null, tz: null, providers: [], lines_zh: [], summary_zh: '额度尚未检查，几分钟后再问。'});
     const { container } = render(StewardUsage);
     await waitFor(() => expect(container.textContent).toContain('Not checked yet'));
     expect(container.querySelectorAll('.account').length).toBe(0);
+    expect(container.querySelector('.tokens')).toBeNull();
   });
 });

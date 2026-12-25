@@ -2,6 +2,7 @@
 // The letter switch: who may open and close it, and what another session's command does to it.
 // No I/O here: files.ts reads and writes, these functions say what goes in the files.
 import { names } from './host'
+import type { Tally } from './letters'
 
 /** auto: off, the human or the model may open. on: receiving. manual: off, only the human may open. */
 export type Mode = 'auto' | 'on' | 'manual'
@@ -36,8 +37,8 @@ export type Session = {
   trouble?: string
   /** When the loop last ran: a receiver that stopped running holds nothing. */
   aliveAt: number
-  /** How many pieces of news the loop holds until the session is idle. */
-  held?: number
+  /** What the loop holds until the session's turn ends. */
+  holding?: Tally
   wakes: { day: string; count: number }
   lastHumanAt: number
   /** Set by a first /driver stop that found claims; the second one unbinds. */

@@ -186,8 +186,8 @@ test('another backend closes an open switch automatically, and leaves a manual c
 })
 
 test('the status names what is held, but not what a stopped loop left behind', () => {
-  const s = { ...listen(bind(undefined, { session: 's1', cwd: '/w', backend: 'b', driver: 'd1', project: 'p1', letters: '', since: NO_CURSOR }, 0), 'human', '', 0), aliveAt: 0, held: 2 }
+  const s = { ...listen(bind(undefined, { session: 's1', cwd: '/w', backend: 'b', driver: 'd1', project: 'p1', letters: '', since: NO_CURSOR }, 0), 'human', '', 0), aliveAt: 0, holding: { private: 1, public: 2, notices: 1 } }
   const status = (now: number) => statusText(s, now, { ok: true, value: 2 }, { ok: true, value: [] }, '')
-  assert.match(status(1000), /Received and held: 2\./)
-  assert.doesNotMatch(status(600_000), /held/)
+  assert.match(status(1000), /Not dealt with yet: 1 private letter, 2 public letters, 1 notice\./)
+  assert.doesNotMatch(status(600_000), /Not dealt with/)
 })

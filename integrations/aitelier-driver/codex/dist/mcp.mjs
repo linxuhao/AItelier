@@ -55,6 +55,7 @@ var HELD_WAIT_S = 5;
 var QUIET_MS = 1e4;
 var GATHER_MS = 6e4;
 var BODY_CHARS = 4e3;
+var RECHECK_MS = 3e4;
 var WAKE_CHARS = 2e4;
 var backoffMs = (failures) => Math.min(6e4, 5e3 * 2 ** (failures - 1));
 var str = (v) => typeof v === "string" ? v : "";
@@ -73,7 +74,7 @@ function privateLetters(rows, driver) {
   }));
 }
 function projectLetters(items, project, driver) {
-  return items.filter((i) => i.delivery.status === "unread" && i.message.actor !== `driver:${driver}`).map((i) => ({
+  return items.filter((i) => i.delivery.status === "unread" && !i.acked_by_me && i.message.actor !== `driver:${driver}`).map((i) => ({
     kind: "letter",
     mailbox: project,
     seq: i.delivery.delivery_seq,
@@ -105,6 +106,11 @@ function expiredLeases(events, driver) {
     expiresAt: str(e.payload.lease_expires_at),
     reclaimableAt: str(e.payload.reclaimable_at)
   }));
+}
+function tally(news) {
+  const letters = news.filter((n) => n.kind === "letter");
+  const mail = letters.filter((l) => l.mailbox).length;
+  return { private: letters.length - mail, public: mail, notices: news.length - letters.length };
 }
 var dueAt = (held) => Math.min(held.last + QUIET_MS, held.since + GATHER_MS);
 var isDue = (held, isIdle, now) => held.news.length > 0 && isIdle && now >= dueAt(held);
@@ -290,7 +296,9 @@ function modeText(s) {
   return `off${why ? ` (${why})` : ""}`;
 }
 var unreadLine = (unread) => unread.ok ? `Unread since the binding: ${unread.value}` : failed("Unread letters", unread.why);
-var heldNow = (s, now) => s.mode === "on" && isAlive(s, now) ? s.held ?? 0 : 0;
+var some = (n, what) => n ? [`${n} ${what}${n === 1 ? "" : "s"}`] : [];
+var tallyText = (t) => [...some(t.private, "private letter"), ...some(t.public, "public letter"), ...some(t.notices, "notice")].join(", ");
+var heldNow = (s, now) => s.mode === "on" && isAlive(s, now) && s.holding ? tallyText(s.holding) : "";
 var wakesToday = (s, day) => s.wakes.day === day ? s.wakes.count : 0;
 var BOOKS = "State keeps the work: which tasks there are, who does them, and when one is done. If this session also keeps a plan of its own, the plan names a task's id and does not copy the task, and a letter does not move its focus.";
 function briefText(s, r) {
@@ -317,7 +325,7 @@ function statusText(s, now, unread, claims, trouble) {
   return [
     `driver ${s.driver} \xB7 project ${s.project}${s.letters ? ` \xB7 mailbox of ${s.letters}` : ""} \xB7 session ${short(s.session)} \xB7 ${s.backend}`,
     `Letters: ${modeText(s)}${trouble ? ` \xB7 ${trouble}` : ""}`,
-    ...heldNow(s, now) ? [`Received and held: ${heldNow(s, now)}. They wake this session once it is idle, without those dealt with by then.`] : [],
+    ...heldNow(s, now) ? [`Not dealt with yet: ${heldNow(s, now)}. They wake this session when its turn ends, without those dealt with by then. Private is what came to this driver, public what came to a project's mailbox; a notice is an ended attempt or an expired lease.`] : [],
     `Wakes today: ${wakesToday(s, dayOf(now))}`,
     unreadLine(unread),
     ...claimLines(claims)
@@ -487,13 +495,17 @@ async function stillNews($, s, news) {
   const unread = async (mailbox) => {
     const seqs = news.flatMap((n) => n.kind === "letter" && n.mailbox === mailbox ? [n.seq] : []);
     if (!seqs.length) return void 0;
-    const body = { after: Math.min(...seqs) - 1, limit: 100, statuses: ["unread"] };
-    if (mailbox) {
-      const { items, matched_total: matched_total2 } = await projectMail($, s, { project_id: mailbox, ...body });
-      return matched_total2 > items.length ? void 0 : new Set(items.map((i) => String(i.delivery.delivery_id)));
+    const last = Math.max(...seqs);
+    const ids = /* @__PURE__ */ new Set();
+    for (let after = Math.min(...seqs) - 1, more = true; more; ) {
+      const body = { after, limit: 100, statuses: ["unread"] };
+      const page = mailbox ? await projectMail($, s, { project_id: mailbox, ...body }) : await query($, s, "list_driver_messages", body);
+      const rows = mailbox ? page.items : page.messages;
+      for (const row of rows) if (!row.acked_by_me) ids.add(String((row.delivery ?? row).delivery_id));
+      after = page.next_after;
+      more = page.matched_total > rows.length && after < last;
     }
-    const { messages, matched_total } = await query($, s, "list_driver_messages", body);
-    return matched_total > messages.length ? void 0 : new Set(messages.map((m) => String(m.delivery_id)));
+    return ids;
   };
   const inbox = await unread("");
   const mail = s.letters ? await unread(s.letters) : void 0;
@@ -630,16 +642,18 @@ var Driver = class {
     let held;
     let failures = 0;
     let isNamed = false;
-    let shown = -1;
+    let checkedAt = 0;
+    let shown;
     const seenLeases = /* @__PURE__ */ new Set();
     const mine = async () => {
       if (await this.io.session.id() !== session) return void 0;
       const now = await this.io.clock.now();
       const quiet = held && !held.news.length ? { cursor: held.cursor } : {};
-      const count = held?.news.length ?? 0;
-      const s2 = await editSession(this.io, session, (old) => old?.mode === "on" && (!isNamed || old.loop === loop) ? { ...old, ...quiet, loop, aliveAt: now, held: count } : old);
+      const holding = tally(held?.news ?? []);
+      const s2 = await editSession(this.io, session, (old) => old?.mode === "on" && (!isNamed || old.loop === loop) ? { ...old, ...quiet, loop, aliveAt: now, holding } : old);
       if (s2?.mode !== "on" || s2.loop !== loop) return void 0;
       isNamed = true;
+      const count = tallyText(holding);
       if (count !== shown) await this.publish(s2);
       shown = count;
       return s2;
@@ -660,8 +674,13 @@ var Driver = class {
           const { cursor } = held;
           const day = dayOf(await this.io.clock.now());
           held = void 0;
-          await this.publish(await editSession(this.io, session, (old) => old && { ...countWake(old, cursor, day), held: 0 }));
-          shown = 0;
+          await this.publish(await editSession(this.io, session, (old) => old && { ...countWake(old, cursor, day), holding: void 0 }));
+          shown = "";
+          continue;
+        }
+        if (held.news.length && await this.io.clock.now() - checkedAt >= RECHECK_MS) {
+          held = { ...held, news: await stillNews(this.io, s2, held.news) };
+          checkedAt = await this.io.clock.now();
           continue;
         }
         const got = await waitForNews(this.io, s2, held.cursor, waitSeconds(held, await this.h.isIdle(), await this.io.clock.now()));
@@ -671,6 +690,7 @@ var Driver = class {
           return !seenLeases.has(term) && Boolean(seenLeases.add(term));
         });
         const now = await this.io.clock.now();
+        if (!held.news.length) checkedAt = now;
         held = { news: [...held.news, ...news], since: held.news.length ? held.since : now, last: news.length ? now : held.last, cursor: got.cursor };
         failures = 0;
         if (this.live.trouble) {
@@ -1049,7 +1069,7 @@ function useCodexNames() {
 }
 
 // codex/.codex-plugin/plugin.json
-var version = "0.3.2";
+var version = "0.3.3";
 
 // codex/adapter/main-mcp.ts
 var run = promisify(execFile);

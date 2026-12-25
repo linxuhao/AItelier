@@ -177,6 +177,8 @@ For example:
 ## What it costs
 
 - Waiting is an HTTP request to your backend and uses no model tokens.
+- Letters wait for the end of the turn that runs, not for background agents or workflows that go on
+  after it. Those the session has acknowledged by itself meanwhile do not wake it.
 - A wake is a turn: the model reads the whole conversation again, and after a long idle time the
   prompt cache has expired, so a long session pays for its full context. Letters that come
   less than ten seconds apart are one wake, for at most a minute. There is no automatic limit: pause when you do not need letters. Each wake

@@ -11,6 +11,8 @@ export const QUIET_MS = 10_000
 /** But no later than this after the first piece, however many follow. */
 export const GATHER_MS = 60_000
 export const BODY_CHARS = 4000
+/** While something is held, look this often whether the session dealt with it by itself. */
+export const RECHECK_MS = 30_000
 /** All bodies of one wake together: a backlog opened at once names its later letters by subject only. */
 export const WAKE_CHARS = 20_000
 
@@ -46,9 +48,9 @@ export function privateLetters(rows: readonly any[], driver: string): Letter[] {
   }))
 }
 
-/** The unread letters of a project's public mailbox, without the driver's own. */
+/** The unread letters of a project's public mailbox, without the driver's own and, of those that wait for others too, the ones it acknowledged. */
 export function projectLetters(items: readonly any[], project: string, driver: string): Letter[] {
-  return items.filter(i => i.delivery.status === 'unread' && i.message.actor !== `driver:${driver}`).map(i => ({
+  return items.filter(i => i.delivery.status === 'unread' && !i.acked_by_me && i.message.actor !== `driver:${driver}`).map(i => ({
     kind: 'letter', mailbox: project, seq: i.delivery.delivery_seq, id: str(i.delivery.delivery_id), version: i.delivery.version,
     from: str(i.message.director_identity) || str(i.message.actor), type: str(i.message.delivery_mode),
     subject: str(i.message.subject), body: str(i.message.body), at: str(i.message.created_at),
@@ -82,6 +84,15 @@ export function expiredLeases(events: readonly any[], driver: string): Lease[] {
 
 /** News not yet given to the model: when the first and the latest piece came. */
 export type Held = { news: News[]; since: number; last: number; cursor: Cursor }
+
+/** How much news there is, by where it came from; a notice is an ended attempt or an expired lease. */
+export type Tally = { private: number; public: number; notices: number }
+
+export function tally(news: readonly News[]): Tally {
+  const letters = news.filter(n => n.kind === 'letter')
+  const mail = letters.filter(l => l.mailbox).length
+  return { private: letters.length - mail, public: mail, notices: news.length - letters.length }
+}
 
 const dueAt = (held: Held): number => Math.min(held.last + QUIET_MS, held.since + GATHER_MS)
 

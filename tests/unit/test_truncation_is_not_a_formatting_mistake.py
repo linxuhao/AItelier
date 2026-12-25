@@ -586,6 +586,8 @@ PROSE_CONSTANT_EXEMPTIONS = {
         "SQL DDL for the steward proposal, memory-request and schedule tables",
     ("core/state_subagents.py", "SCHEMA"):
         "SQL DDL for the driver subagent table and its indexes",
+    ("core/token_usage.py", "_DDL"):
+        "SQL DDL for the tokens-per-day table",
     ("core/usage_status.py", "_ALERTS_DDL"):
         "SQL DDL for the table of usage alerts already sent",
     ("core/usage_status.py", "_ALERT_UPSERT"):

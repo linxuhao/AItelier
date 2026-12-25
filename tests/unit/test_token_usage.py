@@ -96,6 +96,6 @@ def test_the_gateway_records_each_completion(monkeypatch):
         usage=SimpleNamespace(prompt_tokens=70, completion_tokens=7, prompt_cache_hit_tokens=60,
                               prompt_cache_miss_tokens=10)))
     gateway = ai_router.AIGateway("deepseek/deepseek-flash")
-    gateway._complete_prebuilt({"messages": [{"role": "user", "content": "x"}]})
-    gateway._complete_prebuilt({"messages": [{"role": "user", "content": "x"}]})
+    for text in ("first", "second"):
+        gateway._complete_prebuilt({"messages": [{"role": "user", "content": text}]})
     assert token_usage.summary()["today"] == {"input": 140, "output": 14, "cache_ratio": round(120 / 140, 4)}

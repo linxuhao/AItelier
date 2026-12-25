@@ -5,6 +5,7 @@
   import { balanceText, combinedQuota, isLow, leftText } from '../lib/quota';
   import { langStore } from '../stores/i18n';
   import { t } from '../lib/i18n.svelte';
+  import TokenUsage from './TokenUsage.svelte';
   // One cell per account, its fill = what is left; the number is their average. Cells get
   // thinner as accounts are added and past MAX_CELLS become one bar, so the badge never grows.
   const MAX_CELLS = 20;
@@ -60,6 +61,7 @@
             <div class="row"><span class="name">{p.label}</span><span class="money">{t('steward.usageBalance')} {p.balances.map(balanceText).join(' · ')}{p.available === false ? ' · ' + t('steward.usageNotAvailable') : ''}</span></div>
           {/each}
         </div>
+        {#if snap?.tokens}<TokenUsage tokens={snap.tokens} />{/if}
         <small>{t('appbar.quotaNote').replace('{n}', String(quota.known))}
           {snap?.checked_at ? t('steward.usageCheckedAt').replace('{when}', formatMessageTime(snap.checked_at, $langStore)) : ''}</small>
       </div>

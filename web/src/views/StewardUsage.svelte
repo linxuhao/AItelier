@@ -5,6 +5,7 @@
   import { accountQuota, balanceText, combinedQuota, isLow, leftText, windowLeft } from '../lib/quota';
   import { langStore } from '../stores/i18n';
   import { t } from '../lib/i18n.svelte';
+  import TokenUsage from './TokenUsage.svelte';
   // Provider quota (design usage-status r3 section 11): the same combined number as the app
   // bar's badge, then one row per account the backend recognised with one column per window,
   // so accounts compare down a column. Everything says what is LEFT. Unqueried entries share
@@ -75,6 +76,7 @@
         {/if}
       </article>
     {/each}
+    {#if snap.tokens}<TokenUsage tokens={snap.tokens} />{/if}
     {#if unqueried.length}<p class="muted">{t('steward.usageNotQueried').replace('{list}', unqueried.join(', '))}</p>{/if}
     <p class="muted">{snap.checked_at
       ? t('steward.usageCheckedAt').replace('{when}', formatMessageTime(snap.checked_at, $langStore))

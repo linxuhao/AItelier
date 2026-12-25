@@ -42,7 +42,9 @@ describe('combined quota', () => {
 
 describe('QuotaBadge', () => {
   it('draws a cell per account and opens the detail', async () => {
-    api.getUsageStatus.mockResolvedValue(snap([account('a', {monthly: 95}), account('b', {monthly: 15}), payg]));
+    const figures = {input: 1_500_000_000, output: 8_000_000, cache_ratio: 0.98};
+    api.getUsageStatus.mockResolvedValue({...snap([account('a', {monthly: 95}), account('b', {monthly: 15}), payg]),
+      tokens: {today: figures, month: figures, daily_avg: figures, monthly_avg: figures, days: 30, months: 3}});
     const { container } = render(QuotaBadge);
     await waitFor(() => expect(container.querySelectorAll('.cell').length).toBe(2));
     expect(container.querySelectorAll('.cell.low').length).toBe(1);
@@ -50,6 +52,7 @@ describe('QuotaBadge', () => {
     await fireEvent.click(container.querySelector('button')!);
     expect(container.querySelector('.panel')?.textContent).toContain('85% left');
     expect(container.querySelector('.panel')?.textContent).toContain('$13.47');
+    expect(container.querySelector('.panel [data-row="daily"]')?.textContent).toContain('1.5B');
     await fireEvent.keyDown(window, {key: 'Escape'});
     expect(container.querySelector('.panel')).toBeNull();
   });

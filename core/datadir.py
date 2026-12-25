@@ -97,6 +97,12 @@ def cache_stats_sidecar_path() -> Path:
                 or aitelier_home() / "cache-stats.db")
 
 
+def token_usage_db_path() -> Path:
+    """Tokens per day over every model call (core/token_usage). NOT derived data: the
+    live rows exist nowhere else."""
+    return aitelier_home() / "token-usage.db"
+
+
 def scratch_dir() -> Path:
     return aitelier_home() / "scratch"
 

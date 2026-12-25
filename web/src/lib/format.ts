@@ -204,6 +204,9 @@ export function formatTokens(n: number | null | undefined): string {
     const k = n / 1000;
     return (k % 1 === 0 ? k.toFixed(0) : k.toFixed(1).replace(/\.0$/, '')) + 'k';
   }
+  if (n >= 1_000_000_000) {
+    return (n / 1_000_000_000).toFixed(2).replace(/\.?0+$/, '') + 'B';
+  }
   const m = n / 1_000_000;
   return (m % 1 === 0 ? m.toFixed(0) : m.toFixed(1).replace(/\.0$/, '')) + 'M';
 }

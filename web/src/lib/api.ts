@@ -1278,8 +1278,16 @@ export interface UsageProvider {
   status: 'ok' | 'unavailable' | 'config_mismatch' | 'not_queried' | 'no_key'; reason: string | null;
   windows: UsageWindow[]; balances: UsageBalance[]; available: boolean | null;
 }
+/** Tokens of the platform's own model calls (core/token_usage.py): null averages while no day or
+ *  calendar month has finished; `cache_ratio` is null when no provider reported caching. */
+export interface TokenFigures { input: number; output: number; cache_ratio: number | null }
+export interface TokenUsage {
+  today: TokenFigures; month: TokenFigures; daily_avg: TokenFigures | null; monthly_avg: TokenFigures | null;
+  days: number; months: number;
+}
 export interface UsageSnapshot {
   checked_at: string | null; tz: string | null; providers: UsageProvider[]; lines_zh: string[]; summary_zh: string;
+  tokens?: TokenUsage | null;
 }
 export function getUsageStatus(): Promise<UsageSnapshot> {
   return _get('/api/usage/status');

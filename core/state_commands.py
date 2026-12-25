@@ -17,7 +17,7 @@ from core.state_driver_guide import guide_section
 from core.state_driver_index import (MAX_ASSERTION_CHARS, MAX_ENTRY_BODY_CHARS,
                                      MAX_INDEX_LIMIT, MAX_LANDED_CHARS, MAX_REASON_CHARS)
 from core.state_driver_notes import FREE_TEXT_CLOSED
-from core.state_graph import StateGraphError
+from core.state_graph import StateGraphError, write_action_context
 
 # A read the caller is not entitled to make about a project, raised from
 # `execute` itself — the one chokepoint every transport (REST, MCP, driver, and a
@@ -2802,9 +2802,10 @@ def execute(service, action: str, arguments: dict, *, allow_write: bool = False)
             args["project_id"] = target_driver
             handler = handler.__func__.__get__(notes,type(notes))
     try:
-        result = handler(**args)
-        if notes is not None:
-            result = notes._presentation(result)
+        with write_action_context(action):
+            result = handler(**args)
+            if notes is not None:
+                result = notes._presentation(result)
     except Exception as exc:
         if director_action:
             from core.director_messaging_protocol import DirectorMessageError

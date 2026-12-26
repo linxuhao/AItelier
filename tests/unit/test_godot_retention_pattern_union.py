@@ -10,6 +10,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 
@@ -116,6 +118,9 @@ def test_overlapping_and_mixed_depth_patterns_preserve_each_obligation(monkeypat
 
 _CHILD = r'''
 import json, os, pathlib, sys, time
+mode = sys.argv[1]
+delay = float(os.environ.get('AITELIER_TEST_CHILD_STARTUP_DELAY', '0'))
+if delay > 0: time.sleep(delay)
 home = pathlib.Path(os.environ['HOME'])
 user = home / '.local/share/godot/app_userdata/union-control'
 for prefix in ('monthly-journey-actual', 'cultivation-visual-proof'):
@@ -132,12 +137,68 @@ if 'AITELIER_PROBE_OUT' in os.environ:
         'timing': {'frames_stepped': frames, 'game_usec': round(frames / 60 * 1000000)}}))
 print('complete child stdout:' + 'x' * 6000, flush=True)
 print('complete child stderr:' + 'y' * 6000, file=sys.stderr, flush=True)
-mode = sys.argv[1]
 if mode == 'timeout': time.sleep(10)
 if mode == 'fail':
     print('FAIL controlled child', flush=True)
     sys.exit(1)
 '''
+
+
+def _timeout_after_child_lines(cmd, env, timeout):
+    """Kill the timeout child only once both complete streams are observed.
+
+    A fixed short `subprocess.run(timeout=...)` races Python startup: under
+    load the child dies before printing and the timeout branch loses the very
+    output it is meant to retain. Wait for the child's own two complete lines
+    first, then kill it and raise the same TimeoutExpired the harness handles.
+    """
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, bufsize=1)
+    streams = {proc.stdout: [], proc.stderr: []}
+    ready = threading.Condition()
+
+    def pump(pipe, sink):
+        for line in pipe:
+            with ready:
+                sink.append(line)
+                ready.notify_all()
+
+    readers = [threading.Thread(target=pump, args=(pipe, sink), daemon=True)
+               for pipe, sink in streams.items()]
+    for reader in readers:
+        reader.start()
+    out_sink, err_sink = streams[proc.stdout], streams[proc.stderr]
+    deadline = time.monotonic() + max(30.0, float(timeout))
+    saw_output = False
+    try:
+        with ready:
+            while not (
+                any(line.startswith("complete child stdout:") for line in out_sink)
+                and any(line.startswith("complete child stderr:") for line in err_sink)
+            ):
+                if proc.poll() is not None:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                ready.wait(remaining)
+            saw_output = (
+                any(line.startswith("complete child stdout:") for line in out_sink)
+                and any(line.startswith("complete child stderr:") for line in err_sink)
+            )
+        if not saw_output:
+            raise RuntimeError("timeout child did not print both complete streams")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+        for reader in readers:
+            reader.join(5)
+        proc.stdout.close()
+        proc.stderr.close()
+    raise subprocess.TimeoutExpired(cmd, timeout,
+                                    output="".join(out_sink),
+                                    stderr="".join(err_sink))
 
 
 def _subprocess_engine(gh, monkeypatch, mode='pass'):
@@ -147,9 +208,11 @@ def _subprocess_engine(gh, monkeypatch, mode='pass'):
         env.update(extra_env or {})
         homes.append(Path(env['HOME']))
         actual_mode = mode if '--import' not in args else 'pass'
-        cp = subprocess.run([sys.executable, '-c', _CHILD, actual_mode], env=env,
-                            capture_output=True, text=True,
-                            timeout=0.1 if actual_mode == 'timeout' else timeout)
+        cmd = [sys.executable, '-c', _CHILD, actual_mode]
+        if actual_mode == 'timeout':
+            _timeout_after_child_lines(cmd, env, timeout)
+        cp = subprocess.run(cmd, env=env,
+                            capture_output=True, text=True, timeout=timeout)
         full.append(cp)
         if actual_mode == 'unexpected':
             raise RuntimeError('original owned subprocess control error')

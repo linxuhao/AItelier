@@ -12,7 +12,8 @@ import litellm
 import pytest
 
 from core import model_routes
-from core.ai_router import AIGateway, reset_endpoint_cooldowns
+from core.ai_router import (AIGateway, EmptyProviderResponse,
+                            ProviderRefusal, reset_endpoint_cooldowns)
 
 
 @pytest.fixture
@@ -86,3 +87,171 @@ def test_the_tracked_example_routes_neon_to_gemini_flex():
     assert r.service_tier_for("neon", "gemini/gemini-4-neon") == "flex"
     providers = json.loads((root / "llm_providers.example.json").read_text(encoding="utf-8"))
     assert providers["gemini"]["api_key_env"] == "GEMINI_API_KEY"
+
+
+# ── flex falls back to the standard tier before leaving the endpoint ──
+# Owner ruling 2026-12-26: "flex出问题就fallback到标准档". The live neon route
+# bound gemini/gemini-4-neon at service_tier=flex with no other candidate; a
+# Vertex 503 high-demand answer was retried at flex three times and killed the
+# novel-chapter-neon tool step instead of trying the same endpoint at standard.
+
+class _UsageResp:
+    def __init__(self):
+        self.choices = [type("C", (), {
+            "message": type("M", (), {
+                "content": "ok", "tool_calls": None, "reasoning_content": ""})(),
+            "finish_reason": "stop"})()]
+        self.usage = type("U", (), {
+            "prompt_tokens": 100, "completion_tokens": 10,
+            "prompt_cache_hit_tokens": 80, "prompt_cache_miss_tokens": 20,
+            "completion_tokens_details": None})()
+
+
+def _transient(exc_cls=litellm.exceptions.ServiceUnavailableError):
+    return exc_cls("This model is currently experiencing high demand.",
+                   model="gemini-4-neon", llm_provider="gemini")
+
+
+def _tighten_routes(wiring, body):
+    from pathlib import Path
+    Path(wiring[1]).write_text(json.dumps({"neon": body}), encoding="utf-8")
+    model_routes.reset_cache()
+
+
+@pytest.mark.parametrize("exc_cls", [
+    litellm.exceptions.ServiceUnavailableError,
+    litellm.exceptions.MidStreamFallbackError,
+], ids=["service-unavailable", "mid-stream-fallback"])
+def test_a_flex_failure_retries_the_same_endpoint_at_the_standard_tier(
+        wiring, monkeypatch, capsys, exc_cls):
+    g = _gw(wiring, enable_thinking=True)
+    seen = []
+
+    def bounded(kwargs):
+        seen.append((g.active_model, kwargs.get("service_tier")))
+        if len(seen) == 1:
+            raise _transient(exc_cls)
+        return _UsageResp()
+
+    monkeypatch.setattr(g, "_completion_bounded", bounded)
+    response = g._complete_prebuilt(
+        g._build_kwargs([{"role": "user", "content": "x"}]))
+    assert response.choices[0].message.content == "ok"
+    assert seen == [("gemini/gemini-4-neon", "flex"),
+                    ("gemini/gemini-4-neon", None)]
+    assert g.active_model == "gemini/gemini-4-neon"
+    assert g._failovers == []
+    assert g.last_usage["served_by"] == "gemini/gemini-4-neon"
+    assert g.last_usage["service_tier_fallback"] == "flex->standard"
+    assert capsys.readouterr().out.count("flex fallback") == 1
+
+
+def test_the_standard_tier_sticks_for_later_calls_on_the_same_gateway(
+        wiring, monkeypatch, capsys):
+    g = _gw(wiring, enable_thinking=True)
+    seen = []
+
+    def bounded(kwargs):
+        seen.append((g.active_model, kwargs.get("service_tier")))
+        if len(seen) == 1:
+            raise _transient()
+        return _UsageResp()
+
+    monkeypatch.setattr(g, "_completion_bounded", bounded)
+    g._complete_prebuilt(g._build_kwargs([{"role": "user", "content": "x"}]))
+    g._complete_prebuilt(g._build_kwargs([{"role": "user", "content": "y"}]))
+    assert seen == [("gemini/gemini-4-neon", "flex"),
+                    ("gemini/gemini-4-neon", None),
+                    ("gemini/gemini-4-neon", None)]
+    assert capsys.readouterr().out.count("flex fallback") == 1
+
+
+def test_a_failed_standard_retry_follows_the_normal_candidate_failover(
+        wiring, monkeypatch, capsys):
+    g = _gw(wiring, enable_thinking=True)
+    seen = []
+
+    def bounded(kwargs):
+        seen.append((g.active_model, kwargs.get("service_tier")))
+        if len(seen) <= 2:
+            raise _transient()
+        return _UsageResp()
+
+    monkeypatch.setattr(g, "_completion_bounded", bounded)
+    g._complete_prebuilt(g._build_kwargs([{"role": "user", "content": "x"}]))
+    assert seen == [("gemini/gemini-4-neon", "flex"),
+                    ("gemini/gemini-4-neon", None),
+                    ("beta/m-1", None)]
+    assert g.active_model == "beta/m-1"
+    assert [f for f, _ in g._failovers] == ["gemini/gemini-4-neon"]
+    assert g.last_usage["served_by"] == "beta/m-1"
+    assert "service_tier_fallback" not in g.last_usage
+    assert capsys.readouterr().out.count("flex fallback") == 1
+
+
+def test_a_single_candidate_flex_route_raises_after_one_standard_attempt(
+        wiring, monkeypatch, capsys):
+    _tighten_routes(wiring, {
+        "rotate": ["gemini/gemini-4-neon"], "fallback": [],
+        "effort": {"gemini/gemini-4-neon": "medium"},
+        "service_tier": {"gemini/gemini-4-neon": "flex"}})
+    g = _gw(wiring, enable_thinking=True)
+    seen = []
+
+    def bounded(kwargs):
+        seen.append((g.active_model, kwargs.get("service_tier")))
+        raise _transient()
+
+    monkeypatch.setattr(g, "_completion_bounded", bounded)
+    with pytest.raises(litellm.exceptions.ServiceUnavailableError,
+                       match="high demand"):
+        g._complete_prebuilt(
+            g._build_kwargs([{"role": "user", "content": "x"}]))
+    assert seen == [("gemini/gemini-4-neon", "flex"),
+                    ("gemini/gemini-4-neon", None)]
+    assert g.active_model == "gemini/gemini-4-neon"
+    assert capsys.readouterr().out.count("flex fallback") == 1
+
+
+def test_a_route_without_flex_never_retries_the_same_endpoint(
+        wiring, monkeypatch, capsys):
+    _tighten_routes(wiring, {"rotate": ["gemini/gemini-4-neon"],
+                             "fallback": ["beta/m-1"]})
+    g = _gw(wiring, enable_thinking=True)
+    seen = []
+
+    def bounded(kwargs):
+        seen.append((g.active_model, kwargs.get("service_tier")))
+        if len(seen) == 1:
+            raise _transient()
+        return _UsageResp()
+
+    monkeypatch.setattr(g, "_completion_bounded", bounded)
+    g._complete_prebuilt(g._build_kwargs([{"role": "user", "content": "x"}]))
+    assert seen == [("gemini/gemini-4-neon", None), ("beta/m-1", None)]
+    assert "flex fallback" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("exc_factory", [
+    lambda: litellm.exceptions.AuthenticationError(
+        "bad key", model="gemini-4-neon", llm_provider="gemini"),
+    lambda: litellm.exceptions.NotFoundError(
+        "missing", model="gemini-4-neon", llm_provider="gemini"),
+    lambda: ProviderRefusal("declined"),
+    lambda: EmptyProviderResponse("empty"),
+], ids=["auth", "not-found", "refusal", "empty"])
+def test_non_transient_flex_failures_do_not_try_the_standard_tier(
+        wiring, monkeypatch, capsys, exc_factory):
+    g = _gw(wiring, enable_thinking=True)
+    seen = []
+
+    def bounded(kwargs):
+        seen.append((g.active_model, kwargs.get("service_tier")))
+        if len(seen) == 1:
+            raise exc_factory()
+        return _UsageResp()
+
+    monkeypatch.setattr(g, "_completion_bounded", bounded)
+    g._complete_prebuilt(g._build_kwargs([{"role": "user", "content": "x"}]))
+    assert seen == [("gemini/gemini-4-neon", "flex"), ("beta/m-1", None)]
+    assert "flex fallback" not in capsys.readouterr().out

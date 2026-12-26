@@ -568,6 +568,12 @@ async def test_a_raising_tick_is_logged_with_its_project_and_its_exception_retri
         for _ in range(3):
             gc.collect()
             await asyncio.sleep(0)
+        # The ERROR emission is handed to a writer thread so traceback
+        # rendering never runs on the event loop; wait for that hand-off (a
+        # no-op name on the pre-fix tree, where it already ran inline).
+        drain = getattr(sc, "_drain_scheduler_error_log", None)
+        if drain is not None:
+            drain(timeout=10.0)
     finally:
         sched_logger.removeHandler(capture)
         loop.set_exception_handler(old_handler)

@@ -3607,6 +3607,96 @@ def _dispatch_detached_ticks(projects, loop) -> list:
 
 
 
+# ── detached-tick error logging off the event loop ─────────────────────────
+# `_on_detached_tick_done` is an asyncio task done callback, so it runs ON the
+# event loop. Calling Logger.error(..., exc_info=exc) there runs every root
+# handler synchronously, and the root handler is a RichHandler with
+# `rich_tracebacks=True` (installed by FastMCP `configure_logging` when
+# api.mcp_router.MCPEndpoint / api.state_only build their FastMCP instance).
+# Rendering a long chained traceback through rich/pygments froze the loop
+# 1.46–2.24 s on 2026-12-26 (watchdog dump
+# loop-stack-20261226T013253.660851Z-p7-1.log, watched-loop leaf
+# _on_detached_tick_done -> logger.error -> rich/logging.py -> rich/syntax.py
+# -> pygments get_tokens_unprocessed). The ERROR record stays on logger
+# "aitelier.scheduler", names the project and carries the same exception
+# object in exc_info; it is emitted by one FIFO daemon writer thread so the
+# rendering cost is paid off the loop, like `_get_tick_logger`'s file write.
+_scheduler_error_queue = None
+_scheduler_error_thread = None
+_scheduler_error_lock = threading.Lock()
+
+
+def _scheduler_error_writer(queue_obj) -> None:
+    """Run queued logger calls in submission order, never letting one kill us."""
+    while True:
+        item = queue_obj.get()
+        try:
+            item()
+        except Exception:
+            pass
+        finally:
+            try:
+                queue_obj.task_done()
+            except Exception:
+                pass
+
+
+def _get_scheduler_error_queue():
+    """Lazily start the single writer thread and return its FIFO queue."""
+    global _scheduler_error_queue, _scheduler_error_thread
+    with _scheduler_error_lock:
+        if _scheduler_error_queue is None:
+            import queue as _queue
+            q = _queue.Queue(-1)
+            t = threading.Thread(
+                target=_scheduler_error_writer, args=(q,),
+                name="aitelier-scheduler-error-log", daemon=True)
+            t.start()
+            _scheduler_error_queue = q
+            _scheduler_error_thread = t
+            atexit.register(_drain_scheduler_error_log)
+        return _scheduler_error_queue
+
+
+def _drain_scheduler_error_log(timeout: float = 10.0) -> bool:
+    """Wait until every queued detached-tick ERROR call has been emitted.
+
+    Registered with atexit when the writer starts (same durability contract as
+    `_drain_tick_log`), and usable by tests for a deterministic hand-off
+    instead of sleeping.
+    """
+    q = _scheduler_error_queue
+    if q is None:
+        return True
+    done = threading.Event()
+    q.put_nowait(done.set)
+    return done.wait(timeout)
+
+
+def _log_detached_tick_error(project_id: str, exc: BaseException) -> None:
+    """Emit `tick for <project> raised` with `exc_info=exc` off the loop.
+
+    Never raises: observability must not be able to break the done callback
+    (which would surface as an asyncio unhandled-exception report) or the lock
+    release before it. The queued callable keeps a strong reference to the
+    exact exception object until the writer emits it.
+    """
+    try:
+        q = _get_scheduler_error_queue()
+
+        def _emit():
+            logging.getLogger("aitelier.scheduler").error(
+                "tick for %s raised", project_id, exc_info=exc)
+
+        q.put_nowait(_emit)
+    except Exception:
+        try:
+            logging.getLogger("aitelier.scheduler").error(
+                "tick for %s raised", project_id, exc_info=exc)
+        except Exception:
+            pass
+
+
 def _on_detached_tick_done(project_id: str, lock: threading.Lock,
                            task: asyncio.Task) -> None:
     """Free the slot and the project; say so if the tick raised.
@@ -3614,7 +3704,9 @@ def _on_detached_tick_done(project_id: str, lock: threading.Lock,
     A raised tick used to surface through the gathered job as apscheduler's
     EVENT_JOB_ERROR (`project=(scheduler) outcome=tick_error`). A detached task
     has no job to raise into, so the error is logged here — with the project it
-    belongs to, which the job-level line never had.
+    belongs to, which the job-level line never had. The logger call is handed
+    to `_log_detached_tick_error` so traceback rendering happens off the event
+    loop; the slot, lock and tick-error line stay here.
     """
     if _detached_ticks.get(project_id) is task:
         del _detached_ticks[project_id]
@@ -3623,8 +3715,7 @@ def _on_detached_tick_done(project_id: str, lock: threading.Lock,
         return
     exc = task.exception()
     if exc is not None:
-        logging.getLogger("aitelier.scheduler").error(
-            "tick for %s raised", project_id, exc_info=exc)
+        _log_detached_tick_error(project_id, exc)
         tick_log(project_id, "tick_error",
                  error=str(exc)[:160].replace("\n", " "))
 

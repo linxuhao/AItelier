@@ -1369,7 +1369,7 @@ async def fallback_restart(runtime, row, *, then_start, moment=None) -> bool:
         return False
     if row.get("phase") == "running" and moment < earliest + FALLBACK_WAIT_FOR_IDLE:
         return False
-    if not runtime.running(project):
+    if not await asyncio.to_thread(runtime.running, project):
         return False
 
     def account():

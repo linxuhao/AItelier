@@ -603,6 +603,47 @@ async def test_the_running_check_does_not_stall_the_loop(driver_world, monkeypat
     _assert_read_not_queued(latency, control, "a trivial GET /health")
 
 
+# ── witness 5: the stopped-driver refusal is preserved on every async route ──
+
+@pytest.mark.parametrize("route", ["activity", "work", "completion"])
+@pytest.mark.parametrize("arm", ["disabled", "not-running"])
+async def test_stopped_driver_still_answers_409(driver_world, monkeypatch, route, arm):
+    world = driver_world
+    if arm == "disabled":
+        world.runtime.update("alpha", enabled=0)
+        assert world.runtime.get("alpha")["enabled"] == 0
+    else:
+        assert world.runtime.get("alpha")["enabled"] == 1
+        monkeypatch.setattr(world.runtime, "running", lambda project_id: False)
+
+    if route == "activity":
+        path = "/api/dsh-drivers/alpha/activity"
+        body = {"phase": "running", "subagents": [], "error": ""}
+    elif route == "work":
+        path = "/api/dsh-drivers/alpha/work"
+        body = {"session_id": ROOT_SESSION, "attempt_id": "witness-attempt",
+                "fence": 1, "action": "read", "arguments": {}}
+    else:
+        path = "/api/dsh-drivers/alpha/completion"
+        body = world.completion
+
+    overrides = dict(world.app.dependency_overrides)
+    if route == "work":
+        from api.dependencies import get_skillflow
+        from api.state_graph_routers import get_service
+        world.app.dependency_overrides[get_service] = lambda: object()
+        world.app.dependency_overrides[get_skillflow] = lambda: object()
+    try:
+        async with _client(world.app) as client:
+            response = await client.post(path, json=body, headers=world.headers)
+    finally:
+        world.app.dependency_overrides.clear()
+        world.app.dependency_overrides.update(overrides)
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {"detail": "driver is stopped"}, response.json()
+
+
 # ── two concurrent State writers still serialize; a read is answered between ──
 
 COMMAND = "/api/state/commands/send_user_conversation_message"

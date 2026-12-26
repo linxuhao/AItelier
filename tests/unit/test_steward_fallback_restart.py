@@ -4,6 +4,7 @@ in non-host mode; a spawn deletes the markers; a restart never writes `enabled`.
 import asyncio
 import json
 import sys
+import threading
 from datetime import timedelta
 
 import pytest
@@ -159,6 +160,47 @@ async def test_no_live_child_no_restart(db, driver):
     fake = FakeRuntime(db, driver, alive=False)
     assert await fallback_restart(fake, {**_row(db), 'enabled': 1}, then_start=True) is False
     assert fake.calls == [] and markers(db) and done_rows(db) == []
+
+
+async def test_runtime_running_is_awaited_off_the_event_loop(db, driver):
+    with db.get_connection() as conn:
+        conn.execute('UPDATE dsh_drivers SET enabled=1 WHERE project_id=?', ('alpha',))
+        conn.commit()
+    mark(db, driver['driver_id'])
+    started, release = threading.Event(), threading.Event()
+
+    class BlockingRuntime(FakeRuntime):
+        def running(self, project):
+            self.running_calls = [project]
+            started.set()
+            return release.wait(3)
+
+    fake = BlockingRuntime(db, driver)
+    task = asyncio.create_task(fallback_restart(fake, _row(db), then_start=True))
+    try:
+        await eventually(started.is_set)
+        advanced = []
+
+        async def probe():
+            await asyncio.sleep(0)
+            advanced.append('event-loop-alive')
+
+        await asyncio.wait_for(probe(), timeout=1)
+        assert advanced == ['event-loop-alive']
+        assert started.is_set() and not release.is_set() and not task.done()
+        release.set()
+        assert await asyncio.wait_for(task, timeout=5) is True
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+    assert fake.running_calls == ['alpha']
+    assert fake.calls == [('stop', True), ('start', 'dsh-runtime-recovery')]
+    assert markers(db) == [] and len(done_rows(db)) == 1
 
 
 async def test_nothing_due_nothing_done(db, driver):

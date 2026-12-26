@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import time
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -19,6 +20,12 @@ from core import datadir
 logger = logging.getLogger("aitelier.token_usage")
 
 DAILY_WINDOW = 30
+# record() waits at most this many seconds for a transient lock on the ledger (another
+# completion's single upsert); a lock that outlives the budget drops the call with the
+# existing warning instead of hanging the caller. Finite and module-level so tests shrink it.
+RECORD_LOCK_WAIT_SECONDS = 10.0
+_RETRY_INITIAL_SECONDS = 0.05
+_RETRY_MAX_SECONDS = 0.5
 _COLUMNS = ("prompt", "completion", "cache_hit", "cache_covered")
 _DDL = """
 CREATE TABLE IF NOT EXISTS token_usage_daily (
@@ -39,28 +46,63 @@ def owner_day(at: datetime) -> date:
     return at.astimezone(ZoneInfo(default_tz())).date()
 
 
-def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(datadir.token_usage_db_path(), timeout=2)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")    # no fsync per model call
-    conn.execute(_DDL)
+def _connect(timeout: float = 2.0) -> sqlite3.Connection:
+    conn = sqlite3.connect(datadir.token_usage_db_path(), timeout=timeout)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")    # no fsync per model call
+        conn.execute(_DDL)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
+def connect() -> sqlite3.Connection:
+    return _connect()
+
+
+def _is_lock_error(e: sqlite3.OperationalError) -> bool:
+    name = getattr(e, "sqlite_errorname", "") or ""
+    if name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")):
+        return True
+    text = str(e).lower()
+    return "locked" in text or "busy" in text
+
+
 def record(usage: dict, *, now: datetime | None = None) -> None:
-    """Add one completed call (`AIGateway.last_usage`). Never raises: the answer is paid for."""
+    """Add one completed call (`AIGateway.last_usage`). Never raises: the answer is paid for.
+
+    Retries the whole single-statement upsert while the ledger is locked, up to
+    RECORD_LOCK_WAIT_SECONDS. A failed attempt commits nothing, so a call is counted at
+    most once; if the lock outlives the budget the existing warning is logged and the
+    call is dropped.
+    """
     now = now or datetime.now(timezone.utc)
     try:
         hit, miss = usage.get("cache_hit_tokens"), usage.get("cache_miss_tokens")
         covered = 0 if hit is None and miss is None else (hit or 0) + (miss or 0)
-        with closing(connect()) as conn, conn:
-            conn.execute(
-                "INSERT INTO token_usage_daily VALUES (?,'live',?,1,?,?,?,?) "
-                "ON CONFLICT(day, source) DO UPDATE SET calls=calls+1, prompt=prompt+excluded.prompt, "
-                "completion=completion+excluded.completion, cache_hit=cache_hit+excluded.cache_hit, "
-                "cache_covered=cache_covered+excluded.cache_covered",
-                (owner_day(now).isoformat(), now.astimezone(timezone.utc).isoformat(),
-                 usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0, hit or 0, covered))
+        params = (owner_day(now).isoformat(), now.astimezone(timezone.utc).isoformat(),
+                  usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0,
+                  hit or 0, covered)
+        deadline = time.monotonic() + RECORD_LOCK_WAIT_SECONDS
+        delay = _RETRY_INITIAL_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            try:
+                with closing(_connect(max(0.05, min(2.0, remaining)))) as conn, conn:
+                    conn.execute(
+                        "INSERT INTO token_usage_daily VALUES (?,'live',?,1,?,?,?,?) "
+                        "ON CONFLICT(day, source) DO UPDATE SET calls=calls+1, prompt=prompt+excluded.prompt, "
+                        "completion=completion+excluded.completion, cache_hit=cache_hit+excluded.cache_hit, "
+                        "cache_covered=cache_covered+excluded.cache_covered",
+                        params)
+                return
+            except sqlite3.OperationalError as e:
+                if not _is_lock_error(e) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+                delay = min(delay * 2, _RETRY_MAX_SECONDS)
     except Exception as e:  # noqa: BLE001
         logger.warning("token_usage: a call was not recorded (%s: %s)", type(e).__name__, e)
 

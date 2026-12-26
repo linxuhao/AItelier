@@ -542,6 +542,108 @@ async def test_the_write_gate_does_not_stall_the_loop(driver_world, monkeypatch)
     assert seen, "the throttled last-seen stamp did not land"
 
 
+# ── witness 4: the stopped-driver check's `runtime.running` ───────────────────
+#
+# `DshDrivers.running` is synchronous SQLite (a driver row) plus, in host mode,
+# a JSON read of `host-process.json`; the async routes used to call it directly
+# on the event-loop thread after awaiting `owned_off_loop`. A deliberately slow
+# `runtime.running` therefore must not stop a concurrent `/health`, and must
+# still have its verdict respected.
+
+@pytest.mark.parametrize("route", ["activity", "work", "completion"])
+async def test_the_running_check_does_not_stall_the_loop(driver_world, monkeypatch, route):
+    world = driver_world
+    gate = _Gate()
+
+    def slow_running(project_id):
+        assert project_id == "alpha"
+        gate.stall()
+        return True
+
+    monkeypatch.setattr(world.runtime, "running", slow_running)
+    if route == "activity":
+        path = "/api/dsh-drivers/alpha/activity"
+        body = {"phase": "running", "subagents": [], "error": ""}
+    elif route == "work":
+        path = "/api/dsh-drivers/alpha/work"
+        body = {"session_id": ROOT_SESSION, "attempt_id": "witness-attempt",
+                "fence": 1, "action": "read", "arguments": {}}
+    else:
+        path = "/api/dsh-drivers/alpha/completion"
+        body = world.completion
+
+    overrides = dict(world.app.dependency_overrides)
+    if route == "work":
+        import core.dsh_work
+        from api.dependencies import get_skillflow
+        from api.state_graph_routers import get_service
+        world.app.dependency_overrides[get_service] = lambda: object()
+        world.app.dependency_overrides[get_skillflow] = lambda: object()
+        monkeypatch.setattr(core.dsh_work, "project_work", lambda *a, **kw: {"ok": True})
+    try:
+        async with _client(world.app) as client:
+            control = await _worst_read(client, "/health")
+            in_flight = await _begin_slow_request(
+                client, gate, lambda: client.post(path, json=body, headers=world.headers))
+            try:
+                health, latency = await _health_while_in_flight(client, gate)
+                assert gate.stalls >= 1, "the running check was never made slow"
+                assert health.status_code == 200, health.text
+                assert gate.ended_at is None, (
+                    "the slow check of the driver's running state had already "
+                    "finished when the second request was answered")
+            finally:
+                response = await _settle(in_flight, gate)
+            control = max(control, await _worst_read(client, "/health"))
+    finally:
+        world.app.dependency_overrides.clear()
+        world.app.dependency_overrides.update(overrides)
+
+    assert response is not None and response.status_code == 200, response
+    _assert_read_not_queued(latency, control, "a trivial GET /health")
+
+
+# ── witness 5: the stopped-driver refusal is preserved on every async route ──
+
+@pytest.mark.parametrize("route", ["activity", "work", "completion"])
+@pytest.mark.parametrize("arm", ["disabled", "not-running"])
+async def test_stopped_driver_still_answers_409(driver_world, monkeypatch, route, arm):
+    world = driver_world
+    if arm == "disabled":
+        world.runtime.update("alpha", enabled=0)
+        assert world.runtime.get("alpha")["enabled"] == 0
+    else:
+        assert world.runtime.get("alpha")["enabled"] == 1
+        monkeypatch.setattr(world.runtime, "running", lambda project_id: False)
+
+    if route == "activity":
+        path = "/api/dsh-drivers/alpha/activity"
+        body = {"phase": "running", "subagents": [], "error": ""}
+    elif route == "work":
+        path = "/api/dsh-drivers/alpha/work"
+        body = {"session_id": ROOT_SESSION, "attempt_id": "witness-attempt",
+                "fence": 1, "action": "read", "arguments": {}}
+    else:
+        path = "/api/dsh-drivers/alpha/completion"
+        body = world.completion
+
+    overrides = dict(world.app.dependency_overrides)
+    if route == "work":
+        from api.dependencies import get_skillflow
+        from api.state_graph_routers import get_service
+        world.app.dependency_overrides[get_service] = lambda: object()
+        world.app.dependency_overrides[get_skillflow] = lambda: object()
+    try:
+        async with _client(world.app) as client:
+            response = await client.post(path, json=body, headers=world.headers)
+    finally:
+        world.app.dependency_overrides.clear()
+        world.app.dependency_overrides.update(overrides)
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {"detail": "driver is stopped"}, response.json()
+
+
 # ── two concurrent State writers still serialize; a read is answered between ──
 
 COMMAND = "/api/state/commands/send_user_conversation_message"

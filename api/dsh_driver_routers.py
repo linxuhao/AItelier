@@ -401,7 +401,9 @@ def route_input_read(project_id: str, request: Request, runtime=Depends(manager)
 @router.post("/{project_id}/activity", dependencies=[Depends(authz.require_writer)])
 async def activity(project_id: str, body: Activity, request: Request, runtime=Depends(manager)):
     row = await owned_off_loop(project_id, request, runtime)
-    if not row["enabled"] or not runtime.running(project_id):
+    # `running` is SQLite plus host-process JSON in host mode: keep it off the
+    # event loop just like the ownership read above.
+    if not row["enabled"] or not await asyncio.to_thread(runtime.running, project_id):
         raise HTTPException(409, "driver is stopped")
     import json
     # The stamp is a sqlite write, so it waits for a write lock - on this thread
@@ -490,7 +492,7 @@ async def project_work(project_id: str, body: ProjectWork, request: Request,
     from starlette.concurrency import run_in_threadpool
     from core.dsh_work import project_work as execute_work
     row = await owned_off_loop(project_id, request, runtime)
-    if not row["enabled"] or not runtime.running(project_id):
+    if not row["enabled"] or not await asyncio.to_thread(runtime.running, project_id):
         raise HTTPException(409, "driver is stopped")
 
     async def stream():
@@ -539,7 +541,7 @@ async def completion(project_id: str, body: Completion, request: Request, runtim
     from fastapi.responses import StreamingResponse
     from starlette.concurrency import run_in_threadpool
     row = await owned_off_loop(project_id, request, runtime)
-    if not row["enabled"] or not runtime.running(project_id):
+    if not row["enabled"] or not await asyncio.to_thread(runtime.running, project_id):
         raise HTTPException(409, "driver is stopped")
     sessions = runtime.gateways.setdefault(project_id, {})
     # The route this session ASKS for: the director's own configured model for

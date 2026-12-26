@@ -1,5 +1,9 @@
 """Tokens per day (core.token_usage): what a call adds, and what the averages divide by."""
+import logging
+import math
 import sqlite3
+import threading
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -99,3 +103,74 @@ def test_the_gateway_records_each_completion(monkeypatch):
     for text in ("first", "second"):
         gateway._complete_prebuilt({"messages": [{"role": "user", "content": text}]})
     assert token_usage.summary()["today"] == {"input": 140, "output": 14, "cache_ratio": round(120 / 140, 4)}
+
+
+def _live_row(day="2026-12-25"):
+    with sqlite3.connect(datadir.token_usage_db_path()) as conn:
+        return conn.execute(
+            "SELECT calls, prompt, completion, cache_hit, cache_covered FROM token_usage_daily "
+            "WHERE day=? AND source='live'", (day,)).fetchone()
+
+
+def _record_in_thread(when, prompt, completion=0, hit=None, miss=None):
+    outcome = {}
+
+    def run():
+        try:
+            call(when, prompt, completion, hit, miss)
+        except BaseException as e:
+            outcome["error"] = e
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, outcome
+
+
+def test_a_lock_held_past_the_old_busy_timeout_records_exactly_once(home, caplog):
+    call("2026-12-25T10:00:00", 100, 10, 90, 10)
+    assert _live_row() == (1, 100, 10, 90, 100)
+    holder = sqlite3.connect(datadir.token_usage_db_path(), timeout=5, isolation_level=None)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        with caplog.at_level(logging.WARNING, logger="aitelier.token_usage"):
+            thread, outcome = _record_in_thread("2026-12-25T10:01:00", 50, 5, 40, 10)
+            time.sleep(2.5)         # past the old 2.0 s busy timeout: base drops the call here
+            holder.execute("ROLLBACK")
+            thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert "error" not in outcome
+        assert _live_row() == (2, 150, 15, 130, 150)
+        assert not [r for r in caplog.records if "a call was not recorded" in r.getMessage()]
+    finally:
+        holder.close()
+
+
+def test_a_lock_past_the_whole_budget_warns_drops_once_and_retry_counts_once(
+        home, caplog, monkeypatch):
+    call("2026-12-25T10:00:00", 100, 10, 90, 10)
+    monkeypatch.setattr(token_usage, "RECORD_LOCK_WAIT_SECONDS", 0.25)
+    holder = sqlite3.connect(datadir.token_usage_db_path(), timeout=5, isolation_level=None)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        with caplog.at_level(logging.WARNING, logger="aitelier.token_usage"):
+            start = time.monotonic()
+            call("2026-12-25T10:01:00", 50, 5, 40, 10)    # returns, never raises
+            elapsed = time.monotonic() - start
+        assert elapsed < 2.5, elapsed
+        assert [r.getMessage() for r in caplog.records
+                if "token_usage: a call was not recorded" in r.getMessage()]
+        assert _live_row() == (1, 100, 10, 90, 100)       # the failed attempt wrote nothing
+        holder.execute("ROLLBACK")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="aitelier.token_usage"):
+            call("2026-12-25T10:01:00", 50, 5, 40, 10)    # retry after release counts once
+        assert _live_row() == (2, 150, 15, 130, 150)
+        assert not [r for r in caplog.records if "a call was not recorded" in r.getMessage()]
+    finally:
+        holder.close()
+
+
+def test_the_record_lock_budget_is_finite_and_longer_than_the_old_busy_timeout():
+    budget = token_usage.RECORD_LOCK_WAIT_SECONDS
+    assert isinstance(budget, (int, float)) and math.isfinite(budget)
+    assert budget > 2.0

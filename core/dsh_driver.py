@@ -18,7 +18,7 @@ import uuid
 from core.datadir import owner_secrets_dir
 from core.driver_credentials import read_token_file
 from core.dsh_todo_hooks import CLI_ENV as TODO_CLI_ENV, TODO_ROOT
-from core.off_loop_sqlite import retry_while_locked
+from core.off_loop_sqlite import locked_database, retry_while_locked
 from core.owner_text import owner_language
 from core.state_graph import STATE_WRITE_BUSY_CODE, STATE_WRITE_BUSY_RETRY_AFTER, StateWriteBusy, now
 from core.state_schema_migration import add_column_if_missing
@@ -157,6 +157,21 @@ STAMP_LOCK_PAUSE = 0.2
 # budget out. It is a PRAGMA on the attempt's own connection, so it never
 # outlives the attempt.
 STAMP_BUSY_TIMEOUT_MS = 5000
+
+
+class DriverReadBusy(StateWriteBusy, sqlite3.OperationalError):
+    """A driver-row read whose SELECT hit a locked database.
+
+    A READ can be refused too: in WAL mode a checkpoint or an exclusive lock can
+    make `DshDrivers.get`'s `SELECT` itself fail with SQLite's "database is
+    locked". It is still deliberately a `sqlite3.OperationalError` naming the
+    locked database, so callers that already treat a locked database as an
+    operational failure keep seeing exactly that; what is NEW is that it is also
+    the repository's typed busy refusal (`StateWriteBusy`), so the driver HTTP
+    routes answer 503 + `Retry-After` instead of an untyped 500
+    (`iss-e1b97433fe8740a1`). Nothing was read, so the same request is safe to
+    repeat after the advertised wait.
+    """
 
 
 class DriverStampBusy(StateWriteBusy, sqlite3.OperationalError):
@@ -610,8 +625,18 @@ class DshDrivers:
             return [dict(r) for r in conn.execute("SELECT * FROM dsh_drivers ORDER BY project_id")]
 
     def get(self, project_id):
-        with self.db.get_connection() as conn:
-            row = conn.execute("SELECT * FROM dsh_drivers WHERE project_id=?", (project_id,)).fetchone()
+        try:
+            with self.db.get_connection() as conn:
+                row = conn.execute("SELECT * FROM dsh_drivers WHERE project_id=?", (project_id,)).fetchone()
+        except sqlite3.OperationalError as error:
+            if not locked_database(error):
+                raise
+            raise DriverReadBusy(
+                f"{STATE_WRITE_BUSY_CODE}: the driver row read could not take a lock on "
+                f"{getattr(self.db, 'db_path', 'the database')} (sqlite said {str(error)!r}); "
+                f"nothing was read, so retry the same request after "
+                f"{STATE_WRITE_BUSY_RETRY_AFTER} s",
+                STATE_WRITE_BUSY_RETRY_AFTER) from error
         return dict(row) if row else None
 
     def update(self, project_id, *, clear_restart_markers_of=None, **fields):

@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
+import sys
+import threading
 import time
 from collections import deque
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from core.state_privacy import UntrustedDatabase, writer_only_read
 from core.state_schema_migration import add_column_if_missing
@@ -64,6 +68,82 @@ STATE_WRITE_LOCK_PAUSE_SECONDS = 0.2
 # What a busy write is CALLED on the wire, and how soon a caller may retry.
 STATE_WRITE_BUSY_CODE = "state_write_busy"
 STATE_WRITE_BUSY_RETRY_AFTER = 1
+# Attribution has a fixed cost ceiling: one bounded WARNING line when a write is
+# slow or refused as busy. A write is SLOW when its total duration - or any
+# measured phase (acquire, body, commit, rollback) - reaches this threshold; the
+# default is 1.0 s and the value is read per call, not snapshotted at import, so
+# a test can shrink it for one transaction.
+STATE_WRITE_SLOW_SECONDS = 1.0
+
+logger = logging.getLogger(__name__)
+_MAX_LOG_FIELD = 120
+_WRITE_ACTION: ContextVar[str | None] = ContextVar("state_write_action", default=None)
+
+
+@contextmanager
+def write_action_context(action):
+    """Name the command action in effect for State writes in this context only."""
+    token = _WRITE_ACTION.set(action if isinstance(action, str) else "")
+    try:
+        yield
+    finally:
+        _WRITE_ACTION.reset(token)
+
+
+def _log_value(value, fallback: str = "unknown") -> str:
+    """One bounded, single-line, separator-free field value (never a payload)."""
+    raw = "" if value is None else str(value)
+    cleaned = "".join(ch if ch.isprintable() and not ch.isspace() else "_" for ch in raw)
+    if not cleaned:
+        cleaned = fallback
+    return cleaned[:_MAX_LOG_FIELD]
+
+
+def _write_action() -> str:
+    action = _WRITE_ACTION.get()
+    if isinstance(action, str) and action.strip():
+        return _log_value(action)
+    return "direct"
+
+
+def _caller_site() -> str:
+    """module.function of the first frame outside this module and contextlib.
+
+    Names only: no arguments, locals, SQL or values can reach a log record.
+    """
+    frame = sys._getframe(1)
+    while frame is not None:
+        module = frame.f_globals.get("__name__", "")
+        if module not in {__name__, "contextlib"}:
+            function = frame.f_code.co_name or "unknown"
+            return _log_value(f"{module}.{function}" if module else function, "unknown")
+        frame = frame.f_back
+    return "unknown"
+
+
+def _conn_label(conn) -> str:
+    """Process-local connection identity, not a path or any connection content."""
+    return f"0x{id(conn):x}"
+
+
+def _maybe_log_slow_write(conn, acquire_ms: float, body_ms: float, commit_ms: float,
+                          rollback_ms: float, total_ms: float) -> None:
+    threshold_ms = float(STATE_WRITE_SLOW_SECONDS) * 1000.0
+    if max(acquire_ms, body_ms, commit_ms, rollback_ms, total_ms) < threshold_ms:
+        return
+    logger.warning(
+        "state_write_slow action=%s site=%s acquire_ms=%.3f body_ms=%.3f "
+        "commit_ms=%.3f rollback_ms=%.3f total_ms=%.3f thread=%s conn=%s",
+        _write_action(), _caller_site(), acquire_ms, body_ms, commit_ms,
+        rollback_ms, total_ms,
+        _log_value(threading.current_thread().name, "unknown"), _conn_label(conn))
+
+
+def _log_write_busy(conn, waited_ms: float, budget_s: float) -> None:
+    logger.warning(
+        "state_write_busy action=%s site=%s waited_ms=%.3f budget_s=%.3f thread=%s conn=%s",
+        _write_action(), _caller_site(), waited_ms, budget_s,
+        _log_value(threading.current_thread().name, "unknown"), _conn_label(conn))
 
 
 def ready_next_action(status: str, readiness: str) -> str | None:
@@ -159,7 +239,8 @@ def _begin_write(conn) -> None:
     ``sqlite3.OperationalError`` escaping the command path.
     """
     budget = _write_lock_budget()
-    deadline = time.monotonic() + budget
+    started = time.monotonic()
+    deadline = started + budget
     while True:
         remaining = deadline - time.monotonic()
         attempt_ms = max(1, int(min(STATE_WRITE_LOCK_ATTEMPT_MS, remaining * 1000)))
@@ -172,6 +253,7 @@ def _begin_write(conn) -> None:
                 raise
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                _log_write_busy(conn, (time.monotonic() - started) * 1000.0, budget)
                 # The retry hint is IN THE MESSAGE as well as in `retry_after`:
                 # the MCP tool surface has no status codes and no headers, so a
                 # text-only transport still learns the code and the wait.
@@ -575,22 +657,51 @@ class StateGraphStore:
         with (self.db.get_connection(notebook=notebook) if untrusted
               else self.db.get_connection()) as conn:
             conn.execute("PRAGMA foreign_keys=ON")
-            if write:
-                _begin_write(conn)
-            else:
+            if not write:
                 conn.execute("PRAGMA busy_timeout=5000")
                 conn.execute("BEGIN")
-            before_event = conn.execute("SELECT COALESCE(MAX(seq),0) FROM state_events").fetchone()[0] if write else None
+                try:
+                    yield conn
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    raise
+                return
+            started = time.monotonic()
+            _begin_write(conn)
+            acquire_ms = (time.monotonic() - started) * 1000.0
+            body_started = time.monotonic()
+            body_ms = commit_ms = rollback_ms = 0.0
             try:
-                yield conn
-                after_event = conn.execute("SELECT COALESCE(MAX(seq),0) FROM state_events").fetchone()[0] if write else None
-                conn.commit()
-                if write and after_event != before_event:
+                try:
+                    before_event = conn.execute(
+                        "SELECT COALESCE(MAX(seq),0) FROM state_events").fetchone()[0]
+                    yield conn
+                    after_event = conn.execute(
+                        "SELECT COALESCE(MAX(seq),0) FROM state_events").fetchone()[0]
+                finally:
+                    body_ms = (time.monotonic() - body_started) * 1000.0
+                commit_started = time.monotonic()
+                try:
+                    conn.commit()
+                finally:
+                    commit_ms = (time.monotonic() - commit_started) * 1000.0
+                if after_event != before_event:
                     from core.state_changes import notify
                     notify(self.db.db_path)
             except BaseException:
-                conn.rollback()
+                rollback_started = time.monotonic()
+                try:
+                    conn.rollback()
+                finally:
+                    rollback_ms = (time.monotonic() - rollback_started) * 1000.0
+                    _maybe_log_slow_write(
+                        conn, acquire_ms, body_ms, commit_ms, rollback_ms,
+                        (time.monotonic() - started) * 1000.0)
                 raise
+            _maybe_log_slow_write(
+                conn, acquire_ms, body_ms, commit_ms, rollback_ms,
+                (time.monotonic() - started) * 1000.0)
 
     @staticmethod
     def _project(conn, project_id):

@@ -137,6 +137,18 @@ FAILOVER_EXCEPTIONS = (
     ProviderRefusal,
     EmptyProviderResponse,
 )
+# A best-effort flex request can hit capacity/throttle errors that the standard
+# service tier may still answer (owner ruling 2026-12-26: "flex出问题就fallback
+# 到标准档", after gemini-4-neon flex returned Vertex 503 high-demand while
+# standard remained untried). Authentication/permission/not-found and model
+# refusals are not tier failures, so they do not trigger this retry.
+_FLEX_STANDARD_FALLBACK_ERRORS = (
+    litellm.exceptions.ServiceUnavailableError,   # includes MidStreamFallbackError
+    litellm.exceptions.InternalServerError,
+    litellm.exceptions.RateLimitError,
+    litellm.exceptions.Timeout,
+    litellm.exceptions.APIConnectionError,
+)
 # ContextWindowExceededError is deliberately NOT here. It is not an endpoint
 # outage, so walking the list blindly would replay a doomed request at every
 # provider. But it is not purely request-shaped either: a prompt that overflows
@@ -1030,6 +1042,10 @@ class AIGateway:
         # a second refusal there would otherwise cost a second 400 every time
         # the session reached it again. Read it through `_refused_names`.
         self._refused_params: dict[str, str] = {}
+        # Endpoints whose flex binding failed and fell back to the standard
+        # service tier for this gateway. Sticky so tenacity's retries and later
+        # turns do not re-probe the failing flex tier.
+        self._flex_fallback_endpoints: set[str] = set()
         self._burst_hits = 0
         # Start at the first candidate whose usage window is not already known
         # to be spent, so a fresh gateway does not re-discover the same
@@ -1689,6 +1705,9 @@ class AIGateway:
             try:
                 response = self._observed_completion(kwargs, native=native)
             except FAILOVER_EXCEPTIONS as e:
+                if self._fall_back_from_flex(e):
+                    self._apply_binding(kwargs)
+                    continue
                 if not self._failover(e):
                     # Name the endpoints that would have to reopen. The escaping
                     # error is the LAST candidate's, and the scheduler parks on
@@ -1783,6 +1802,8 @@ class AIGateway:
                     usage["model_route"] = self.internal_model
                 if self._failovers:
                     usage["failed_over_from"] = [f for f, _ in self._failovers]
+                if self.active_model in getattr(self, "_flex_fallback_endpoints", ()):
+                    usage["service_tier_fallback"] = "flex->standard"
                 token_usage.record(usage)
             self.last_usage = usage
             # Pre-emptive, on the SUCCESSFUL path: the next turn's prompt is
@@ -1796,6 +1817,29 @@ class AIGateway:
             # historical.
             self._burst_hits = 0
             return response
+
+    def _fall_back_from_flex(self, exc: Exception) -> bool:
+        """Retry this endpoint once at the standard tier after a flex failure.
+
+        Flex is a cheaper best-effort tier; when it fails with a transient
+        provider error, the standard tier of the SAME endpoint is the next
+        rung, before candidate failover. One retry per endpoint per gateway,
+        sticky so later turns and tenacity retries stay on standard rather than
+        re-probing flex.
+        """
+        endpoint = self.active_model or ""
+        demoted = getattr(self, "_flex_fallback_endpoints", None)
+        if demoted is None:
+            demoted = self._flex_fallback_endpoints = set()
+        if endpoint in demoted or not isinstance(exc, _FLEX_STANDARD_FALLBACK_ERRORS):
+            return False
+        if self._binding_service_tier() != "flex":
+            return False
+        demoted.add(endpoint)
+        print(f"[ai_router] flex fallback {self.internal_model or endpoint}: "
+              f"{endpoint} failed with {type(exc).__name__}; retrying once at "
+              f"the standard tier (no service_tier)", flush=True)
+        return True
 
     def _failover(self, exc: Exception) -> bool:
         """Advance to the next usable candidate. False when none is left.
@@ -2039,7 +2083,13 @@ class AIGateway:
         return per_endpoint or effort
 
     def _binding_service_tier(self) -> str | None:
-        """The route table's service tier for the bound endpoint, or None."""
+        """The route table's service tier for the bound endpoint, or None.
+
+        Once a flex binding failed and fell back to standard (see
+        `_fall_back_from_flex`), this gateway keeps the endpoint at standard.
+        """
+        if self.active_model in getattr(self, "_flex_fallback_endpoints", ()):
+            return None
         from core.model_routes import get_routes
         try:
             return get_routes(self._routes_path).service_tier_for(

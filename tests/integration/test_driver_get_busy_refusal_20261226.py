@@ -204,9 +204,15 @@ def test_the_additional_driver_routes_also_refuse_a_locked_lookup_retryably(worl
         assert "locked" in payload["detail"] and world.db.db_path in payload["detail"]
 
 
-def test_a_non_lock_operational_error_is_not_converted_to_503(world, monkeypatch):
-    fail_driver_lookup(world, monkeypatch,
-                       lambda: sqlite3.OperationalError("no such column: driver_id"))
+@pytest.mark.parametrize("message", [
+    "no such column: driver_id",
+    # `database table is locked` is deliberately NOT `locked_database`'s
+    # transient write-lock condition: it names a different, longer-lived
+    # refusal and must not be relabelled as the retryable busy answer.
+    "database table is locked",
+])
+def test_a_non_lock_operational_error_is_not_converted_to_503(world, monkeypatch, message):
+    fail_driver_lookup(world, monkeypatch, lambda: sqlite3.OperationalError(message))
     reached = completion_spy(monkeypatch)
 
     with pytest.raises(sqlite3.OperationalError) as raised:
@@ -214,7 +220,7 @@ def test_a_non_lock_operational_error_is_not_converted_to_503(world, monkeypatch
     error = raised.value
     assert type(error) is sqlite3.OperationalError, type(error)
     assert not isinstance(error, StateWriteBusy)
-    assert "no such column" in str(error)
+    assert message in str(error)
 
     app = driver_app(world.runtime, monkeypatch, DRIVER)
     with TestClient(app, raise_server_exceptions=False) as http:

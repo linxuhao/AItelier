@@ -18,7 +18,7 @@ import uuid
 from core.datadir import owner_secrets_dir
 from core.driver_credentials import read_token_file
 from core.dsh_todo_hooks import CLI_ENV as TODO_CLI_ENV, TODO_ROOT
-from core.off_loop_sqlite import retry_while_locked
+from core.off_loop_sqlite import locked_database, retry_while_locked
 from core.owner_text import owner_language
 from core.state_graph import STATE_WRITE_BUSY_CODE, STATE_WRITE_BUSY_RETRY_AFTER, StateWriteBusy, now
 from core.state_schema_migration import add_column_if_missing
@@ -629,7 +629,7 @@ class DshDrivers:
             with self.db.get_connection() as conn:
                 row = conn.execute("SELECT * FROM dsh_drivers WHERE project_id=?", (project_id,)).fetchone()
         except sqlite3.OperationalError as error:
-            if not _is_lock_error(error):
+            if not locked_database(error):
                 raise
             raise DriverReadBusy(
                 f"{STATE_WRITE_BUSY_CODE}: the driver row read could not take a lock on "

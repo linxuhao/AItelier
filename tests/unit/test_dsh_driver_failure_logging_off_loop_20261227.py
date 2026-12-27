@@ -220,6 +220,7 @@ async def test_completion_model_failure_is_logged_off_the_event_loop(
     assert record.exc_info[1] is boom
     assert record.exc_info[2] is boom.__traceback__
     assert handler.formatted
+    assert "Traceback (most recent call last)" in handler.formatted[0]
     assert "root cause: upstream gateway timed out" in handler.formatted[0]
     assert "provider hop 47: upstream returned HTTP 503" in handler.formatted[0]
 
@@ -246,3 +247,48 @@ async def test_completion_model_failure_is_logged_off_the_event_loop(
         f"and end (required >= {MIN_BEATS_INSIDE}) while the handler blocked "
         f"its thread for {observed_span_ms:.0f} ms. Pre-fix this is 0 beats "
         "and the loop stalls for the whole handler cost.")
+
+
+def test_completion_failure_writer_is_fifo_daemon_and_survives_handler_errors(
+        monkeypatch):
+    """The FIFO writer keeps order and stays alive when a handler raises."""
+    route_logger = logging.getLogger("api.dsh_driver_routers")
+    seen: list[tuple[str, BaseException | None]] = []
+
+    class _OneShotRaisingHandler(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__(level=logging.ERROR)
+            self.calls = 0
+            self.done = threading.Event()
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.calls += 1
+            exc = record.exc_info[1] if record.exc_info else None
+            seen.append((record.args[1], exc))
+            if self.calls == 1:
+                raise RuntimeError("handler failed on the first record")
+            self.done.set()
+
+    handler = _OneShotRaisingHandler()
+    route_logger.addHandler(handler)
+    monkeypatch.setattr(route_logger, "level", logging.ERROR)
+    monkeypatch.setattr(route_logger, "disabled", False)
+    first = RuntimeError("first failure")
+    second = RuntimeError("second failure")
+    try:
+        dsh_driver_routers._log_completion_failure(
+            "fixture-project", "session-1", "fixture/model", first)
+        dsh_driver_routers._log_completion_failure(
+            "fixture-project", "session-2", "fixture/model", second)
+        assert dsh_driver_routers._drain_completion_error_log(WAIT_S)
+        assert handler.done.wait(WAIT_S)
+    finally:
+        route_logger.removeHandler(handler)
+
+    assert [session for session, _ in seen] == ["session-1", "session-2"]
+    assert [exc for _, exc in seen] == [first, second]
+    writer = dsh_driver_routers._completion_error_thread
+    assert writer is not None
+    assert writer.name == "aitelier-dsh-completion-error-log"
+    assert writer.daemon is True
+    assert writer.is_alive()

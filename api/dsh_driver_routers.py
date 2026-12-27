@@ -704,10 +704,11 @@ async def completion(project_id: str, body: Completion, request: Request, runtim
             try:
                 turn = task.result()
             except Exception as exc:
+                active_model = gateway.active_model
                 _log_completion_failure(
-                    project_id, body.session_id, gateway.active_model, exc)
+                    project_id, body.session_id, active_model, exc)
                 yield json.dumps({"error": _redact(
-                    f"{gateway.active_model}: {type(exc).__name__}: {exc}")[:2000]})
+                    f"{active_model}: {type(exc).__name__}: {exc}")[:2000]})
                 return
             gateway._dsh_last_call = time.time()
             # Persisted here, where the endpoint was chosen, and with the concrete

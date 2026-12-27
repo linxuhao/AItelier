@@ -114,3 +114,14 @@ def test_the_inbox_paragraph_says_every_row_is_dated_and_to_read_the_clock():
     assert "Every row carries created_at (UTC, when the message was written)" in text
     assert "may also carry channel_at, the app's own send time" in text
     assert "Before you write a clock time anywhere, read it with `date -u`; never estimate it." in text
+
+
+def test_private_notebook_section_teaches_rules_only_not_informational_progress():
+    """Prompt slimming round 1: remove the conflicting progress/drafts/to-do guidance."""
+    text = _served_text()
+    assert "Entries default to force=informational" not in text
+    assert "(progress, drafts, to-do)" not in text
+    assert "Entries are rules only" in text
+    assert 'force="informational" writes are refused' in text
+    assert 'private notebook writes must name driver_id and force="in_force"' in text
+    assert "In-flight progress belongs in State attempts, receipts, holds, issues and references" in text

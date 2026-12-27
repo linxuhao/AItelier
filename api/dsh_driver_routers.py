@@ -1,8 +1,11 @@
 """Managed DSH drivers: existing State reader/writer authentication applies."""
 import asyncio
+import atexit
 import hashlib
 import json
 import logging
+import queue
+import threading
 import time
 from pathlib import Path
 
@@ -520,6 +523,89 @@ async def project_work(project_id: str, body: ProjectWork, request: Request,
                              headers={"Content-Encoding": "identity"})
 
 
+# ── completion model-call failure logging off the event loop ─────────────────
+# `stream()` in `POST /{project_id}/completion` runs on the event loop. Calling
+# `logging.getLogger(__name__).error(..., exc_info=exc)` synchronously there
+# runs every root handler on the loop thread, and the production root handler
+# is a `RichHandler(rich_tracebacks=True)` whose synchronous traceback table
+# rendering froze the loop for 2.036 s (leaf uvicorn -> starlette
+# stream_response -> api/dsh_driver_routers.py -> logging.error ->
+# rich/logging.py -> rich/console.py -> rich/table.py). The ERROR record stays
+# on logger "api.dsh_driver_routers" with the same message arguments and
+# attached exception object in `exc_info`; one FIFO daemon writer thread emits
+# it so traceback rendering is paid off the event loop.
+_completion_error_queue: queue.Queue | None = None
+_completion_error_thread: threading.Thread | None = None
+_completion_error_lock = threading.Lock()
+
+
+def _completion_error_writer(queue_obj: queue.Queue) -> None:
+    """Run queued logger calls in submission order, never letting one kill us."""
+    while True:
+        item = queue_obj.get()
+        try:
+            item()
+        except Exception:
+            pass
+        finally:
+            try:
+                queue_obj.task_done()
+            except Exception:
+                pass
+
+
+def _get_completion_error_queue() -> queue.Queue:
+    """Lazily start the single writer thread and return its FIFO queue."""
+    global _completion_error_queue, _completion_error_thread
+    with _completion_error_lock:
+        if _completion_error_queue is None:
+            q: queue.Queue = queue.Queue(-1)
+            t = threading.Thread(
+                target=_completion_error_writer, args=(q,),
+                name="aitelier-dsh-completion-error-log", daemon=True)
+            t.start()
+            _completion_error_queue = q
+            _completion_error_thread = t
+            atexit.register(_drain_completion_error_log)
+        return _completion_error_queue
+
+
+def _drain_completion_error_log(timeout: float = 10.0) -> bool:
+    """Wait until every queued model-call failure ERROR call has been emitted."""
+    q = _completion_error_queue
+    if q is None:
+        return True
+    done = threading.Event()
+    q.put_nowait(done.set)
+    return done.wait(timeout)
+
+
+def _log_completion_failure(project_id: str, session_id: str,
+                            active_model: str, exc: BaseException) -> None:
+    """Emit the model-call failure ERROR record with `exc_info=exc` off the loop.
+
+    Never raises: observability must not stop `stream()` from yielding the error
+    JSON chunk back to the driver. The queued callable keeps a strong reference
+    to the exact exception object until the writer emits it.
+    """
+    try:
+        q = _get_completion_error_queue()
+
+        def _emit() -> None:
+            logging.getLogger(__name__).error(
+                "dsh driver: the model call failed for project %s session %s (%s)",
+                project_id, session_id, active_model, exc_info=exc)
+
+        q.put_nowait(_emit)
+    except Exception:
+        try:
+            logging.getLogger(__name__).error(
+                "dsh driver: the model call failed for project %s session %s (%s)",
+                project_id, session_id, active_model, exc_info=exc)
+        except Exception:
+            pass
+
+
 @router.post("/{project_id}/completion", dependencies=[Depends(authz.require_writer)])
 async def completion(project_id: str, body: Completion, request: Request, runtime=Depends(manager)):
     """The managed driver uses the same router, credentials and failover as pipelines.
@@ -613,15 +699,16 @@ async def completion(project_id: str, body: Completion, request: Request, runtim
             # Raising here cut the body off after the keepalives and the driver
             # saw only `Unexpected end of JSON input` for every provider refusal
             # (2026-12-17: 56 calls to a retired model, unexplained for a day).
-            # The reason is the last chunk instead, and the traceback is logged.
+            # The reason is the last chunk instead, and the traceback is logged
+            # off the event loop so RichHandler rendering cannot stall the loop.
             try:
                 turn = task.result()
             except Exception as exc:
-                logging.getLogger(__name__).error(
-                    "dsh driver: the model call failed for project %s session %s (%s)",
-                    project_id, body.session_id, gateway.active_model, exc_info=exc)
+                active_model = gateway.active_model
+                _log_completion_failure(
+                    project_id, body.session_id, active_model, exc)
                 yield json.dumps({"error": _redact(
-                    f"{gateway.active_model}: {type(exc).__name__}: {exc}")[:2000]})
+                    f"{active_model}: {type(exc).__name__}: {exc}")[:2000]})
                 return
             gateway._dsh_last_call = time.time()
             # Persisted here, where the endpoint was chosen, and with the concrete

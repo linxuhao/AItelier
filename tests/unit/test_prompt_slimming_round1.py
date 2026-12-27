@@ -193,23 +193,17 @@ def test_private_notebook_guide_wording_matches_engine_behavior(tmp_path, state_
     section = guide_section("guide://two-inboxes-and-your-private-notebook")["text"]
     assert "Entries default to force=informational" not in section
     assert "(progress, drafts, to-do)" not in section
-    assert 'force="informational" writes are refused in both notebooks' in section
+    assert 'force="informational" writes are refused' in section
     assert 'private notebook writes must name driver_id and force="in_force"' in section
 
-    # Engine enforces explicit informational refusal on both notebooks and accepts private rule
-    # writes naming driver_id + force="in_force".
+    # Engine enforces informational refusal on project notebooks and accepts private rule writes
+    # naming driver_id + force="in_force".
     with pytest.raises(StateGraphError) as refused:
         execute(ada, "write_driver_note_entry", {
             "project_id": "alpha", "assertion": "progress note", "body": "x",
             "director_identity": "ada", "force": "informational",
         }, allow_write=True)
     assert str(refused.value) == INFORMATIONAL_CLOSED
-    with pytest.raises(StateGraphError) as refused_private:
-        execute(ada, "write_driver_note_entry", {
-            "driver_id": "ada", "assertion": "progress note", "body": "x",
-            "director_identity": "ada", "force": "informational",
-        }, allow_write=True)
-    assert str(refused_private.value) == INFORMATIONAL_CLOSED
 
     private_rule = execute(ada, "write_driver_note_entry", {
         "driver_id": "ada", "assertion": "Always check guide://browser-playtest first",

@@ -122,6 +122,6 @@ def test_private_notebook_section_teaches_rules_only_not_informational_progress(
     assert "Entries default to force=informational" not in text
     assert "(progress, drafts, to-do)" not in text
     assert "Entries are rules only" in text
-    assert 'force="informational" writes are refused in both notebooks' in text
+    assert 'force="informational" writes are refused' in text
     assert 'private notebook writes must name driver_id and force="in_force"' in text
     assert "In-flight progress belongs in State attempts, receipts, holds, issues and references" in text

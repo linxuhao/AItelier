@@ -34,7 +34,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from core.off_loop_sqlite import commit_without_fsync
+from core.off_loop_sqlite import commit_without_fsync, locked_database
+from core.state_graph import (STATE_WRITE_BUSY_CODE, STATE_WRITE_BUSY_RETRY_AFTER,
+                              StateWriteBusy)
 
 PEPPER_SECRET_NAME = "AITELIER_DRIVER_TOKEN_PEPPER"
 FEATURE_ENV = "AITELIER_DRIVER_IDENTITY"
@@ -115,6 +117,20 @@ BEGIN SELECT RAISE(ABORT,'drivers are never deleted; retire them'); END;
 PUBLIC_FIELDS = ("driver_id", "display_name", "kind", "is_admin", "host_label",
                  "capabilities", "status", "revision", "created_at", "last_seen_at",
                  "token_rotated_at")
+
+
+class DriverListBusy(StateWriteBusy, sqlite3.OperationalError):
+    """A driver-registry list whose SELECT hit a locked database.
+
+    A READ can be refused too: an exclusive lock can make `DriverRegistry.list`'s
+    `SELECT * FROM drivers ORDER BY driver_id` itself fail with SQLite's "database
+    is locked". It stays a `sqlite3.OperationalError` naming the locked database,
+    so callers that already treat a locked database as an operational failure
+    keep seeing exactly that; what is NEW is that it is also the repository's
+    typed busy refusal (`StateWriteBusy`), so `GET /api/dsh-drivers` answers 503
+    + `Retry-After` instead of an untyped 500 (`iss-dd8d25cd53904c79`). Nothing
+    was read, so the same request is safe to repeat after the advertised wait.
+    """
 
 
 class DriverError(ValueError):
@@ -431,12 +447,22 @@ class DriverRegistry:
             return view
 
     def list(self) -> list[dict]:
-        with self.db.get_connection() as conn:
-            rows = conn.execute("SELECT * FROM drivers ORDER BY driver_id").fetchall()
-            views = [public_view(r) for r in rows]
-            for view in views:
-                view["presence"] = _effective_view(conn, view["driver_id"])
-            return views
+        try:
+            with self.db.get_connection() as conn:
+                rows = conn.execute("SELECT * FROM drivers ORDER BY driver_id").fetchall()
+                views = [public_view(r) for r in rows]
+                for view in views:
+                    view["presence"] = _effective_view(conn, view["driver_id"])
+                return views
+        except sqlite3.OperationalError as error:
+            if not locked_database(error):
+                raise
+            raise DriverListBusy(
+                f"{STATE_WRITE_BUSY_CODE}: the driver registry list could not take a lock on "
+                f"{getattr(self.db, 'db_path', 'the database')} (sqlite said {str(error)!r}); "
+                f"nothing was read, so retry the same request after "
+                f"{STATE_WRITE_BUSY_RETRY_AFTER} s",
+                STATE_WRITE_BUSY_RETRY_AFTER) from error
 
     def project_members(self, project_id: str) -> list[dict]:
         with self.db.get_connection() as conn:

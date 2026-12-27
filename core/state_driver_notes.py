@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timezone
 
 from core.state_driver_index import (ENTRY_SCHEMA, DRIVER_ENTRY_SCHEMA, index_line, MAX_INDEX_LIMIT, address_of,
-                                     assertion_text, body_text, entry_detail,
+                                     assertion_length_advice, assertion_text, body_text, entry_detail,
                                      entry_id_value, entry_summary, force_value,
                                      landed_text, new_entry_id, reason_text,
                                      referenced_addresses)
@@ -568,7 +568,11 @@ class StateDriverNotes:
                 "operation": "write_entry", "entry_id": entry_id,
                 "address": self._address(project_id, entry_id), "actor": self.actor,
                 "director_identity": director_identity})
-            return {**self._detail(row), **counts}
+            advice = assertion_length_advice(assertion)
+            result = {**self._detail(row), **counts}
+            if advice is not None:
+                result["advice"] = advice
+            return result
 
     @untrusted_owner_refused("supersede_driver_note_entry")
     def supersede_entry(self, project_id: str, entry_id: str, assertion: str, body: str,
@@ -610,8 +614,12 @@ class StateDriverNotes:
                 "successor_entry_id": successor_id,
                 "address": self._address(project_id, successor_id), "actor": self.actor,
                 "director_identity": director_identity})
-            return {"superseded": self._detail(retired), "successor": self._detail(successor),
-                    **counts}
+            advice = assertion_length_advice(assertion)
+            result = {"superseded": self._detail(retired), "successor": self._detail(successor),
+                      **counts}
+            if advice is not None:
+                result["advice"] = advice
+            return result
 
     @untrusted_owner_refused("delist_driver_note_entry")
     def delist_entry(self, project_id: str, entry_id: str, reason: str,

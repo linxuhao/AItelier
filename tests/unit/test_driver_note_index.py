@@ -73,6 +73,106 @@ def test_the_cap_is_also_refused_over_the_typed_command_surface(service):
     assert ok["address"].startswith("note://aitelier/")
 
 
+def test_assertion_soft_advice_boundaries_for_write_and_supersede(service):
+    """120: no advice key; 121 and 200: accepted untruncated with soft advice; 201: refused."""
+    from core.state_commands import describe, execute
+    from core.state_driver_index import SOFT_ASSERTION_CHARS, snapshot_notebook
+
+    assert SOFT_ASSERTION_CHARS == 120
+    assert MAX_ASSERTION_CHARS == 200
+
+    base_write_keys = {
+        "address", "entry_id", "assertion", "force", "landed", "listing", "lifecycle",
+        "superseded_by", "supersede_reason", "delist_reason", "index_line", "created_at",
+        "updated_at", "body_chars", "project_id", "body", "director_identity",
+        "entry_count", "listed_count", "delisted_count", "superseded_count", "index_count",
+    }
+    base_supersede_keys = {
+        "superseded", "successor",
+        "entry_count", "listed_count", "delisted_count", "superseded_count", "index_count",
+    }
+
+    # --- write_driver_note_entry ---
+    w120 = execute(service, "write_driver_note_entry", {
+        "project_id": "aitelier", "assertion": "a" * 120, "body": "b", "director_identity": "d",
+    }, allow_write=True)
+    assert "advice" not in w120
+    assert set(w120) == base_write_keys
+    assert w120["assertion"] == "a" * 120
+
+    w121 = execute(service, "write_driver_note_entry", {
+        "project_id": "aitelier", "assertion": "b" * 121, "body": "b", "director_identity": "d",
+    }, allow_write=True)
+    assert set(w121) == base_write_keys | {"advice"}
+    assert w121["assertion"] == "b" * 121
+    assert "121" in w121["advice"] and "120" in w121["advice"] and "200" in w121["advice"]
+
+    w200 = execute(service, "write_driver_note_entry", {
+        "project_id": "aitelier", "assertion": "c" * 200, "body": "b", "director_identity": "d",
+    }, allow_write=True)
+    assert set(w200) == base_write_keys | {"advice"}
+    assert w200["assertion"] == "c" * 200
+    assert "200" in w200["advice"] and "120" in w200["advice"]
+
+    with pytest.raises(StateGraphError):
+        execute(service, "write_driver_note_entry", {
+            "project_id": "aitelier", "assertion": "d" * 201, "body": "b", "director_identity": "d",
+        }, allow_write=True)
+    with pytest.raises(StateGraphError):
+        service.driver_notes.write_entry("aitelier", "d" * 201, "b", "d")
+
+    # --- supersede_driver_note_entry ---
+    s120 = execute(service, "supersede_driver_note_entry", {
+        "project_id": "aitelier", "entry_id": w120["entry_id"],
+        "assertion": "e" * 120, "body": "b2", "reason": "r", "director_identity": "d",
+    }, allow_write=True)
+    assert "advice" not in s120
+    assert set(s120) == base_supersede_keys
+    assert s120["successor"]["assertion"] == "e" * 120
+
+    s121 = execute(service, "supersede_driver_note_entry", {
+        "project_id": "aitelier", "entry_id": w121["entry_id"],
+        "assertion": "f" * 121, "body": "b2", "reason": "r", "director_identity": "d",
+    }, allow_write=True)
+    assert set(s121) == base_supersede_keys | {"advice"}
+    assert s121["successor"]["assertion"] == "f" * 121
+    assert "121" in s121["advice"] and "120" in s121["advice"] and "200" in s121["advice"]
+
+    s200 = execute(service, "supersede_driver_note_entry", {
+        "project_id": "aitelier", "entry_id": w200["entry_id"],
+        "assertion": "g" * 200, "body": "b2", "reason": "r", "director_identity": "d",
+    }, allow_write=True)
+    assert set(s200) == base_supersede_keys | {"advice"}
+    assert s200["successor"]["assertion"] == "g" * 200
+    assert "200" in s200["advice"] and "120" in s200["advice"]
+
+    with pytest.raises(StateGraphError):
+        execute(service, "supersede_driver_note_entry", {
+            "project_id": "aitelier", "entry_id": s200["successor"]["entry_id"],
+            "assertion": "h" * 201, "body": "b3", "reason": "r", "director_identity": "d",
+        }, allow_write=True)
+    with pytest.raises(StateGraphError):
+        service.driver_notes.supersede_entry(
+            "aitelier", s200["successor"]["entry_id"], "h" * 201, "b3", "r", "d")
+
+    # Read and snapshot shapes remain completely unchanged (no advice key leaked).
+    note = execute(service, "get_driver_note", {"project_id": "aitelier"})
+    assert "advice" not in note
+    snap = snapshot_notebook(note, "note://aitelier/")
+    assert "advice" not in snap
+    for rule in snap["rules"]:
+        assert set(rule) == {"id", "line"}
+    assert execute(service, "get_driver_note_entry", {
+        "project_id": "aitelier", "entry_id": s200["successor"]["entry_id"],
+    })["assertion"] == "g" * 200
+
+    # Schema description advertises both the 120-char soft suggestion and 200-char hard cap.
+    ops = describe()["operations"]
+    for op in ("write_driver_note_entry", "supersede_driver_note_entry"):
+        desc = ops[op]["arguments"]["properties"]["assertion"]["description"]
+        assert "120" in desc and "200" in desc
+
+
 # --- a-ruling-retires-in-place-and-stays-readable ---------------------------
 
 def test_a_ruling_retires_in_place_and_its_body_stays_readable(service):

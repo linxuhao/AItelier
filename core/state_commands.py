@@ -15,7 +15,8 @@ from starlette.exceptions import HTTPException
 
 from core.state_driver_guide import guide_section
 from core.state_driver_index import (MAX_ASSERTION_CHARS, MAX_ENTRY_BODY_CHARS,
-                                     MAX_INDEX_LIMIT, MAX_LANDED_CHARS, MAX_REASON_CHARS)
+                                     MAX_INDEX_LIMIT, MAX_LANDED_CHARS, MAX_REASON_CHARS,
+                                     SOFT_ASSERTION_CHARS)
 from core.state_driver_notes import FREE_TEXT_CLOSED
 from core.state_graph import StateGraphError, write_action_context
 
@@ -765,7 +766,9 @@ class SearchDriverNoteEntries(GetDriverNote):
 class WriteDriverNoteEntry(NotebookScopeRequest):
     assertion: str = Field(
         min_length=1, max_length=MAX_ASSERTION_CHARS, description=(
-            "One line a reader cannot violate, WITH its status, not a topic. Over the cap the "
+            f"One line a reader cannot violate, WITH its status, not a topic. Keep at or under "
+            f"{SOFT_ASSERTION_CHARS} characters when possible (longer assertions up to the "
+            f"{MAX_ASSERTION_CHARS}-character cap are accepted with soft advice). Over the cap the "
             "write is refused; it is never truncated and never silently dropped."))
     body: str = Field(min_length=1, max_length=MAX_ENTRY_BODY_CHARS, description=(
         "The narrative, fetched by address with get_driver_note_entry. Never injected."))

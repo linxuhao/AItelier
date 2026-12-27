@@ -30,6 +30,7 @@ from core.state_graph import StateGraphError
 # exists (96.3% of lines, and 100% of lines below the gap) and refuses every
 # narrative-shaped one. Narrative belongs in the body, which is what the address
 # is for.
+SOFT_ASSERTION_CHARS = 120
 MAX_ASSERTION_CHARS = 200
 MAX_ENTRY_BODY_CHARS = 20000
 MAX_REASON_CHARS = 500
@@ -114,6 +115,20 @@ def assertion_text(value: str) -> str:
     if "\n" in stripped or "\r" in stripped:
         raise StateGraphError("assertion must be a single line; put the narrative in the body")
     return stripped
+
+
+def assertion_length_advice(assertion: str) -> str | None:
+    """Soft suggestion for assertions over SOFT_ASSERTION_CHARS up to MAX_ASSERTION_CHARS.
+
+    Never refuses and never truncates. Returns None at or below SOFT_ASSERTION_CHARS so
+    ordinary write/supersede responses carry no extra key.
+    """
+    if len(assertion) <= SOFT_ASSERTION_CHARS:
+        return None
+    return (
+        f"assertion is {len(assertion)} characters (suggested <= {SOFT_ASSERTION_CHARS}, "
+        f"hard cap {MAX_ASSERTION_CHARS}); consider moving detail into the body so the "
+        "index line stays compact in every snapshot")
 
 
 def body_text(value: str) -> str:

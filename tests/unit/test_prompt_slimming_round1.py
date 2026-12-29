@@ -212,3 +212,31 @@ def test_private_notebook_guide_wording_matches_engine_behavior(tmp_path, state_
     assert private_rule["address"].startswith("dnote://ada/")
     assert private_rule["force"] == "in_force"
     assert "advice" not in private_rule
+
+
+def test_design_binding_hints_are_factual_short_and_never_a_gate():
+    state_md = _flatten((DRIVER_DIR / "state.md").read_text("utf-8"))
+    worker_md = _flatten((DRIVER_DIR / "worker-state.md").read_text("utf-8"))
+    issues = _flatten(guide_section("guide://issues-observations-are-not-nodes")["text"])
+    design = _flatten(guide_section("guide://synchronize-design-when-inputs-change")["text"])
+    for name, text in (("state.md", state_md), ("guide Issues", issues), ("guide design sync", design)):
+        for phrase in ("binding_state", "no_design", "unbound", "bound", "design_guide",
+                       "design_catalog", "bind_node_design", "claim/dispatch", "record why not",
+                       "re-read the node revision; old acceptance is invalidated",
+                       "never gate or block unrelated bugs or defects", "auto-bind",
+                       "infer approval from chat", "retro-bind VERIFIED"):
+            assert phrase in text, f"{name} missing design-binding hint: {phrase}"
+    for name, text in (("guide Issues", issues), ("guide design sync", design)):
+        for phrase in ("get_node.design", "get_design_bindings", "start_issue_work",
+                       "design_context", "attempt"):
+            assert phrase in text, f"{name} missing design-binding surface: {phrase}"
+    assert "start_issue_work reply and get_node.design report binding_state" in state_md
+    assert "Attempts freeze their binding snapshot" in state_md
+    assert "get_attempt(attempt_id)" in worker_md and "call_tool" in worker_md
+    assert "context.design_context is the frozen binding snapshot" in worker_md
+    assert 'design_binding_state="unbound"' in worker_md
+    assert "tell the director instead of assuming no design" in worker_md
+    assert "never apply a newer baseline" in worker_md
+    # The worker-state last-line guard stays last.
+    lines = (DRIVER_DIR / "worker-state.md").read_text("utf-8").strip().splitlines()
+    assert lines[-1] == "Run at most four test containers at a time (project rule)."

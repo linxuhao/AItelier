@@ -31,7 +31,13 @@ on the user's behalf.
 Before dispatch, claim the node and register the State attempt
 (start_external_attempt). To fix an issue, do not add a DAG node: start_issue_work
 gives it a work item (issue.<issue_id>, listed under issue_work) that you claim,
-dispatch and verify the same way; verify_node on it closes the issue as fixed. The
+dispatch and verify the same way; verify_node on it closes the issue as fixed.
+The start_issue_work reply and get_node.design report binding_state (no_design | unbound | bound)
+and design_guide. When the project has structured design and the work relies on approved
+design, read design_catalog and call bind_node_design before claim/dispatch (re-read the
+node revision; old acceptance is invalidated) or record why not; never gate or block
+unrelated bugs or defects, never auto-bind or infer approval from chat, and never
+retro-bind VERIFIED items. Attempts freeze their binding snapshot. The
 child's own worker prompt already carries the item-by-item protocol (todo_status,
 todo_begin, todo_done), its workspace and State limits and the background-job rule;
 do not repeat them. Children cannot write State beyond an allowlist: any session but

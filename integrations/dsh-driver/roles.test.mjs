@@ -95,6 +95,12 @@ test('the adapter adds AItelier\'s State rules to the generic table and nothing 
   assert.equal(refusal(effective.worker, exec('mcp__aitelier__state_graph_write', { action: 'verify_node' })),
     "mcp__aitelier__state_graph_write(verify_node) is the director's: " + workerJudgeRule);
   assert.equal(refusal(effective.worker, exec('mcp__aitelier__state_graph_write', { action: 'report_issue' })), undefined);
+  // A worker may read State (including get_attempt for its frozen design context), while
+  // state_graph_write stays limited to the allowlisted report_issue action.
+  assert.equal(refusal(effective.worker, exec('mcp__aitelier__state_graph_read', { action: 'get_attempt' })), undefined);
+  assert.ok(!effective.worker.forbidden.includes('mcp__aitelier__state_graph_read'));
+  assert.equal(refusal(effective.worker, exec('mcp__aitelier__state_graph_write', { action: 'get_node' })),
+    "mcp__aitelier__state_graph_write(get_node) is the director's: " + workerJudgeRule);
   assert.equal(refusal(effective.worker, exec('glob')), undefined);
   for (const name of [...effective.worker.forbidden, 'mcp__aitelier__state_graph_write']) assert.equal(refusal(effective.director, exec(name)), undefined, name);
 });

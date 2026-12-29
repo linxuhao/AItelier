@@ -39,6 +39,8 @@ _ADAPTERS = (
     ("ollama", "Ollama", "ollama.com", "", r"OLLAMA[0-9]*_API_KEY", "https://ollama.com/api/balance"),
     ("go", "Go", "opencode.ai", "/zen/go/", r"GO[0-9]*_API_KEY", "https://opencode.ai/zen/go/v1/usage"),
     ("deepseek", "DeepSeek", "api.deepseek.com", "", r"DEEPSEEK[0-9]*_API_KEY", "https://api.deepseek.com/user/balance"),
+    ("vercel", "Vercel", "ai-gateway.vercel.sh", "/v1", r"(?:VERCEL[0-9]*|AI_GATEWAY)_API_KEY",
+     "https://ai-gateway.vercel.sh/v1/credits"),
 )
 _KIND_ORDER = {a[0]: i for i, a in enumerate(_ADAPTERS)}
 _DISPLAY = {a[0]: a[1] for a in _ADAPTERS}
@@ -139,7 +141,7 @@ def _money(value):
             return None
     except (InvalidOperation, ValueError):
         return None
-    if not d.is_finite() or abs(d) > Decimal(10) ** 9:
+    if not d.is_finite() or d.as_tuple().exponent < -40 or d.copy_abs() > Decimal(10) ** 9:
         return None
     return format(d, "f")
 
@@ -156,7 +158,7 @@ def _balance(currency, total, granted=None, topped_up=None):
             "topped_up": _money(topped_up)}
 
 
-# ── the three adapters' parsers (dict in, whitelisted fields out; None = shape) ──
+# ── provider parsers (dict in, whitelisted fields out; None = shape) ──
 
 def _parse_go(text):
     body = json.loads(text)
@@ -216,7 +218,46 @@ def _parse_deepseek(text):
     return {"windows": [], "balances": balances, "available": available if isinstance(available, bool) else None}
 
 
-_PARSERS = {"go": _parse_go, "ollama": _parse_ollama, "deepseek": _parse_deepseek}
+def _parse_vercel(text):
+    body = json.loads(text, parse_float=Decimal)
+    if not isinstance(body, dict):
+        return None
+
+    credit = _money(body.get("balance"))
+    balances = [_balance("USD", credit)] if credit is not None else []
+    token_pass = body.get("token_pass")
+    windows = []
+    if isinstance(token_pass, dict):
+        rolling = token_pass.get("window")
+        if isinstance(rolling, dict):
+            window = _vercel_window("5h", rolling, "limit", "used")
+            if window is not None:
+                windows.append(window)
+        window = _vercel_window("monthly", token_pass, "granted", "remaining")
+        if window is not None:
+            windows.append(window)
+    if not windows and not balances:
+        return None
+    return {"windows": windows, "balances": balances, "available": None}
+
+
+def _vercel_window(name, data, limit_key, amount_key):
+    limit = _money(data.get(limit_key))
+    if limit is None or Decimal(limit) <= 0:
+        return None
+    allowance = Decimal(limit)
+    amount = _money(data.get(amount_key))
+    used_percent = None
+    if amount is not None:
+        used = Decimal(amount)
+        if amount_key == "remaining":
+            used = allowance - used
+        used_percent = _pct(100 * max(Decimal(0), used) / allowance)
+    return {"name": name, "used_percent": used_percent, "resets_at": _ts(data.get("resets_at"))}
+
+
+_PARSERS = {"go": _parse_go, "ollama": _parse_ollama, "deepseek": _parse_deepseek,
+            "vercel": _parse_vercel}
 
 
 def _http_reason(code: int) -> str:

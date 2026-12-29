@@ -106,6 +106,57 @@ def by_id(snap):
     return {p["id"]: p for p in snap["providers"]}
 
 
+VERCEL = {"base_url": "https://ai-gateway.vercel.sh/v1", "api_key_env": "VERCEL_API_KEY"}
+
+
+def test_vercel_credits_and_token_pass_use_existing_panel_fields(world):
+    world.answers["VERCEL_API_KEY"] = (200, {
+        "balance": "2.75",
+        "total_used": "12.25",
+        "token_pass": {
+            "granted": "150",
+            "remaining": "30",
+            "resets_at": "2027-01-02T00:00:00Z",
+            "window": {"limit": "10", "used": "2.5", "resets_at": "2026-12-14T17:02:00Z"},
+        },
+    })
+    snap = world.collect({"vercel": VERCEL})
+    assert world.asked == ["VERCEL_API_KEY"]
+    request, = world.requests
+    assert (request.method, str(request.url)) == ("GET", "https://ai-gateway.vercel.sh/v1/credits")
+    assert request.headers["authorization"] == f"Bearer {SENTINEL}-VERCEL_API_KEY"
+    assert by_id(snap)["vercel"] == {
+        "id": "vercel", "kind": "vercel", "label": "Vercel",
+        "status": "ok", "reason": None, "available": None,
+        "balances": [{"currency": "USD", "total": "2.75", "granted": None, "topped_up": None}],
+        "windows": [
+            {"name": "5h", "used_percent": 25.0, "resets_at": "2026-12-14T17:02:00Z"},
+            {"name": "monthly", "used_percent": 80.0, "resets_at": "2027-01-02T00:00:00Z"},
+        ],
+    }
+    assert "余额 $2.75" in snap["lines_zh"][0]
+
+
+def test_vercel_balance_only_and_invalid_amounts(world):
+    world.answers["VERCEL_API_KEY"] = (200, {"balance": "0", "token_pass": None})
+    p = by_id(world.collect({"vercel": VERCEL}))["vercel"]
+    assert p["status"] == "ok" and p["balances"][0]["total"] == "0" and p["windows"] == []
+
+    world.answers["VERCEL_API_KEY"] = (200, {"balance": "1e-100000000", "token_pass": {"granted": "0"}})
+    p = by_id(world.collect({"vercel": VERCEL}))["vercel"]
+    assert (p["status"], p["reason"], p["balances"]) == ("unavailable", "shape", [])
+
+
+def test_vercel_does_not_read_keys_for_another_host_or_key_family(world):
+    snap = by_id(world.collect({
+        "impostor": {**VERCEL, "base_url": "https://ai-gateway.vercel.sh.example.com/v1"},
+        "mismatch": {**VERCEL, "api_key_env": "DEEPSEEK_API_KEY"},
+    }))
+    assert snap["impostor"]["status"] == "not_queried"
+    assert snap["mismatch"]["status"] == "config_mismatch"
+    assert not world.asked and not world.requests
+
+
 # ── T1-T8: adapters and statuses ────────────────────────────────────────────
 
 def test_t1_go_windows_and_ordering(world):

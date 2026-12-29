@@ -31,7 +31,7 @@ import { validateHost, optionalDefaults, isSettled } from './lib/host.mjs';
 import { defaultLabels, defaultTexts, Clock, ContextInjection, contextHeader, connectionErrorMessage, wakeSourcesFor, endsDormancyFor,
   Continuation, processSession, processAlive, backgroundProcesses, watchRefusal, dormancyRefusal, DORMANT_MIN_MINUTES,
   DORMANT_MAX_MINUTES, wakeAfterRefusal, LiveChildren, phaseReport, continuationWaitKey, DORMANT_COMPACT_MIN_TOKENS,
-  IdleReview, TodoCli, settledAttempts, batchRedispatchRows, todoSummary, unfinishedWithoutChild, rebindRefusal,
+  IdleReview, TodoCli, settledAttempts, rememberedSettled, batchRedispatchRows, todoSummary, unfinishedWithoutChild, rebindRefusal,
   HistoryGrep, historyPage, statusError } from './lib/core.mjs';
 import { sessionLog, logEvents, sessionHandoff as readHandoff, handoffText, grepSessions } from './lib/session-log.mjs';
 import { Outbox } from './lib/outbox.mjs';
@@ -380,11 +380,16 @@ export async function boot(ctx, { host = ctx.directorHost, channels = ownerChann
   // get are kept apart, though: `settled` is what the host proved, `unread` the ids
   // whose read FAILED, so no view has to report the second as the first.
   const workState = op('workState');
+  // A work item the host PROVED settled is remembered for the life of this director and
+  // never read again; live/unknown answers and failed reads are read again next sweep.
+  // Concurrent sweeps of the same attempt share one in-flight host call. The reader lives
+  // outside `planWork` so its memory spans every sweep of the process (iss-2223).
+  const settledWork = rememberedSettled(async (id, readSignal) => isSettled(await workState(id, readSignal)));
   const planWork = async signal => {
     const plans = await todo.plans(signal);
     const failed = new Set();
     const workSettled = async (id, readSignal) => {
-      try { return isSettled(await workState(id, readSignal)); }
+      try { return await settledWork(id, readSignal); }
       catch (error) { failed.add(id); throw error; }
     };
     const settled = await settledAttempts(plans, workSettled, signal);

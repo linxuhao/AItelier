@@ -261,20 +261,10 @@ export function apply(ctx) {
   let pressure = false, woke = false;
   const once = (key, block) => done.has(key) ? undefined : (done.add(key), block);
   class FixtureAdapter extends LlmAdapter {
-    // 24000, not the 16000 this fixture used to declare. The director's request
-    // envelope is ~27.7k chars of tool schemas plus a ~25k-char surface: ~13.3k
-    // estimated tokens (dsh-token-meter prices 4 chars/token), so a 16000 window
-    // at thresholdRatio 0.8 (12800) put the director permanently ABOVE its own
-    // compaction threshold from its first turn, and every turn was pre-empted by
-    // a compaction. On a loaded host one compaction outlasts the 3 s idle-review
-    // interval, so reviews arrived during compactions and were compacted away
-    // before the model saw them: the scenario looped (measured: 69 s of root
-    // compaction turns, "root never finished") instead of merely running slowly -
-    // a fixture that declares a window smaller than the surface it forces cannot
-    // tell a slow runtime from a stuck one. 24000 keeps the ordinary surface below
-    // the threshold while the 30000-token padding blocks still force exactly the
-    // pressure compactions this scenario asserts on.
-    async resolveModel(provider, model) { return { provider, id: model, name: model, context: { contextWindow: 24000 }, defaultMaxTokens: 1024 }; }
+    // DSH 0.4 budgets the summarization input and output in the model window.
+    // Leave room for the tool schemas and the padded history, then report usage
+    // above the 80% threshold only on the two forced compaction steps.
+    async resolveModel(provider, model) { return { provider, id: model, name: model, context: { contextWindow: 128000 }, defaultMaxTokens: 1024 }; }
     async *stream(options) {
       const text = JSON.stringify(options.messages);
       if (!roles.has(options.sessionId)) roles.set(options.sessionId, options.sessionId === root ? 'root'
@@ -290,7 +280,7 @@ export function apply(ctx) {
         steps.set(options.sessionId, step + 1);
         const next = scripts[role][step] ?? { type: 'text', text: role.toUpperCase() + '_CHILD_IDLE' };
         if (next === 'COMPACT') {
-          usage = 30000;
+          usage = 110000;
           blocks = [{ type: 'text', text: 'CHILD_PADDING ' + 'worker context '.repeat(14000) },
             tool('full-todo_status-before-compact', 'todo_status', { attempt_id: plans.a.attempt_id })];
         } else blocks = [next];
@@ -325,7 +315,7 @@ export function apply(ctx) {
           ?? (done.has('finish') ? once('pressure', { type: 'text', text: 'ROOT_PADDING ' + 'director context '.repeat(14000) }) : undefined)
           ?? (woke ? once('status-b', tool('root-todo_status-after-compact', 'todo_status', { attempt_id: plans.b.attempt_id })) : undefined)
           ?? { type: 'text', text: done.has('status-b') ? 'ROOT_DONE' : 'Director idle.' };
-        if (block.text?.startsWith('ROOT_PADDING')) { pressure = true; usage = 30000; }
+        if (block.text?.startsWith('ROOT_PADDING')) { pressure = true; usage = 110000; }
         if (block.text === 'ROOT_DONE') void post('/test/root-done', {});
         blocks = [block];
       } else blocks = [{ type: 'text', text: 'Unexpected session' }];

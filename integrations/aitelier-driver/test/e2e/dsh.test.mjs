@@ -12,7 +12,9 @@ import { fileURLToPath } from 'node:url'
 
 import { startBackend, TOKEN } from './backend.mjs'
 
-const ENTRY = process.env.DSH_ENTRY ?? join(homedir(), '.local/share/aitelier-dsh/node_modules/@deepseek-ai/dsh/lib/bin.js')
+const entryIn = dir => join(homedir(), '.local/share', dir, 'node_modules/@deepseek-ai/dsh/lib/bin.js')
+const driverEntry = entryIn('aitelier-driver-dsh')
+const ENTRY = process.env.DSH_ENTRY ?? (existsSync(driverEntry) ? driverEntry : entryIn('aitelier-dsh'))
 const PLUGIN = fileURLToPath(new URL('../../dsh', import.meta.url))
 
 const FIXTURE = String.raw`
@@ -76,24 +78,27 @@ export function apply(ctx) {
 `
 
 const sleep = ms => new Promise(done => setTimeout(done, ms))
+console.log('DSH', execFileSync(process.execPath, [ENTRY, '--version'], { encoding: 'utf8' }).trim(), ENTRY)
 const home = mkdtempSync(join(tmpdir(), 'aitelier-driver-dsh-'))
 const backend = await startBackend()
 const log = join(home, 'fixture.log')
 const profile = join(home, '.dsh/profiles/e2e')
-for (const dir of [profile, join(home, '.aitelier-drivers'), join(home, '.config/aitelier-driver'), join(home, 'plugin/dist'), join(home, 'work')]) mkdirSync(dir, { recursive: true })
+const plugin = join(profile, 'node_modules/aitelier-driver-dsh')
+for (const dir of [profile, join(home, '.aitelier-drivers'), join(home, '.config/aitelier-driver'), join(plugin, 'dist'), join(home, 'work')]) mkdirSync(dir, { recursive: true })
 writeFileSync(join(home, '.aitelier-drivers/d1.token'), `${TOKEN}\n`)
 writeFileSync(join(home, '.config/aitelier-driver/backend_url'), `${backend.url}\n`)
 writeFileSync(join(home, 'fixture.mjs'), FIXTURE)
 // One wake gathers a minute of news; three seconds do for a test.
 const built = readFileSync(join(PLUGIN, 'dist/index.mjs'), 'utf8')
 assert.match(built, /QUIET_MS = 1e4/)
-writeFileSync(join(home, 'plugin/dist/index.mjs'), built.replace('QUIET_MS = 1e4', 'QUIET_MS = 3e3'))
-mkdirSync(join(home, 'plugin/skills/release-check'), { recursive: true })
-writeFileSync(join(home, 'plugin/skills/release-check/SKILL.md'), readFileSync(join(PLUGIN, 'skills/release-check/SKILL.md')))
-writeFileSync(join(profile, 'package.json'), JSON.stringify({ private: true, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } } }))
+writeFileSync(join(plugin, 'dist/index.mjs'), built.replace('QUIET_MS = 1e4', 'QUIET_MS = 3e3'))
+mkdirSync(join(plugin, 'skills/release-check'), { recursive: true })
+writeFileSync(join(plugin, 'skills/release-check/SKILL.md'), readFileSync(join(PLUGIN, 'skills/release-check/SKILL.md')))
+for (const file of ['package.json', 'cordis.patch.yml']) writeFileSync(join(plugin, file), readFileSync(join(PLUGIN, file)))
+writeFileSync(join(profile, 'package.json'), JSON.stringify({ private: true, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', 'aitelier-driver-dsh'] } } }))
 writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify([
   { id: 'hmr', disabled: true },
-  { insert: [{ id: 'driver-fixture', name: join(home, 'fixture.mjs') }, { id: 'aitelier-driver', name: join(home, 'plugin/dist/index.mjs') }] },
+  { insert: [{ id: 'driver-fixture', name: join(home, 'fixture.mjs') }] },
 ]))
 
 let dsh

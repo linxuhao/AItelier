@@ -181,7 +181,7 @@ test('real pinned DSH: a group turn never reaches the owner\'s next turn, a comp
       // The steward's own compaction policy shape (core/dsh_driver.py), retaining nothing; the
       // headroom fits the fixture's 64000-token window (the default 65536 leaves no pressure
       // budget, so no pressure compaction would ever run).
-      { id: 'compaction-basic', config: { thresholdRatio: 0.5, retainTokens: 0, headroomTokens: 1024 } },
+      { id: 'compaction-basic', config: { thresholdRatio: 0.5, retainTokens: 0, headroomTokens: 1024, quoteTokens: 0 } },
       ...['tool-subagent-fork', 'tool-workflow', 'plan-mode', 'tool-todo'].map(id => ({ id, disabled: true })),
       { insert: [{ id: 'fixture', name: join(directory, 'provider.mjs') },
         { id: 'director', name: join(here, '../dsh-director/index.mjs') },

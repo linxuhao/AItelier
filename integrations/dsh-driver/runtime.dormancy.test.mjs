@@ -108,7 +108,7 @@ export function apply(ctx) {
   // Lazy: a step with a side effect runs it only when that step is taken.
   const once = (key, block) => done.has(key) ? undefined : (done.add(key), typeof block === 'function' ? block() : block);
   class FixtureAdapter extends LlmAdapter {
-    async resolveModel(provider, model) { return { provider, id: model, name: model, context: { contextWindow: 16000 }, defaultMaxTokens: 1024 }; }
+    async resolveModel(provider, model) { return { provider, id: model, name: model, context: { contextWindow: 64000 }, defaultMaxTokens: 1024 }; }
     async *stream(options) {
       const text = JSON.stringify(options.messages);
       await post('/test/request', { session: options.sessionId, purpose: options.purpose ?? null });

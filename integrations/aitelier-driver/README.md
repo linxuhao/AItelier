@@ -28,7 +28,7 @@ The rules are the same in all of them. What the programs allow differs:
 | What a letter needs to wake the session | the session is open | the session is open | the session is open, and its model has started a background command | the session is loaded |
 | After reopening a session that was receiving | goes on by itself | goes on by itself | from your next message on, once the model has started that command again | goes on by itself |
 | The switch is shown | above the prompt, with a button | by the command | by the command | by the command |
-| Tested on Linux with | 2.1.354 | 0.177.4 | 1.6.2 | 0.3.0-rc.2 |
+| Tested on Linux with | 2.1.354 | 0.177.4 | 1.6.2 | 0.4.0-rc.1 |
 
 - **Codex** runs a plugin's hooks only once you have trusted them: open `/hooks` after installing,
   and again after each update of the plugin. The command must be the whole message.
@@ -37,7 +37,9 @@ The rules are the same in all of them. What the programs allow differs:
   Antigravity asks you for permission. It ends with Antigravity. Answers to `/driver` appear with a
   warning sign, because that is the only way for a plugin to answer without calling a model.
   The Antigravity app is untested.
-- Codex, Antigravity and DSH need `node` (built for version 22 or later, tested with 25). Windows and macOS are untested.
+- Codex and Antigravity need `node` (built for version 22 or later, tested with 25).
+- DSH 0.4.0-rc.1 requires Node.js `^24.22.3 || >=26.13.1`. We tested with 24.24.0 on Linux.
+  Windows and macOS are untested.
 
 On one machine all editions share their state: `pause all` closes the sessions of all four, and only
 one session at a time receives the letters of a driver.
@@ -241,3 +243,15 @@ npm run test:antigravity       # the real program and its real model: uses your 
 claude plugin validate claude
 agy plugin validate --strict antigravity
 ```
+
+The DSH test loads the plugin through its profile bundle and prints the DSH version and path.
+To reproduce the tested setup with a supported Node.js version, run from this directory after `npm ci`.
+
+```sh
+npm install --prefix "$HOME/.local/share/aitelier-driver-dsh" --save-exact @deepseek-ai/dsh@0.4.0-rc.1
+npm run test:dsh
+```
+
+Set `DSH_ENTRY` to a different DSH installation’s absolute `lib/bin.js` path to test it.
+Without an override the test prefers the installation above and falls back to
+`~/.local/share/aitelier-dsh`.

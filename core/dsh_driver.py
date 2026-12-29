@@ -544,7 +544,12 @@ def compaction_config(row, roles=None):
     worker_target = (SUBAGENT_PROVIDER, table["worker"]["route"])
     if (row["provider"], model) != worker_target:
         policies.append({"provider": worker_target[0], "model": worker_target[1], **worker})
-    return {"thresholdRatio": worker["thresholdRatio"], "modelPolicies": policies}
+    config = {"thresholdRatio": worker["thresholdRatio"], "modelPolicies": policies}
+    if role_for_project(row.get("project_id")) == "steward":
+        # DSH 0.4 adds verbatim excerpts after the filtered summary request.
+        # Those excerpts can carry group messages into the owner's next turn.
+        config["quoteTokens"] = 0
+    return config
 
 
 class DshDrivers:

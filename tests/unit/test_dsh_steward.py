@@ -205,6 +205,7 @@ def test_steward_profile_has_no_state_mcp_and_its_own_compaction(runtime, roles_
     # that plugin's `subagent:identity` block named those tools to a session
     # that has neither (iss-d8f0a93de8ca4e64).
     compaction = {p["id"]: p for p in steward_patch if p.get("id")}["compaction-basic"]["config"]
+    assert compaction["quoteTokens"] == 0
     assert compaction["modelPolicies"][0] == {"provider": "aitelier", "model": "steward-route",
                                               "thresholdRatio": 0.4, "retainTokens": 3}
     identity = {"id": "tool-subagent-control", "disabled": True}

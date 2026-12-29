@@ -43,7 +43,7 @@ It is published on npm as [`aitelier-dsh-director`](https://www.npmjs.com/packag
 (MIT), as a DSH bundle:
 
 ```bash
-npm install -g @deepseek-ai/dsh@0.3.0-rc.2 pnpm
+npm install -g @deepseek-ai/dsh@0.4.0-rc.1 pnpm
 dsh plugin --profile director add aitelier-dsh-director
 ```
 

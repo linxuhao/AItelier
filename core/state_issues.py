@@ -296,8 +296,10 @@ class StateIssues:
                          (now(), row["issue_id"]))
             self.store._event(conn, project_id, node_key, "issue_work_started", {
                 "issue_id": row["issue_id"], "node_key": node_key, "director_identity": director_identity})
+            from core.state_design import design_binding_view
+            design = design_binding_view(conn, project_id, node_key)
             return {**self._view(conn, self._issue(conn, project_id, row["issue_id"]), full=True),
-                    "work_item": node_key, "revision": 1}
+                    "work_item": node_key, "revision": 1, "design": design}
 
     @staticmethod
     def resolve_fixed_by_work_item(store, conn, node: dict, receipt: dict, actor: str) -> None:

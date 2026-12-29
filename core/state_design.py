@@ -60,10 +60,30 @@ def _ref(value):
             'revision': integer(value['revision'], 'design revision', 1)}
 
 
+DESIGN_GUIDE = 'guide://synchronize-design-when-inputs-change'
+
+
 def binding_snapshot(conn, project_id, node_key):
     row = conn.execute('SELECT snapshot_json FROM state_design_bindings WHERE project_id=? AND node_key=? '
                        'ORDER BY node_revision DESC LIMIT 1', (project_id, node_key)).fetchone()
     return json.loads(row[0]) if row else None
+
+
+def design_binding_view(conn, project_id, node_key):
+    """Factual binding state read from stored rows inside an open transaction.
+
+    This reports what exists, never whether work must be bound: no_design when
+    the project has no structured design rows, unbound when it has structured
+    design but this node has no binding snapshot, and bound otherwise.
+    """
+    snapshot = binding_snapshot(conn, project_id, node_key)
+    present = conn.execute(
+        'SELECT 1 FROM state_design_revisions WHERE project_id=? '
+        'UNION SELECT 1 FROM state_design_baselines WHERE project_id=? LIMIT 1',
+        (project_id, project_id)).fetchone() is not None
+    return {'project_design_present': present, 'node_bound': snapshot is not None,
+            'binding_state': 'bound' if snapshot is not None else ('unbound' if present else 'no_design'),
+            'design_guide': DESIGN_GUIDE}
 
 
 class StateDesign:
@@ -284,7 +304,8 @@ class StateDesign:
             head = conn.execute('SELECT baseline_id FROM state_design_heads WHERE project_id=?', (project_id,)).fetchone()
             return {'design_context': snapshot, 'binding_snapshot_hash': digest(snapshot) if snapshot else None,
                     'current_baseline_id': head[0] if head else None,
-                    'baseline_review_required': bool(snapshot and head and snapshot['baseline_id'] != head[0])}
+                    'baseline_review_required': bool(snapshot and head and snapshot['baseline_id'] != head[0]),
+                    **design_binding_view(conn, project_id, node_key)}
 
     def export_markdown(self, project_id, baseline_id):
         with self.store.transaction() as conn:

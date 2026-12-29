@@ -452,11 +452,14 @@ class StateAttempts:
             if relay_handoff is not None:
                 ctx["relay_handoff"] = relay_handoff
 
-            from core.state_design import binding_snapshot
-            design = binding_snapshot(conn, project_id, node_key)
-            if design is not None:
+            from core.state_design import binding_snapshot, design_binding_view
+            design_view = design_binding_view(conn, project_id, node_key)
+            if design_view['node_bound']:
+                design = binding_snapshot(conn, project_id, node_key)
                 ctx["design_context"] = design
                 ctx["binding_snapshot_hash"] = digest(design)
+            elif design_view['project_design_present']:
+                ctx["design_binding_state"] = "unbound"
             if preflight is not None:
                 # Both passes use these guards. Only the first pass yields to
                 # the outside-transaction import; the final pass admits atomically.

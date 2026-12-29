@@ -4,7 +4,8 @@
  *  *.step2.md) is in exactly one of the halves (or explicitly migrated to a served
  *  State guide section listed under moved_to_guide), verbatim, except the few
  *  reworded ones prompt-split.json lists (each with its original), the one sentence
- *  the spec keeps in both, and the additions it lists (added_to_generic) - nothing else. */
+ *  the spec keeps in both, and the additions it lists (added_to_generic,
+ *  added_to_local) - nothing else. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -54,12 +55,14 @@ for (const [name, original, generic, local] of [
         .split(/(?<=[.!?])\s+(?=[A-Z"(`]|run_pipeline|todo_|watch_|idle_)/)[s - 1];
     });
     const added = spec.added_to_generic?.[name] ?? [];
+    const addedLocal = spec.added_to_local?.[name] ?? [];
     const migrations = spec.moved_to_guide?.[name] ?? [];
     const moved = migrations.flatMap(m => m.sentences ?? []);
     const pointers = migrations.flatMap(m => m.resident_pointer ?? []);
     const genericSentences = sentences(read(generic));
     const localSentences = sentences(read(local));
     for (const sentence of added) assert.ok(genericSentences.includes(sentence), 'listed addition missing: ' + sentence);
+    for (const sentence of addedLocal) assert.ok(localSentences.includes(sentence), 'listed local addition missing: ' + sentence);
     for (const sentence of pointers) assert.ok(localSentences.includes(sentence), 'listed resident pointer missing: ' + sentence);
     for (const sentence of moved) {
       assert.ok(!localSentences.includes(sentence), 'migrated sentence still in local prompt: ' + sentence);
@@ -67,7 +70,7 @@ for (const [name, original, generic, local] of [
     }
     const after = [
       ...genericSentences.filter(s => !added.includes(s)).map(s => unreword[s] ?? s),
-      ...localSentences.filter(s => !pointers.includes(s)),
+      ...localSentences.filter(s => !pointers.includes(s) && !addedLocal.includes(s)),
       ...moved,
     ];
     assert.deepEqual([...after].sort(), [...before, ...both].sort());

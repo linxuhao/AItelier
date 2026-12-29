@@ -16,12 +16,14 @@ import pytest
 
 from core.state_commands import execute
 from core.state_database import StateDatabase
+from core.state_design import DESIGN_GUIDE
 from core.state_graph import StateConflict
 from core.state_service import StateService
 from tests.support import state_template
 
 CRIT = [{"id": "fixed", "kind": "test", "description": "the reported input is no longer dropped"}]
 ARTIFACT = "a" * 64
+SCOPE = {"mode": "all"}
 
 
 @pytest.fixture
@@ -47,6 +49,13 @@ def _start(svc, issue):
     return _w(svc, "start_issue_work", {"project_id": "p", "issue_id": issue["issue_id"],
                                         "expected_version": issue["version"], "acceptance": CRIT,
                                         "director_identity": "wuxia"})
+
+
+def _design(svc):
+    """Give the project structured design rows (one approved revision and its baseline)."""
+    svc.design.create_revision("p", "rule", 0, "Rule", "Do it", "Because", [], SCOPE,
+                               lifecycle_status="approved")
+    return svc.design.create_baseline("p", "b1", [{"design_id": "rule", "revision": 1}])
 
 
 def _verify(svc, tmp_path: Path, node_key, external_id="job"):
@@ -179,4 +188,44 @@ def test_an_issue_fixed_another_way_while_verifying_is_left_alone(svc, tmp_path)
         conn.execute("UPDATE state_issues SET status='rejected' WHERE issue_id=?", (issue["issue_id"],))
     _verify(svc, tmp_path, key)
     assert _w(svc, "get_issue", {"project_id": "p", "issue_id": issue["issue_id"]})["status"] == "rejected"
+
+
+def test_start_issue_work_reports_factual_design_view_and_never_blocks(svc):
+    plain = _start(svc, _report(svc, "r-plain"))
+    assert plain["design"] == {"project_design_present": False, "node_bound": False,
+                               "binding_state": "no_design", "design_guide": DESIGN_GUIDE}
+    assert plain["work_item"] == f"issue.{plain['issue_id']}"
+
+    _design(svc)
+    designed = _start(svc, _report(svc, "r-designed"))
+    assert designed["design"] == {"project_design_present": True, "node_bound": False,
+                                  "binding_state": "unbound", "design_guide": DESIGN_GUIDE}
+    key = designed["work_item"]
+    served = _w(svc, "get_node", {"project_id": "p", "node_key": key})["design"]
+    assert {field: served[field] for field in designed["design"]} == designed["design"]
+    assert served["current_baseline_id"] == "b1" and served["design_context"] is None
+
+    _w(svc, "bind_node_design", {
+        "project_id": "p", "node_key": key, "expected_revision": 1, "baseline_id": "b1",
+        "bindings": [{"design_id": "rule", "revision": 1, "purpose": "implements",
+                      "coverage_scope": SCOPE}], "reason": "Adopt exact design inputs"})
+    bound = _w(svc, "get_design_bindings", {"project_id": "p", "node_key": key})
+    assert bound["project_design_present"] is True and bound["node_bound"] is True
+    assert bound["binding_state"] == "bound" and bound["design_guide"] == DESIGN_GUIDE
+    assert bound["design_context"] is not None and bound["binding_snapshot_hash"]
+
+
+def test_unbound_issue_work_in_designed_project_can_be_verified_fixed(svc, tmp_path):
+    _design(svc)
+    issue = _report(svc)
+    started = _start(svc, issue)
+    assert started["design"]["binding_state"] == "unbound"
+    attempt, receipt = _verify(svc, tmp_path, started["work_item"])
+    assert attempt["context"]["design_binding_state"] == "unbound"
+    assert "design_context" not in attempt["context"]
+    assert receipt["artifact_ref"] == ARTIFACT
+    done = _w(svc, "get_issue", {"project_id": "p", "issue_id": issue["issue_id"]})
+    assert done["status"] == "fixed"
+    assert done["resolution"]["via"] == "issue_work_item"
+    assert done["resolution"]["node_key"] == started["work_item"]
 

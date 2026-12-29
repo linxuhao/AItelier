@@ -284,3 +284,59 @@ def test_mcp_design_commands_share_auth_and_exact_read_contract(tmp_path):
         result = rpc('state_graph_read', 'get_design_revision', {'project_id': 'p', 'design_id': 'r', 'revision': 1}).json()['result']
         assert json.loads(result['content'][0]['text'])['result']['content']['statement'] == 'Do this'
         assert rpc('state_graph_read', 'create_design_revision', body).json()['result']['isError']
+
+
+DESIGN_GUIDE = 'guide://synchronize-design-when-inputs-change'
+
+
+def test_binding_view_reports_factual_state_and_guide_for_all_three_states(service):
+    view = service.design.node_bindings('game', 'work')
+    assert view['design_context'] is None and view['binding_snapshot_hash'] is None
+    assert view['current_baseline_id'] is None and view['baseline_review_required'] is False
+    assert view['project_design_present'] is False and view['node_bound'] is False
+    assert view['binding_state'] == 'no_design' and view['design_guide'] == DESIGN_GUIDE
+    for action in ('get_design_bindings', 'get_node'):
+        served = execute(service, action, {'project_id': 'game', 'node_key': 'work'})
+        assert (served['design'] if action == 'get_node' else served) == view
+
+    revision(service)
+    view = service.design.node_bindings('game', 'work')
+    assert view['project_design_present'] is True and view['node_bound'] is False
+    assert view['binding_state'] == 'unbound' and view['design_guide'] == DESIGN_GUIDE
+    assert view['design_context'] is None and view['binding_snapshot_hash'] is None
+    assert view['current_baseline_id'] is None and view['baseline_review_required'] is False
+
+    baseline(service)
+    bound = bind(service)
+    view = service.design.node_bindings('game', 'work')
+    assert view['project_design_present'] is True and view['node_bound'] is True
+    assert view['binding_state'] == 'bound' and view['design_guide'] == DESIGN_GUIDE
+    assert view['design_context'] == bound['design_context']
+    assert view['binding_snapshot_hash'] == bound['binding_snapshot_hash']
+    assert view['current_baseline_id'] == 'b1' and view['baseline_review_required'] is False
+    served = execute(service, 'get_design_bindings', {'project_id': 'game', 'node_key': 'work'})
+    assert served == view
+    assert execute(service, 'get_node', {'project_id': 'game', 'node_key': 'work'})['design'] == view
+
+
+def test_attempt_context_marks_unbound_design_only_when_structured_design_exists(service):
+    service.store.add_nodes('game', [{'key': 'plain', 'goal': 'Plain behavior', 'acceptance': [
+        {'id': 'plain', 'kind': 'test', 'description': 'Plain behavior passes'}]}])
+    no_design = service.start_external_attempt('game', 'other', 1, 'harness', 'job-none', 'req-none')
+    assert 'design_binding_state' not in no_design['context']
+    assert 'design_context' not in no_design['context']
+    assert 'binding_snapshot_hash' not in no_design['context']
+
+    revision(service); baseline(service)
+    unbound = service.start_external_attempt('game', 'plain', 1, 'harness', 'job-unbound', 'req-unbound')
+    assert unbound['context']['design_binding_state'] == 'unbound'
+    assert 'design_context' not in unbound['context']
+    assert 'binding_snapshot_hash' not in unbound['context']
+    assert service.attempts.get(unbound['attempt_id'])['context'] == unbound['context']
+
+    bound = bind(service)
+    frozen = service.start_external_attempt('game', 'work', 2, 'harness', 'job-bound', 'req-bound')
+    assert frozen['context']['design_context'] == bound['design_context']
+    assert frozen['context']['binding_snapshot_hash'] == bound['binding_snapshot_hash']
+    assert 'design_binding_state' not in frozen['context']
+    assert service.attempts.get(frozen['attempt_id'])['context'] == frozen['context']

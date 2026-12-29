@@ -55,6 +55,7 @@ from api import authz
 from api.dependencies import get_db_manager
 from api.main import app
 from core import cf_access, drivers
+from core.dsh_driver import compaction_config
 from core.state_service import StateService
 from tests.unit.test_steward_channels import world_baseline  # noqa: F401 (the world fixture needs it)
 from tests.unit.test_steward_channels import OWNER, world  # noqa: F401
@@ -366,8 +367,11 @@ def test_the_press_witness_one_run_real_backend_real_dsh_adapter_and_recording(w
             {"private": True, "dsh": {"profile": {"bundles": ["@deepseek-ai/dsh-base"]}}}), encoding="utf-8")
         (profile / "cordis.patch.yml").write_text(json.dumps([
             {"id": "hmr", "disabled": True}, {"id": "tool-result-pruner", "disabled": True},
-            # The steward's policy shape, retaining nothing; a headroom that fits the 64000 window.
-            {"id": "compaction-basic", "config": {"thresholdRatio": 0.5, "retainTokens": 0, "headroomTokens": 1024}},
+            # Force pressure in the fixture window, but use the real steward's excerpt policy.
+            {"id": "compaction-basic", "config": {
+                "thresholdRatio": 0.5, "retainTokens": 0, "headroomTokens": 1024,
+                "quoteTokens": compaction_config(world.steward_row)["quoteTokens"],
+            }},
             *[{"id": plugin, "disabled": True} for plugin in ("tool-subagent-fork", "tool-workflow", "plan-mode", "tool-todo")],
             {"insert": [{"id": "fixture", "name": str(directory / "provider.mjs")},
                         {"id": "dsh-director", "name": str(ROOT / "integrations/dsh-director/index.mjs")},

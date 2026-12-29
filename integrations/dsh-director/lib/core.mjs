@@ -683,6 +683,34 @@ export function awaitingFinish(plan) {
 /** How many work-item reads settledAttempts keeps in flight at once (see there). */
 export const SETTLED_READS_AT_ONCE = 4;
 
+/** Wrap a settlement reader (`readSettled(id, signal)` answers true only when the
+ *  host PROVED that work item settled) so the repeated plan-work sweeps stop asking
+ *  the host about work that is already finished (iss-2223b028b7a449a6).
+ *
+ *  Only `true` is remembered, for the life of this reader (the director process):
+ *  once the host has proven an attempt settled, no later sweep reads it again.
+ *  A live or unknown answer (`false`) is read again on the next sweep, because that
+ *  work item can still settle. Concurrent reads of the same attempt id share ONE
+ *  in-flight host call (single-flight), and a rejected read removes its in-flight
+ *  entry (and is never remembered) so the next sweep retries it - fail-closed
+ *  blocking and the caller's `unread` recording are unchanged. */
+export function rememberedSettled(readSettled) {
+  const settled = new Set();
+  const inFlight = new Map();
+  return (id, signal) => {
+    if (settled.has(id)) return Promise.resolve(true);
+    if (inFlight.has(id)) return inFlight.get(id);
+    const pending = Promise.resolve().then(() => readSettled(id, signal)).then(answer => {
+      if (answer === true) settled.add(id);
+      return answer;
+    }).finally(() => {
+      if (inFlight.get(id) === pending) inFlight.delete(id);
+    });
+    inFlight.set(id, pending);
+    return pending;
+  };
+}
+
 /** The plan attempt ids whose work item the host says has SETTLED.
  *
  *  One `workSettled(id)` for every plan a view could show - one that still has

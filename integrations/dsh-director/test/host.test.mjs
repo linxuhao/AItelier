@@ -5,7 +5,7 @@ import { validateHost, OPTIONAL_OPS } from '../lib/host.mjs';
 import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { wakeEventMessage, hostNotify } from '../index.mjs';
-import { dormancyRefusal, settledAttempts, todoSummary, unfinishedWithoutChild } from '../lib/core.mjs';
+import { dormancyRefusal, settledAttempts, rememberedSettled, todoSummary, unfinishedWithoutChild } from '../lib/core.mjs';
 import { Outbox } from '../lib/outbox.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -355,5 +355,225 @@ test('iss-0f69: index.mjs carries the failed reads out of the sweep, and both vi
     // ... and the snapshot's plan view, which takes the same set.
     'const todoPlans = async () => { const { plans, settled, unread } = await planWork();',
     'return todoSummary(plans, children.sessionSet(), settled, unread); };',
+  ]) assert.ok(index.includes(line), `index.mjs no longer has: ${line}`);
+});
+
+// ---- iss-2223b028b7a449a6: the plan-work sweep stops re-reading settled work.
+//
+// Every sweep called the host's workState once for every plan with remaining items or
+// awaiting finish, with no memory across sweeps, even though nearly all of those attempts
+// were already terminal (41,284 get_attempt calls in 10.4 h across three drivers).
+// `rememberedSettled` keeps only a host-PROVEN settled answer (`true`) for the life of the
+// director; live/unknown (`false`) answers and failed reads are still read on the next
+// sweep, and concurrent reads of one attempt id share one in-flight host call.
+
+/** The sweep index.mjs's `planWork` runs: the remembered reader wraps the raw host answer,
+ *  and per-sweep `workSettled` keeps the failed-id recording (`failed.add(id)`, throw). */
+async function rememberedSweep(remembered, plans, signal) {
+  const failed = new Set();
+  const settled = await settledAttempts(plans, async (id, readSignal) => {
+    try { return await remembered(id, readSignal); }
+    catch (error) { failed.add(id); throw error; }
+  }, signal);
+  const unread = new Set(plans.filter(plan => failed.has(plan.batch ?? plan.attempt_id)).map(plan => plan.attempt_id));
+  return { settled, unread };
+}
+
+test('iss-2223: an attempt the host PROVED settled is read once and cached for every later sweep', async () => {
+  const reads = [];
+  const remembered = rememberedSettled(async id => { reads.push(id); return id === ANSWERED; });
+
+  const first = await rememberedSweep(remembered, sweepPlans());
+  assert.deepEqual([...first.settled], [ANSWERED]);
+  assert.deepEqual([...first.unread], []);
+  // Each non-settled id was read once in the first sweep, the settled one exactly once.
+  assert.equal(reads.filter(id => id === ANSWERED).length, 1);
+  assert.equal(reads.filter(id => id === OPEN).length, 1);
+  assert.equal(reads.filter(id => id === UNREAD).length, 1);
+
+  // Two more sweeps: the proven-settled attempt is served from memory, never asked again;
+  // the live/unknown attempts keep being read because no host proved them settled.
+  const second = await rememberedSweep(remembered, sweepPlans());
+  const third = await rememberedSweep(remembered, sweepPlans());
+  assert.deepEqual([...second.settled], [ANSWERED]);
+  assert.deepEqual([...third.settled], [ANSWERED]);
+  assert.equal(reads.filter(id => id === ANSWERED).length, 1, 'a settled attempt was re-read: ' + JSON.stringify(reads));
+  assert.equal(reads.filter(id => id === OPEN).length, 3);
+  assert.equal(reads.filter(id => id === UNREAD).length, 3);
+});
+
+test('iss-2223: concurrent reads of the same attempt id share one in-flight host call', async () => {
+  let calls = 0;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const remembered = rememberedSettled(async id => {
+    calls += 1;
+    await gate;
+    return id === 'attempt-a';
+  });
+
+  const a = remembered('attempt-a');
+  const b = remembered('attempt-a');
+  const c = remembered('attempt-a');
+  const other = remembered('attempt-b');
+  await Promise.resolve(); // host reads are invoked on the next microtask
+  // Three concurrent reads of one id share ONE host call; a different id is its own.
+  assert.equal(calls, 2);
+  release();
+  assert.deepEqual(await Promise.all([a, b, c]), [true, true, true]);
+  assert.deepEqual(await other, false);
+  assert.equal(calls, 2);
+  // Once proven settled it is cached; a live/unknown answer is read again next time.
+  assert.equal(await remembered('attempt-a'), true);
+  assert.equal(calls, 2);
+  assert.equal(await remembered('attempt-b'), false);
+  assert.equal(calls, 3);
+});
+
+test('iss-2223: live/unknown answers (false) are NOT remembered and are read again next sweep', async () => {
+  const reads = [];
+  let settledNow = false;
+  const remembered = rememberedSettled(async id => {
+    reads.push(id);
+    return id === ANSWERED ? settledNow : false;
+  });
+
+  const first = await rememberedSweep(remembered, sweepPlans());
+  assert.deepEqual([...first.settled], []);
+  assert.deepEqual([...first.unread], []);
+  assert.equal(reads.filter(id => id === ANSWERED).length, 1);
+
+  // The work item settles later: the next sweep reads it again and only now caches it.
+  settledNow = true;
+  const second = await rememberedSweep(remembered, sweepPlans());
+  assert.deepEqual([...second.settled], [ANSWERED]);
+  assert.equal(reads.filter(id => id === ANSWERED).length, 2);
+
+  const third = await rememberedSweep(remembered, sweepPlans());
+  assert.deepEqual([...third.settled], [ANSWERED]);
+  assert.equal(reads.filter(id => id === ANSWERED).length, 2, 'the now-settled attempt was not cached');
+  assert.equal(reads.filter(id => id === OPEN).length, 3);
+});
+
+test('iss-2223: a rejected read is NOT cached, is retried next sweep, and still fails closed into unread', async () => {
+  let failing = true;
+  let unreadCalls = 0;
+  const remembered = rememberedSettled(async id => {
+    if (id === UNREAD) {
+      unreadCalls += 1;
+      if (failing) throw Object.assign(new Error('the work item could not be read: HTTP 503'), { status: 503 });
+      return true;
+    }
+    return id === ANSWERED;
+  });
+
+  const plans = sweepPlans();
+  const first = await rememberedSweep(remembered, plans);
+  assert.deepEqual([...first.settled], [ANSWERED]);
+  assert.deepEqual([...first.unread], [UNREAD]);
+  assert.equal(unreadCalls, 1);
+  // Fail closed: the failed read still blocks and is never ready_to_finish.
+  const work = unfinishedWithoutChild(plans, new Set(), first.settled, first.unread);
+  assert.deepEqual(work.find(p => p.attempt_id === UNREAD), {
+    attempt_id: UNREAD, node_key: 'execution.unread', next: null, remaining: [],
+    ready_to_finish: false, state_unread: true });
+  assert.deepEqual(todoSummary(plans, new Set(), first.settled, first.unread).find(p => p.attempt_id === UNREAD), {
+    attempt_id: UNREAD, node_key: 'execution.unread', next: null, remaining_count: 0,
+    ready_to_finish: false, child_alive: false, state_unread: true });
+
+  // The rejected read dropped its in-flight entry: the next sweep retries it (and recovers),
+  // while the proven-settled attempt still comes from memory without a host call.
+  failing = false;
+  const second = await rememberedSweep(remembered, plans);
+  assert.equal(unreadCalls, 2);
+  assert.deepEqual([...second.settled].sort(), [ANSWERED, UNREAD].sort());
+  assert.deepEqual([...second.unread], []);
+});
+
+test('iss-2223: concurrent sweeps sharing a failed read both see it unread, and the next sweep retries it', async () => {
+  let fail = true;
+  let calls = 0;
+  const remembered = rememberedSettled(async id => {
+    if (id !== UNREAD) return false;
+    calls += 1;
+    if (fail) throw new Error('HTTP 503');
+    return false;
+  });
+  const concurrent = await Promise.all([
+    rememberedSweep(remembered, sweepPlans()),
+    rememberedSweep(remembered, sweepPlans()),
+  ]);
+  // One host call served both concurrent sweeps, and both recorded the read as unread.
+  assert.equal(calls, 1);
+  for (const result of concurrent) {
+    assert.deepEqual([...result.settled], []);
+    assert.deepEqual([...result.unread], [UNREAD]);
+  }
+  // A later sweep retries it after the rejection dropped the in-flight entry.
+  fail = false;
+  const later = await rememberedSweep(remembered, sweepPlans());
+  assert.equal(calls, 2);
+  assert.deepEqual([...later.unread], []);
+});
+
+test('iss-2223: batch sub-plans are read through their batch attempt, and cached settled rows keep the same views', async () => {
+  const batchPlans = [
+    { attempt_id: 'batch-1~stage-a', batch: 'batch-1', node_key: 'execution.batch', next: 'implement',
+      remaining: ['implement'], finish_reported: false, child_session: 'child-dead' },
+    { attempt_id: 'batch-1~stage-b', batch: 'batch-1', node_key: 'execution.batch', next: 'implement',
+      remaining: ['implement'], finish_reported: false, child_session: 'child-dead' },
+  ];
+  const batchReads = [];
+  const batchRemembered = rememberedSettled(async id => { batchReads.push(id); return id === 'batch-1'; });
+  const first = await rememberedSweep(batchRemembered, batchPlans);
+  // Both sub-plans settle with their ONE `batch` attempt, read once.
+  assert.deepEqual(batchReads, ['batch-1']);
+  assert.deepEqual([...first.settled].sort(), ['batch-1~stage-a', 'batch-1~stage-b']);
+  assert.deepEqual([...first.unread], []);
+  // A settled plan is history in both views, exactly as before the cache existed.
+  assert.deepEqual(todoSummary(batchPlans, new Set(), first.settled, first.unread), []);
+  assert.deepEqual(unfinishedWithoutChild(batchPlans, new Set(), first.settled, first.unread), []);
+  const second = await rememberedSweep(batchRemembered, batchPlans);
+  assert.deepEqual([...second.settled].sort(), ['batch-1~stage-a', 'batch-1~stage-b']);
+  assert.deepEqual(batchReads, ['batch-1']);
+
+  // Mixed plans: a settled plan drops out of both views; live/unknown rows keep today's shape.
+  const plans = sweepPlans();
+  const remembered = rememberedSettled(async id => id === ANSWERED);
+  const firstMixed = await rememberedSweep(remembered, plans);
+  const secondMixed = await rememberedSweep(remembered, plans);
+  assert.deepEqual([...firstMixed.settled], [ANSWERED]);
+  assert.deepEqual([...secondMixed.settled], [ANSWERED]);
+  const summary = todoSummary(plans, new Set(), secondMixed.settled, secondMixed.unread);
+  assert.deepEqual(summary.map(p => p.attempt_id), [OPEN, UNREAD]);
+  assert.deepEqual(summary.find(p => p.attempt_id === OPEN), {
+    attempt_id: OPEN, node_key: 'execution.open', next: 'implement', remaining_count: 1,
+    ready_to_finish: false, child_alive: false });
+  const work = unfinishedWithoutChild(plans, new Set(), secondMixed.settled, secondMixed.unread);
+  assert.deepEqual(work.map(p => p.attempt_id), [OPEN, UNREAD]);
+  assert.deepEqual(work.find(p => p.attempt_id === UNREAD), {
+    attempt_id: UNREAD, node_key: 'execution.unread', next: null, remaining: [], ready_to_finish: true });
+});
+
+test('iss-2223: index.mjs wraps planWork\'s host read in rememberedSettled outside planWork and keeps the sweep wiring', () => {
+  const index = readFileSync(fileURLToPath(new URL('../index.mjs', import.meta.url)), 'utf8');
+  // The helper is imported from core.mjs.
+  assert.match(index, /import \{[^}]*\brememberedSettled\b[^}]*\} from '\.\/lib\/core\.mjs';/s,
+    'index.mjs no longer imports rememberedSettled from lib/core.mjs');
+  const remembered = 'const settledWork = rememberedSettled(async (id, readSignal) => isSettled(await workState(id, readSignal)));';
+  assert.ok(index.includes(remembered), 'index.mjs does not wrap the workState read in rememberedSettled');
+  // Constructed ONCE, outside planWork: a reader built inside planWork would forget
+  // every settled attempt at the end of each sweep and re-create the read flood.
+  assert.ok(index.indexOf(remembered) < index.indexOf('const planWork = async signal => {'),
+    'the remembered reader must be created outside planWork (otherwise its cache resets each sweep)');
+  assert.equal(index.split('rememberedSettled(').length - 1, 1, 'rememberedSettled must wrap the host read exactly once');
+  for (const line of [
+    'const workState = op(\'workState\');',
+    'const failed = new Set();',
+    'try { return await settledWork(id, readSignal); }',
+    'catch (error) { failed.add(id); throw error; }',
+    'const settled = await settledAttempts(plans, workSettled, signal);',
+    'const unread = new Set(plans.filter(plan => failed.has(plan.batch ?? plan.attempt_id)).map(plan => plan.attempt_id));',
+    'return { plans, settled, unread };',
   ]) assert.ok(index.includes(line), `index.mjs no longer has: ${line}`);
 });

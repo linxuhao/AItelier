@@ -1274,7 +1274,7 @@ export function listStewardCapabilities(): Promise<StewardCapabilities> {
 export interface UsageWindow { name: '5h' | 'weekly' | 'monthly'; used_percent: number | null; resets_at: string | null }
 export interface UsageBalance { currency: string; total: string | null; granted: string | null; topped_up: string | null }
 export interface UsageProvider {
-  id: string; kind: 'go' | 'ollama' | 'deepseek' | null; label: string;
+  id: string; kind: 'go' | 'ollama' | 'deepseek' | 'vercel' | null; label: string;
   status: 'ok' | 'unavailable' | 'config_mismatch' | 'not_queried' | 'no_key'; reason: string | null;
   windows: UsageWindow[]; balances: UsageBalance[]; available: boolean | null;
 }

@@ -1076,15 +1076,19 @@ def test_director_compacts_near_clear_and_workers_keep_the_previous_policy(runti
     config = _compaction(runtime, row)
     assert config["modelPolicies"] == [{
         "provider": "fixture-provider", "model": "fixture-model",
-        "thresholdRatio": 0.25, "retainTokens": 0}, {
+        "thresholdRatio": 0.25, "retainTokens": 0, "quoteTokens": 0}, {
         "provider": "aitelier", "model": "worker", "thresholdRatio": 0.5}], (
-        "the director's own route compacts at a quarter of the window and keeps only "
-        "the last balanced step; the worker route (roles.json) keeps half the window "
-        "and DSH's default tail, now as its own policy")
+        "the director's own route compacts at a quarter of the window and keeps a "
+        "summary-only checkpoint (DSH 0.4 ignores retainTokens without retainTail, "
+        "so quoteTokens 0 turns off its recent-messages quote); the worker route "
+        "(roles.json) keeps half the window and DSH's default tail/quote, now as "
+        "its own policy")
     assert config["thresholdRatio"] == 0.5, (
         "every other route (the aitelier/worker subagents) compacts at half the window")
     assert "retainTokens" not in config and "retainRatio" not in config, (
         "workers keep DSH's default verbatim tail (16%)")
+    assert "quoteTokens" not in config, (
+        "the quote opt-out belongs to the director's policy, not to the worker route")
 
 
 # ── The model identity the endpoint resolved ────────────────────────────────

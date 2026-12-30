@@ -540,7 +540,14 @@ def compaction_config(row, roles=None):
     # The same model the completion route uses for the director: the row's, or the
     # table's director route when the row names none (never a null model here).
     model = row["model"] or root["route"]
-    policies = [{"provider": row["provider"], "model": model, **director, "thresholdRatio": ratio}]
+    root_policy = {**director, "thresholdRatio": ratio}
+    if root_policy.get("retainTokens") == 0:
+        # DSH 0.4 ignores retainTokens unless retainTail is on; without it the
+        # checkpoint quotes recent dialogue and tool steps as text. A zero
+        # retain budget asks for a summary-only checkpoint, so turn the quote
+        # off on this route. Per-route only: workers keep DSH's default quote.
+        root_policy["quoteTokens"] = 0
+    policies = [{"provider": row["provider"], "model": model, **root_policy}]
     worker_target = (SUBAGENT_PROVIDER, table["worker"]["route"])
     if (row["provider"], model) != worker_target:
         policies.append({"provider": worker_target[0], "model": worker_target[1], **worker})
@@ -868,14 +875,15 @@ class DshDrivers:
         # count: a quarter is 250k on a 1M window and 50k on a 200k one.
         #
         # The values are roles.json's (compaction_config). The director's own route
-        # compacts near-clear (retainTokens 0 keeps only the last balanced step):
-        # its work survives compaction by design - the State snapshot is
-        # re-injected after every successful compaction - and the verbatim tail was
-        # most of what a compaction left behind (measured 2026-11-06: 245-316k left
-        # at a 500k trigger with the shipped 16% tail, ~50k after idle compaction,
-        # which retains nothing). Workers have no such snapshot: they keep the
-        # previous policy (half the window, DSH's default 16% verbatim tail), now
-        # written as their own policy rather than left to the default.
+        # compacts near-clear (retainTokens 0, plus quoteTokens 0 on DSH 0.4 where
+        # retainTokens is ignored without retainTail): its work survives compaction
+        # by design - the State snapshot is re-injected after every successful
+        # compaction - and the verbatim tail was most of what a compaction left
+        # behind (measured 2026-11-06: 245-316k left at a 500k trigger with the
+        # shipped 16% tail, ~50k after idle compaction, which retains nothing).
+        # Workers have no such snapshot: they keep the previous policy (half the
+        # window, DSH's default 16% verbatim tail/recent quote), now written as
+        # their own policy rather than left to the default.
         roles = load_roles()
         # dsh-base's tool-result-pruner runs first at pressure and trims old tool
         # outputs in place. Measured 2026-11-06 (wuxia-myth, 253k): a 21.5k trim

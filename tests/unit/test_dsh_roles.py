@@ -306,7 +306,7 @@ def test_profile_compaction_and_subagent_route_follow_the_table(runtime, tmp_pat
 def test_row_model_never_changes_compaction_and_never_duplicates_a_policy(monkeypatch):
     monkeypatch.delenv("AITELIER_DSH_COMPACT_RATIO", raising=False)
     table = load_roles()
-    expected_director = {"thresholdRatio": 0.25, "retainTokens": 0}
+    expected_director = {"thresholdRatio": 0.25, "retainTokens": 0, "quoteTokens": 0}
     for model in ("driver", "deepseek/deepseek-flash", "worker"):
         config = compaction_config({"provider": "aitelier", "model": model}, table)
         director = config["modelPolicies"][0]
@@ -316,7 +316,8 @@ def test_row_model_never_changes_compaction_and_never_duplicates_a_policy(monkey
         assert config["thresholdRatio"] == 0.5
     # The director's route IS the worker route: one policy, the director's (as before).
     assert compaction_config({"provider": "aitelier", "model": "worker"}, table)["modelPolicies"] == [
-        {"provider": "aitelier", "model": "worker", "thresholdRatio": 0.25, "retainTokens": 0}]
+        {"provider": "aitelier", "model": "worker", "thresholdRatio": 0.25, "retainTokens": 0,
+         "quoteTokens": 0}]
 
 
 def test_an_empty_row_model_gets_the_same_director_model_in_route_and_compaction(monkeypatch):

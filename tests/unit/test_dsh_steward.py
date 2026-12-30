@@ -94,7 +94,8 @@ def test_completion_route_and_compaction_follow_the_projects_role(monkeypatch):
     root = compaction_config(steward, table)["modelPolicies"][0]
     assert root == {"provider": "aitelier", "model": "steward-route", "thresholdRatio": 0.4, "retainTokens": 3}
     assert compaction_config(director, table)["modelPolicies"][0] == {
-        "provider": "aitelier", "model": table["director"]["route"], **table["director"]["compaction"]}
+        "provider": "aitelier", "model": table["director"]["route"], **table["director"]["compaction"],
+        "quoteTokens": 0}
 
 
 def test_a_steward_child_takes_the_child_route_and_a_director_child_the_worker_route():

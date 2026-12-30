@@ -9,7 +9,11 @@ export function apply(ctx) {
   const host = process.env.AITELIER_DSH_EXECUTION === 'host';
   let overflowed = false;
   class FixtureAdapter extends LlmAdapter {
-    async resolveModel(provider, model) { return { provider, id: model, name: model, context: { contextWindow: 16000 }, defaultMaxTokens: 1024 }; }
+    // DSH 0.4 budgets the summarization input and output in the model window.
+    // Leave room for the tool schemas and the persisted history a resumed boot
+    // summarizes, then report usage above the 80% threshold only on the
+    // padded-history step.
+    async resolveModel(provider, model) { return { provider, id: model, name: model, context: { contextWindow: 128000 }, defaultMaxTokens: 1024 }; }
     async *stream(options) {
       const text = JSON.stringify(options.messages);
       const last = JSON.stringify(options.messages.at(-1));
@@ -67,7 +71,7 @@ export function apply(ctx) {
       if (block.type === 'text') yield { type: 'text-delta', index: 0, text: block.text };
       else yield { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments };
       yield { type: 'block-end', index: 0, block };
-      yield { type: 'usage', usage: { inputTokens: 100, outputTokens: block.type === 'text' && block.text.length > 10000 ? 30000 : 20 } };
+      yield { type: 'usage', usage: { inputTokens: 100, outputTokens: block.type === 'text' && block.text.length > 10000 ? 110000 : 20 } };
       yield { type: 'finish', reason: { kind: block.type === 'text' ? 'stop' : 'tool-calls' } };
     }
   }

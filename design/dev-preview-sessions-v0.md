@@ -123,6 +123,15 @@ id; the worker verifies that the caller's authenticated owner/attempt identity
 matches the session record. No command takes a destination path, a command
 string, a shell snippet, or an arbitrary output directory from the caller.
 
+There is **no separate cancel command or remote cancel endpoint in V0**. A
+caller cancels a queued or running `look`/`play` by closing the request/its
+client connection or by sending `SIGINT` to the local CLI process. The worker
+observes client disconnect (or the local CLI's cancel indication) as the cancel
+request and applies the queue/own-process cancellation semantics in section 5:
+a queued request leaves no preview slot row and claims no render; a running
+action stops only its own session's process group, releases its slot with
+reason `cancelled/not rendered`, and returns no rendered result.
+
 ### Result envelope (schema `dev-preview-session/v0`)
 
 ```json
@@ -439,7 +448,10 @@ Preview has its own, separate, bounded pool:
   formal semantics). A queued request waits for a free slot, polls its own
   cancel condition and client disconnection, and returns a structured refusal
   (`preview slot wait timed out` / `preview queue full`) when its bound or queue
-  limit is reached. Cancel of a queued request creates no owner row; cancel of a
+  limit is reached. V0 has no separate cancel command: the cancel surface is the
+  caller closing the request/client connection or sending `SIGINT` to the local
+  CLI (section 3). The worker observes that disconnect/SIGINT as its cancel
+  condition. Cancel of a queued request creates no owner row; cancel of a
   running action sets that action's cancel marker, stops only the session's own
   process group, releases the slot with reason `cancelled/not rendered`, and
   never reports a rendered result.
@@ -670,6 +682,13 @@ Record per slot/session:
 * render backend, GL device, and GPU/VRAM visibility if the platform exposes
   it; otherwise record `not_observable` explicitly rather than inventing a
   number.
+
+GPU/VRAM profiling samples are taken only with the real render device exclusive
+to that preview slot: no other preview slot and no formal render is active
+during the measurement window. Record the exact observation window and
+conditions (slot, backend/device, whether any other slot or formal render was
+active). If exclusivity cannot be obtained, label the sample `contended` and do
+not use it to fix slot capacity or an SLA.
 
 Formal reliability under contention: pick one focused formal gate operation for
 the same small project (single compile/checkgd or one focused playtest

@@ -26,39 +26,54 @@ each of them.  A path git does not report (untracked, for example) is not proven
 and keeps the guards.
 
 The light rule (owner-approved risk-tiered development gate, 2026-12-31) is
-opt-in and never inferred from ordinary code.  Light mode requires two
-resolved, distinct base and tip commit revisions, the complete UNFILTERED
-base..tip name-status scope and full diff digest (exact SHA-256 of the diff
-text), and exact agreement with the declared changed paths: any omitted or
-extra path, or any added/deleted/renamed status (including an added test file
-or an affected-test listed outside the complete modified diff), is refused.
+opt-in and never inferred from ordinary code.  Light mode exclusively verifies
+Git object proofs in the repository: it resolves distinct base and tip commit
+shas, computes the complete UNFILTERED base..tip name-status scope (NUL-exact
+Git filenames, duplicates/ambiguous or non-canonical paths refused), full diff
+digest (exact SHA-256 of the diff text) and reads pre/post blobs with
+``git show``.  Caller-supplied source overrides (``old_sources``/
+``new_sources``) are ignored in light, and fabricated revisions or caller
+scope/digest/text that disagree with Git refuse; the plan only reports
+verified scope after those object reads succeed.  Declared paths must exactly
+match the complete diff: any omitted/extra path, any added/deleted/renamed
+status (including a new test file), or an affected-test outside the complete
+modified diff is refused.
 
 The caller must name one concrete low-risk class in ``LOW_RISK_CLASSES``:
-``provider-error-classification`` (only the named pure provider-error
-classification symbols in ``core/ai_router.py`` and ``core/llm_quota.py``;
-imports, retry/failover policy, routing, cooldowns, auth and ``AIGateway`` are
-outside), ``presentational-ui-text`` (only static presentational stylesheets
-``web/src/app.css`` and ``cli/tui/styles.tcss``) or
+``provider-error-classification`` (named pure provider-error classification
+functions and regex constants in ``core/ai_router.py`` and
+``core/llm_quota.py``; imports, retry/failover policy, routing, cooldowns, auth
+and ``AIGateway`` are outside), ``presentational-ui-text`` (only static
+presentational stylesheets ``web/src/app.css`` and ``cli/tui/styles.tcss``) or
 ``local-non-shared-state-edit`` (only the named local completion-display
-symbols in ``cli/completer.py``).  Python boundaries are enforced by AST symbol
-line coverage of both blobs plus forbidden added tokens; globs are
-path-component-safe and never cross ``/``.  Auxiliary paths are existing
-modified pytest files and a non-executable documentation allowlist
-(``docs/*.md``, ``design/*.md``, ``tests/README.md``, ``README.md``) -- never
-prompt templates, ``AGENTS.md`` or app configs.  Every changed path must be a
-modification (git status ``M``), the path count stays within
-``MAX_LIGHT_PATHS``, and the plan fails closed on any missing proof.
+function in ``cli/completer.py``).  Python changes must stay inside those
+symbols' line coverage AND the changed function's new AST must pass a strict
+side-effect-free subset: only local-name assignments, allowlisted pure
+builtins/helpers/constructors and pure string/regex/dict methods, plus
+list/set mutation only on locally constructed containers; imports, global/
+nonlocal, nested defs/classes/lambdas, attribute/subscript writes or deletes,
+unknown helper calls and unknown method calls (such as ``clear()`` or
+``reset_endpoint_cooldowns()``) refuse.  Allowed module constants must stay
+string literals or ``re.compile(string[, flags])``.  Globs are path-component
+safe and never cross ``/``.  Auxiliary paths are existing modified pytest
+files and a non-executable documentation allowlist (``docs/*.md``,
+``design/*.md``, ``tests/README.md``, ``README.md``) -- never prompt templates,
+``AGENTS.md`` or app configs.  Every changed path must be a modification (git
+status ``M``), the path count stays within ``MAX_LIGHT_PATHS``, and the plan
+fails closed on any missing proof.
 
-Same-diff evidence must bind both ``diff_id`` and ``reviewed_diff_id`` to
-``traceability.diff_identity``; name a positive ``failure_reproduction``
-(outcome ``reproduced_before_fix``) and ``smoke_verification`` (outcome
-``passed``) each referencing an existing non-empty retained file; list
-existing modified pytest ``affected_tests`` from the complete diff; give a
-meaningful ``author`` and a different meaningful ``reviewer`` with
-``review_verdict`` ``approved``; give ``rollback_plan`` status ``available``;
-and give ``full_regression_record`` status ``recorded``.  Emergency service
-recovery may set ``emergency_recovery``: it uses the same short gate and the
-same evidence bar, adds a post-recovery full regression requirement, and if
+Evidence must be distinct retained structured JSON records, each bound to the
+reviewed ``diff_id``/``traceability.diff_identity`` and carrying ``role``,
+``diff_id``, ``outcome`` and a retained ``reference``: ``failure_reproduction``
+(`reproduced_before_fix`), ``smoke_verification`` (`passed`), ``review``
+(`approved`, with meaningful distinct ``author``/``reviewer``),
+``rollback_plan`` (`available`) and ``full_regression_record`` (`recorded` or
+`deferred` with ``binding`` equal to the diff_id).  Reusing one file for two
+roles, non-JSON/README files and nonexistent references refuse; ``affected_tests``
+must list existing modified pytest files from the complete diff.  Optional
+mirror author/reviewer/verdict/reviewed-diff-id fields, when supplied, must
+agree with the review record.  Emergency service recovery uses the same short
+gate and evidence bar, adds a post-recovery full regression requirement, and if
 that regression is red the change is diagnosed or rolled back.
 
 High-risk changes -- State data writes, auth/security/permission, persistence
@@ -118,7 +133,6 @@ LOW_RISK_CLASSES: dict[str, dict] = {
                 "_REGAIN_ACCESS_RE",
                 "is_quota_exhausted",
                 "is_spend_limit_refusal",
-                "quota_reset_at",
             ),
         },
         "forbidden_added": (
@@ -176,7 +190,7 @@ LOW_RISK_CLASSES: dict[str, dict] = {
     "local-non-shared-state-edit": {
         "kind": "python-symbols",
         "files": {
-            "cli/completer.py": ("_get_bottom_toolbar", "ContextAwareCompleter"),
+            "cli/completer.py": ("_get_bottom_toolbar",),
         },
         "forbidden_added": (
             "import ",
@@ -295,15 +309,94 @@ HIGH_RISK_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 LIGHT_EVIDENCE_KEYS = (
     "diff_id",
-    "reviewed_diff_id",
     "failure_reproduction",
     "affected_tests",
-    "author",
-    "reviewer",
-    "review_verdict",
+    "review",
     "smoke_verification",
     "rollback_plan",
     "full_regression_record",
+)
+
+LIGHT_RECORD_ROLES: dict[str, tuple[str, ...]] = {
+    "failure_reproduction": ("reproduced_before_fix",),
+    "smoke_verification": ("passed",),
+    "review": ("approved",),
+    "rollback_plan": ("available",),
+    "full_regression_record": ("recorded", "deferred"),
+}
+
+# Strict side-effect-free Python subset for light code functions.
+PURE_CALL_NAMES = frozenset(
+    {
+        "str",
+        "int",
+        "float",
+        "bool",
+        "len",
+        "isinstance",
+        "getattr",
+        "hasattr",
+        "any",
+        "all",
+        "min",
+        "max",
+        "sorted",
+        "set",
+        "list",
+        "tuple",
+        "dict",
+        "id",
+        "range",
+        "enumerate",
+        "zip",
+        "repr",
+        "format",
+        "EmptyProviderResponse",
+        "ProviderRefusal",
+        "HTML",
+        "is_spend_limit_refusal",
+        "is_quota_exhausted",
+        "_is_spent_credit",
+        "_is_retired_model",
+    }
+)
+PURE_METHOD_NAMES = frozenset(
+    {
+        "strip",
+        "lstrip",
+        "rstrip",
+        "lower",
+        "upper",
+        "casefold",
+        "startswith",
+        "endswith",
+        "replace",
+        "split",
+        "rsplit",
+        "join",
+        "find",
+        "rfind",
+        "count",
+        "index",
+        "format",
+        "get",
+        "items",
+        "keys",
+        "values",
+        "copy",
+        "groups",
+        "group",
+        "groupdict",
+        "search",
+        "match",
+        "fullmatch",
+        "sub",
+    }
+)
+LOCAL_CONTAINER_METHODS = frozenset({"append", "add", "extend", "discard"})
+PURE_CONTAINER_CONSTRUCTORS = frozenset({"list", "set", "dict", "tuple"})
+REGEX_FLAG_NAMES = frozenset(
+    {"IGNORECASE", "I", "MULTILINE", "M", "DOTALL", "S", "VERBOSE", "X", "ASCII", "A"}
 )
 
 NEGATIVE_OR_PLACEHOLDER_VALUES = frozenset(
@@ -338,6 +431,29 @@ def normalise(path: str) -> Optional[str]:
     if not candidate or parsed.is_absolute() or ".." in parsed.parts:
         return None
     return parsed.as_posix()
+
+
+def strict_path(path: str) -> Optional[str]:
+    """Exact canonical repo-relative Git path; never strip or collide.
+
+    Rejects leading/trailing whitespace, control characters, quotes and
+    backslashes, absolute/unsafe forms and any raw form that differs from its
+    canonical POSIX spelling.
+    """
+    if not isinstance(path, str) or not path:
+        return None
+    if path != path.strip():
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return None
+    if any(ch in path for ch in ('"', "'", "\\")):
+        return None
+    parsed = PurePosixPath(path)
+    if parsed.is_absolute() or ".." in parsed.parts or "." in parsed.parts:
+        return None
+    if parsed.as_posix() != path:
+        return None
+    return path
 
 
 def strip_docstrings(tree: ast.AST) -> ast.AST:
@@ -486,12 +602,13 @@ def changed_status_from_git(
     status: dict[str, str] = {}
     for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
         parts = line.split("\t")
-        if len(parts) < 2:
-            continue
+        if len(parts) != 2:
+            return None
         code = parts[0].strip()
-        path = normalise(parts[-1])
-        if code and path:
-            status[path] = code
+        path = strict_path(parts[1])
+        if not code or path is None or path in status:
+            return None
+        status[path] = code
     return status
 
 
@@ -613,7 +730,9 @@ def parse_unified_diff(diff_text: str) -> dict[str, dict]:
             payload = raw[len("diff --git ") :]
             path: Optional[str] = None
             if " b/" in payload:
-                path = normalise(payload.split(" b/", 1)[1])
+                candidate = payload.split(" b/", 1)[1]
+                if strict_path(candidate) is not None:
+                    path = candidate
             if path is None:
                 path = f"__unparsed__:{payload}"
             current = path
@@ -665,36 +784,202 @@ def parse_unified_diff(diff_text: str) -> dict[str, dict]:
     return changes
 
 
-def _symbol_line_coverage(source: str, allowed_names: Iterable[str]) -> set[int]:
-    """Line numbers of module-level named symbols (functions/assignments)."""
+def _allowed_symbol_nodes(
+    tree: ast.Module, allowed_names: Iterable[str]
+) -> dict[str, list[ast.AST]]:
     names = set(allowed_names)
-    tree = ast.parse(source)
-    covered: set[int] = set()
+    found: dict[str, list[ast.AST]] = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if node.name not in names or node.end_lineno is None:
-                continue
-            start = min(
-                [node.lineno] + [item.lineno for item in node.decorator_list]
-            )
-            covered.update(range(start, node.end_lineno + 1))
+            if node.name in names:
+                found.setdefault(node.name, []).append(node)
         elif isinstance(node, ast.Assign):
             targets = [
-                target.id
-                for target in node.targets
-                if isinstance(target, ast.Name)
+                target.id for target in node.targets if isinstance(target, ast.Name)
             ]
-            if any(name in names for name in targets) and node.end_lineno:
-                covered.update(range(node.lineno, node.end_lineno + 1))
+            for name in targets:
+                if name in names:
+                    found.setdefault(name, []).append(node)
         elif isinstance(node, ast.AnnAssign):
             target = node.target
-            if (
-                isinstance(target, ast.Name)
-                and target.id in names
-                and node.end_lineno
-            ):
-                covered.update(range(node.lineno, node.end_lineno + 1))
-    return covered
+            if isinstance(target, ast.Name) and target.id in names:
+                found.setdefault(target.id, []).append(node)
+    return found
+
+
+def _node_line_span(node: ast.AST) -> tuple[int, int]:
+    start = getattr(node, "lineno", 1)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        decorators = getattr(node, "decorator_list", [])
+        if decorators:
+            start = min([start] + [item.lineno for item in decorators])
+    end = getattr(node, "end_lineno", start) or start
+    return start, end
+
+
+def _pure_function_problems(node: ast.AST) -> list[str]:
+    """Strict side-effect-free AST subset for a light-editable function."""
+    problems: list[str] = []
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return ["allowed Python symbol is not a function"]
+    if getattr(node, "decorator_list", []):
+        problems.append("decorators are not part of the pure light subset")
+    args = node.args
+    params = {
+        arg.arg
+        for arg in (
+            list(args.posonlyargs)
+            + list(args.args)
+            + list(args.kwonlyargs)
+            + ([args.vararg] if args.vararg else [])
+            + ([args.kwarg] if args.kwarg else [])
+        )
+    }
+
+    def is_local_container_value(value: ast.AST) -> bool:
+        if isinstance(value, (ast.List, ast.Set, ast.Dict)):
+            return True
+        return (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id in PURE_CONTAINER_CONSTRUCTORS
+        )
+
+    assignments_by_name: dict[str, list[ast.AST]] = {}
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Assign) and len(sub.targets) == 1:
+            target = sub.targets[0]
+            if isinstance(target, ast.Name):
+                assignments_by_name.setdefault(target.id, []).append(sub.value)
+    local_containers = {
+        name
+        for name, values in assignments_by_name.items()
+        if name not in params
+        and values
+        and all(is_local_container_value(value) for value in values)
+    }
+    if any(name in PURE_CALL_NAMES for name in params):
+        problems.append(
+            "function parameter shadows an allowlisted pure call name"
+        )
+
+    forbidden_types = (
+        ast.Import,
+        ast.ImportFrom,
+        ast.Global,
+        ast.Nonlocal,
+        ast.ClassDef,
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.Lambda,
+        ast.Await,
+        ast.AsyncFor,
+        ast.AsyncWith,
+        ast.With,
+        ast.Yield,
+        ast.YieldFrom,
+        ast.Delete,
+        ast.NamedExpr,
+        ast.AugAssign,
+    )
+    for sub in ast.walk(node):
+        if sub is node:
+            continue
+        if isinstance(sub, forbidden_types):
+            problems.append(
+                f"disallowed AST construct {type(sub).__name__} in light function"
+            )
+            break
+        if isinstance(sub, ast.Assign):
+            if len(sub.targets) != 1 or not isinstance(sub.targets[0], ast.Name):
+                problems.append(
+                    "only local variable assignments are allowed (no attribute/"
+                    "subscript/global/tuple writes)"
+                )
+                break
+            if sub.targets[0].id in PURE_CALL_NAMES:
+                problems.append(
+                    "local assignment cannot shadow an allowlisted pure call name"
+                )
+                break
+        if isinstance(sub, ast.AnnAssign):
+            if not isinstance(sub.target, ast.Name):
+                problems.append("annotated assignment target must be a local name")
+                break
+        if isinstance(sub, (ast.Attribute, ast.Subscript)):
+            if isinstance(sub.ctx, (ast.Store, ast.Del)):
+                problems.append(
+                    "attribute/subscript assignment or deletion is not allowed"
+                )
+                break
+        if isinstance(sub, ast.Call):
+            func = sub.func
+            if isinstance(func, ast.Name):
+                if func.id not in PURE_CALL_NAMES:
+                    problems.append(f"call to non-pure helper {func.id!r} refused")
+                    break
+            elif isinstance(func, ast.Attribute):
+                if func.attr in PURE_METHOD_NAMES:
+                    continue
+                if (
+                    func.attr in LOCAL_CONTAINER_METHODS
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in local_containers
+                ):
+                    continue
+                problems.append(
+                    f"call to non-pure method/attribute {func.attr!r} refused"
+                )
+                break
+            else:
+                problems.append("dynamic/indirect call target refused")
+                break
+    return problems
+
+
+def _is_regex_flag_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        return not isinstance(node.value, bool)
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "re"
+        and node.attr in REGEX_FLAG_NAMES
+    ):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _is_regex_flag_expr(node.left) and _is_regex_flag_expr(node.right)
+    return False
+
+
+def _regex_constant_problems(node: ast.AST) -> list[str]:
+    problems: list[str] = []
+    if not isinstance(node, ast.Assign):
+        return ["allowed module constant must be a plain assignment"]
+    if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+        return ["allowed module constant must assign one local name"]
+    value = node.value
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return []
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and isinstance(value.func.value, ast.Name)
+        and value.func.value.id == "re"
+        and value.func.attr == "compile"
+    ):
+        if not value.args or not (
+            isinstance(value.args[0], ast.Constant)
+            and isinstance(value.args[0].value, str)
+        ):
+            problems.append("re.compile first argument must be a string literal")
+        for extra in list(value.args[1:]) + [kw.value for kw in value.keywords]:
+            if not _is_regex_flag_expr(extra):
+                problems.append("re.compile flags must be literal flag expressions")
+        return problems
+    return [
+        "allowed module constant must be a string or re.compile(string[, flags])"
+    ]
 
 
 def validate_light_behavior(
@@ -719,26 +1004,38 @@ def validate_light_behavior(
     if not added and not removed:
         problems.append(f"{path}: diff has no changed lines")
         return problems
-    added_text = "\n".join(text for _, text in added).lower()
-    for token in spec.get("forbidden_added", ()):  # type: ignore[union-attr]
-        if token.lower() in added_text:
-            problems.append(
-                f"{path}: added line carries disallowed token {token!r}"
-            )
+    if spec.get("kind") == "static-text":
+        added_text = "\n".join(text for _, text in added).lower()
+        for token in spec.get("forbidden_added", ()):  # type: ignore[union-attr]
+            if token.lower() in added_text:
+                problems.append(
+                    f"{path}: added line carries disallowed token {token!r}"
+                )
+        return problems
     if spec.get("kind") != "python-symbols":
-        return problems
+        return [f"{path}: unknown light class kind"]
     if old_source is None or new_source is None:
-        problems.append(
-            f"{path}: pre/post blobs are missing; low-risk boundary unproven"
-        )
-        return problems
-    allowed_names = spec["files"][path]  # type: ignore[index]
+        return [
+            f"{path}: verified pre/post commit blobs are missing; boundary unproven"
+        ]
+    allowed_names = list(spec["files"][path])  # type: ignore[index]
     try:
-        old_covered = _symbol_line_coverage(old_source, allowed_names)
-        new_covered = _symbol_line_coverage(new_source, allowed_names)
+        old_tree = ast.parse(old_source)
+        new_tree = ast.parse(new_source)
     except (SyntaxError, ValueError) as exc:
-        problems.append(f"{path}: unparsable Python blob ({exc.__class__.__name__})")
-        return problems
+        return [f"{path}: unparsable Python blob ({exc.__class__.__name__})"]
+    old_nodes = _allowed_symbol_nodes(old_tree, allowed_names)
+    new_nodes = _allowed_symbol_nodes(new_tree, allowed_names)
+    old_covered: set[int] = set()
+    new_covered: set[int] = set()
+    for node_list in old_nodes.values():
+        for node in node_list:
+            start, end = _node_line_span(node)
+            old_covered.update(range(start, end + 1))
+    for node_list in new_nodes.values():
+        for node in node_list:
+            start, end = _node_line_span(node)
+            new_covered.update(range(start, end + 1))
     for lineno, _ in removed:
         if lineno not in old_covered:
             problems.append(
@@ -751,6 +1048,38 @@ def validate_light_behavior(
                 f"{path}: added line {lineno} is outside the allowed symbols"
             )
             break
+    if problems:
+        return problems
+    touched: set[str] = set()
+    for name, node_list in old_nodes.items():
+        for node in node_list:
+            start, end = _node_line_span(node)
+            if any(start <= line <= end for line, _ in removed):
+                touched.add(name)
+    for name, node_list in new_nodes.items():
+        for node in node_list:
+            start, end = _node_line_span(node)
+            if any(start <= line <= end for line, _ in added):
+                touched.add(name)
+    if not touched:
+        problems.append(f"{path}: no allowed symbol was changed")
+        return problems
+    for name in sorted(touched):
+        nodes = new_nodes.get(name)
+        if not nodes or len(nodes) != 1:
+            problems.append(
+                f"{path}: allowed symbol {name} must still exist exactly once"
+            )
+            continue
+        node = nodes[0]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for problem in _pure_function_problems(node):
+                problems.append(f"{path}.{name}: {problem}")
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            for problem in _regex_constant_problems(node):
+                problems.append(f"{path}.{name}: {problem}")
+        else:
+            problems.append(f"{path}.{name}: unsupported allowed symbol kind")
     return problems
 
 
@@ -769,42 +1098,29 @@ def _is_commit_id(value: object) -> bool:
     )
 
 
-def _is_sha256(value: object) -> bool:
-    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-fA-F]{64}", value))
-
-
-def _reference_file_exists(reference: object, root: Path) -> bool:
+def _resolve_existing_file(reference: object, root: Path) -> Optional[Path]:
     if not _is_meaningful_text(reference):
-        return False
+        return None
     text = str(reference).strip()
+    if any(ord(ch) < 0x20 for ch in text):
+        return None
     candidate = Path(text)
     if not candidate.is_absolute():
-        path = normalise(text)
+        path = strict_path(text)
         if path is None:
-            return False
+            return None
         candidate = root / path
     try:
-        return candidate.is_file() and candidate.stat().st_size > 0
+        resolved = candidate.resolve()
+        if not resolved.is_file() or resolved.stat().st_size == 0:
+            return None
+        return resolved
     except OSError:
-        return False
+        return None
 
 
-def _file_exists_at_tip(
-    path: str,
-    *,
-    tip: str,
-    root: Path,
-    new_sources: Optional[Mapping[str, Optional[str]]],
-) -> bool:
-    if new_sources is not None and path in new_sources:
-        return new_sources[path] is not None
-    source = git_source(path, tip, root)
-    if source is not None:
-        return True
-    try:
-        return (root / path).is_file()
-    except OSError:
-        return False
+def _file_exists_at_tip(path: str, *, tip: str, root: Path) -> bool:
+    return git_source(path, tip, root) is not None
 
 
 def validate_light_evidence(
@@ -814,9 +1130,8 @@ def validate_light_evidence(
     changed_status: Mapping[str, str],
     tip: str,
     root: Path,
-    new_sources: Optional[Mapping[str, Optional[str]]] = None,
 ) -> tuple[dict, list[str], list[str]]:
-    """Validate verifiable, same-diff evidence and independent review."""
+    """Validate bound structured records and independent review verdicts."""
     problems: list[str] = []
     missing: list[str] = []
     normalised: dict = {}
@@ -829,31 +1144,14 @@ def validate_light_evidence(
             missing.append(key)
         problems.append(message)
 
-    for key in ("diff_id", "reviewed_diff_id"):
-        value = evidence.get(key)
-        if not _is_meaningful_text(value):
-            fail(key, f"{key} is missing")
-        elif str(value).strip() != expected_diff_id:
-            fail(key, f"{key} does not match this diff's traceability.diff_identity")
-        normalised[key] = str(value).strip() if _is_meaningful_text(value) else ""
-
-    for key in ("author", "reviewer"):
-        value = evidence.get(key)
-        if not _is_meaningful_text(value):
-            fail(key, f"{key} is missing or not a real identity")
-        normalised[key] = str(value).strip() if _is_meaningful_text(value) else ""
-
-    verdict = evidence.get("review_verdict")
-    if not isinstance(verdict, str) or verdict.strip().casefold() != "approved":
-        fail("review_verdict", "review_verdict must be 'approved'")
-        normalised["review_verdict"] = ""
-    else:
-        normalised["review_verdict"] = "approved"
-
-    author = normalised.get("author", "")
-    reviewer = normalised.get("reviewer", "")
-    if author and reviewer and author.casefold() == reviewer.casefold():
-        fail("independent_review", "reviewer must be independent of the author")
+    diff_value = evidence.get("diff_id")
+    if not _is_meaningful_text(diff_value):
+        fail("diff_id", "diff_id is missing")
+    elif str(diff_value).strip() != expected_diff_id:
+        fail("diff_id", "diff_id does not match traceability.diff_identity")
+    normalised["diff_id"] = (
+        str(diff_value).strip() if _is_meaningful_text(diff_value) else ""
+    )
 
     affected = evidence.get("affected_tests")
     tests: list[str] = []
@@ -861,11 +1159,11 @@ def validate_light_evidence(
         fail("affected_tests", "affected_tests must be a non-empty list of pytest paths")
     else:
         for raw in affected:
-            path = normalise(str(raw))
+            path = strict_path(str(raw))
             if path is None or not is_pytest_file(path):
                 fail(
                     "affected_tests",
-                    f"affected test {raw!r} is not a pytest path under tests/",
+                    f"affected test {raw!r} is not an exact pytest path under tests/",
                 )
                 continue
             if changed_status.get(path) != "M":
@@ -875,60 +1173,113 @@ def validate_light_evidence(
                     "in the complete base..tip diff",
                 )
                 continue
-            if not _file_exists_at_tip(
-                path, tip=tip, root=root, new_sources=new_sources
-            ):
+            if not _file_exists_at_tip(path, tip=tip, root=root):
                 fail("affected_tests", f"affected test {path} does not exist at tip")
                 continue
             tests.append(path)
     normalised["affected_tests"] = sorted(set(tests))
 
-    def validate_nested(
-        key: str,
-        field: str,
-        expected: str,
-        *,
-        need_existing_file: bool = False,
-    ) -> None:
-        value = evidence.get(key)
+    used_record_paths: dict[Path, str] = {}
+    review_record: Optional[dict] = None
+    for role, allowed_outcomes in LIGHT_RECORD_ROLES.items():
+        value = evidence.get(role)
         if not isinstance(value, Mapping):
-            fail(key, f"{key} must be a mapping with {field!r} and 'reference'")
-            normalised[key] = {}
-            return
-        token = value.get(field)
+            fail(role, f"{role} must reference a structured JSON record")
+            normalised[role] = {}
+            continue
+        outcome = value.get("outcome", value.get("status"))
+        if not isinstance(outcome, str) or outcome.strip().casefold() not in allowed_outcomes:
+            fail(role, f"{role}.outcome must be one of {allowed_outcomes}")
+            normalised[role] = {}
+            continue
+        outcome = outcome.strip().casefold()
         reference = value.get("reference")
-        ok = True
-        if not isinstance(token, str) or token.strip().casefold() != expected:
-            fail(key, f"{key}.{field} must be {expected!r}")
-            ok = False
-        if need_existing_file:
-            if not _reference_file_exists(reference, root):
-                fail(
-                    key,
-                    f"{key}.reference must name an existing non-empty retained file",
-                )
-                ok = False
-        elif not _is_meaningful_text(reference):
-            fail(key, f"{key}.reference is missing or a negative placeholder")
-            ok = False
-        normalised[key] = (
-            {field: expected, "reference": str(reference).strip()} if ok else {}
-        )
+        resolved = _resolve_existing_file(reference, root)
+        if resolved is None:
+            fail(
+                role,
+                f"{role}.reference must name an existing non-empty retained JSON record",
+            )
+            normalised[role] = {}
+            continue
+        if resolved in used_record_paths:
+            fail(
+                role,
+                f"{role} record file is reused from role "
+                f"{used_record_paths[resolved]!r}; distinct records are required",
+            )
+            normalised[role] = {}
+            continue
+        used_record_paths[resolved] = role
+        try:
+            record = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            fail(role, f"{role}.reference is not a readable JSON record")
+            normalised[role] = {}
+            continue
+        if not isinstance(record, dict):
+            fail(role, f"{role} record must be a JSON object")
+            normalised[role] = {}
+            continue
+        if record.get("role") != role:
+            fail(role, f"{role} record role does not match {role!r}")
+        if record.get("diff_id") != expected_diff_id:
+            fail(role, f"{role} record is not bound to this reviewed diff_id")
+        record_outcome = record.get("outcome")
+        if (
+            not isinstance(record_outcome, str)
+            or record_outcome.strip().casefold() not in allowed_outcomes
+        ):
+            fail(role, f"{role} record outcome must be one of {allowed_outcomes}")
+        elif record_outcome.strip().casefold() != outcome:
+            fail(role, f"{role} record outcome does not match evidence outcome")
+        if not _is_meaningful_text(record.get("reference")):
+            fail(role, f"{role} record lacks a retained reference")
+        if role == "review":
+            author = record.get("author")
+            reviewer = record.get("reviewer")
+            if not _is_meaningful_text(author) or not _is_meaningful_text(reviewer):
+                fail(role, "review record needs meaningful author and reviewer")
+            elif str(author).strip().casefold() == str(reviewer).strip().casefold():
+                fail(role, "review record reviewer must be independent of author")
+            if isinstance(record, dict):
+                review_record = record
+        if role == "full_regression_record" and outcome == "deferred":
+            if record.get("binding") != expected_diff_id:
+                fail(role, "deferred full-regression record must bind diff_id")
+        normalised[role] = {
+            "reference": str(reference).strip(),
+            "outcome": outcome,
+        }
 
-    validate_nested(
-        "failure_reproduction",
-        "outcome",
-        "reproduced_before_fix",
-        need_existing_file=True,
-    )
-    validate_nested(
-        "smoke_verification",
-        "outcome",
-        "passed",
-        need_existing_file=True,
-    )
-    validate_nested("rollback_plan", "status", "available")
-    validate_nested("full_regression_record", "status", "recorded")
+    # Optional legacy/mirror review fields, when supplied, must agree.
+    top_author = evidence.get("author")
+    top_reviewer = evidence.get("reviewer")
+    top_verdict = evidence.get("review_verdict")
+    top_reviewed = evidence.get("reviewed_diff_id")
+    if review_record is not None:
+        rec_author = str(review_record.get("author", "")).strip()
+        rec_reviewer = str(review_record.get("reviewer", "")).strip()
+        if top_author is not None and (
+            not _is_meaningful_text(top_author)
+            or str(top_author).strip() != rec_author
+        ):
+            fail("review", "supplied author does not match review record")
+        if top_reviewer is not None and (
+            not _is_meaningful_text(top_reviewer)
+            or str(top_reviewer).strip() != rec_reviewer
+        ):
+            fail("review", "supplied reviewer does not match review record")
+        if top_verdict is not None and (
+            not isinstance(top_verdict, str)
+            or top_verdict.strip().casefold() != "approved"
+        ):
+            fail("review", "supplied review_verdict must be approved")
+    elif top_author is not None or top_reviewer is not None or top_verdict is not None:
+        fail("review", "review fields require a bound structured review record")
+    if top_reviewed is not None and str(top_reviewed).strip() != expected_diff_id:
+        fail("review", "reviewed_diff_id does not match traceability.diff_identity")
+
     return normalised, problems, missing
 
 
@@ -965,7 +1316,8 @@ def build_plan(
     their existing jobs and refusal shapes; ``light`` is the opt-in narrow
     low-risk path described in the module docstring.
     """
-    paths = [normalise(p) or p for p in changed_paths]
+    raw_paths = list(changed_paths)
+    paths = [normalise(p) or p for p in raw_paths]
     effective_tip = tip or "HEAD"
     identity = diff_identity(
         paths,
@@ -980,11 +1332,12 @@ def build_plan(
         "tip": effective_tip,
         "changed_paths": paths,
         "diff_identity": identity,
-        "diff_digest": diff_digest,
         "risk_class": risk_class,
         "risk_tier": None,
         "classification_reasons": [],
     }
+    if diff_digest is not None:
+        traceability["diff_digest"] = diff_digest
     plan: dict = {
         "mode": mode,
         "changed_paths": paths,
@@ -1057,6 +1410,7 @@ def build_plan(
             plan,
             traceability,
             paths,
+            raw_paths=raw_paths,
             root=root,
             base=base,
             tip=effective_tip,
@@ -1123,6 +1477,7 @@ def _build_light_plan(
     traceability: dict,
     paths: list[str],
     *,
+    raw_paths: list[object],
     root: Optional[Path],
     base: str,
     tip: str,
@@ -1138,7 +1493,7 @@ def _build_light_plan(
 ) -> dict:
     """Apply the conservative risk-tiered light rule; refuse to full by default."""
     tree = Path(root) if root is not None else REPO_ROOT
-    if not paths:
+    if not raw_paths:
         return _refuse_light(
             plan,
             traceability,
@@ -1149,19 +1504,33 @@ def _build_light_plan(
             risk_tier="full",
         )
 
-    unsafe = [path for path in paths if normalise(path) is None]
-    if unsafe:
+    strict_paths: list[str] = []
+    for raw in raw_paths:
+        if not isinstance(raw, str) or strict_path(raw) is None:
+            return _refuse_light(
+                plan,
+                traceability,
+                reason=(
+                    f"{raw!r} is not an exact canonical repo-relative Git path "
+                    "(whitespace/odd forms/unsafe shapes are refused). "
+                    "Prescribed mode: full."
+                ),
+                risk_tier="full",
+                offending_path=raw if isinstance(raw, str) else repr(raw),
+            )
+        strict_paths.append(raw)
+    if len(strict_paths) != len(set(strict_paths)):
         return _refuse_light(
             plan,
             traceability,
             reason=(
-                f"{unsafe[0]!r} is not a safe repo-relative path; light scope is "
-                "unknown. Prescribed mode: full."
+                "duplicate declared changed paths are ambiguous; Prescribed "
+                "mode: full."
             ),
             risk_tier="full",
-            offending_path=unsafe[0],
-            offending_paths=unsafe,
         )
+    paths = strict_paths
+    traceability["changed_paths"] = paths
 
     high = classify_high_risk(paths)
     if high:
@@ -1217,64 +1586,115 @@ def _build_light_plan(
             risk_tier="full",
         )
 
-    if not (
-        _is_commit_id(base) and _is_commit_id(tip) and base.casefold() != tip.casefold()
+    verified_base = resolve_commit(base, tree)
+    verified_tip = resolve_commit(tip, tree)
+    if (
+        not verified_base
+        or not verified_tip
+        or verified_base == verified_tip
     ):
         return _refuse_light(
             plan,
             traceability,
             reason=(
                 "light mode requires two distinct verified base and tip commit "
-                "revisions; non-commit refs, equal revisions and unresolved tips "
-                "are refused. Prescribed mode: full."
+                "object proofs in the repository; fabricated, non-commit, equal "
+                "or unresolved revisions are refused. Prescribed mode: full."
             ),
             risk_tier="full",
         )
-
-    if changed_status is None or not isinstance(changed_status, Mapping):
+    scope = git_light_scope(verified_base, verified_tip, tree)
+    if scope is None:
         return _refuse_light(
             plan,
             traceability,
             reason=(
-                "changed paths have no complete base..tip status proof; light "
-                "mode refuses unproven scope. Prescribed mode: full."
+                "light mode requires the complete unfiltered base..tip git object "
+                "proof (ancestry, name-status scope and full diff digest); the "
+                "verified repository query failed. Prescribed mode: full."
             ),
             risk_tier="full",
+            missing_evidence=["diff_digest"],
         )
-    status: dict[str, str] = {}
-    for raw, code in changed_status.items():
-        path = normalise(str(raw))
-        if path is None or not isinstance(code, str) or not code:
+
+    scope_base = scope["base"]
+    scope_tip = scope["tip"]
+    scope_status = scope["changed_status"]
+    scope_digest = scope["diff_digest"]
+    scope_diff_text = scope["diff_text"]
+    verified_identity = diff_identity(
+        paths,
+        base=scope_base,
+        tip=scope_tip,
+        changed_status=scope_status,
+        diff_digest=scope_digest,
+    )
+    traceability.update(
+        base=scope_base,
+        tip=scope_tip,
+        diff_digest=scope_digest,
+        diff_identity=verified_identity,
+    )
+
+    if changed_status is not None and isinstance(changed_status, Mapping):
+        supplied_status: dict[str, str] = {}
+        for raw, code in changed_status.items():
+            path = strict_path(str(raw))
+            if path is None or not isinstance(code, str) or not code:
+                return _refuse_light(
+                    plan,
+                    traceability,
+                    reason=(
+                        f"caller-supplied status entry {raw!r} is not an exact "
+                        "verified diff entry. Prescribed mode: full."
+                    ),
+                    risk_tier="full",
+                )
+            supplied_status[path] = code
+        if supplied_status != scope_status:
             return _refuse_light(
                 plan,
                 traceability,
                 reason=(
-                    f"complete diff status entry {raw!r} is unsafe or malformed; "
-                    "Prescribed mode: full."
+                    "caller-supplied changed_status does not match the verified "
+                    "complete base..tip Git scope. Prescribed mode: full."
                 ),
                 risk_tier="full",
             )
-        status[path] = code
-
-    if (
-        not isinstance(diff_text, str)
-        or not _is_sha256(diff_digest)
-        or diff_digest.casefold() != diff_digest_of(diff_text)
-    ):
+    elif changed_status is not None:
         return _refuse_light(
             plan,
             traceability,
             reason=(
-                "light mode requires the complete base..tip diff digest and its "
-                "exact content proof; a missing or mismatched digest is refused. "
-                "Prescribed mode: full."
+                "caller-supplied changed_status is malformed. Prescribed mode: full."
+            ),
+            risk_tier="full",
+        )
+    if diff_digest is not None and diff_digest != scope_digest:
+        return _refuse_light(
+            plan,
+            traceability,
+            reason=(
+                "caller-supplied diff digest does not match the verified complete "
+                "base..tip diff. Prescribed mode: full."
+            ),
+            risk_tier="full",
+            missing_evidence=["diff_digest"],
+        )
+    if diff_text is not None and diff_text != scope_diff_text:
+        return _refuse_light(
+            plan,
+            traceability,
+            reason=(
+                "caller-supplied diff text does not match the verified complete "
+                "base..tip diff. Prescribed mode: full."
             ),
             risk_tier="full",
             missing_evidence=["diff_digest"],
         )
 
     declared = set(paths)
-    complete = set(status)
+    complete = set(scope_status)
     omitted = sorted(complete - declared)
     if omitted:
         return _refuse_light(
@@ -1304,7 +1724,7 @@ def _build_light_plan(
         )
 
     for path in sorted(declared):
-        code = status[path]
+        code = scope_status[path]
         if code != "M":
             return _refuse_light(
                 plan,
@@ -1320,7 +1740,7 @@ def _build_light_plan(
                 offending_paths=[path],
             )
 
-    parsed_diff = parse_unified_diff(diff_text)
+    parsed_diff = parse_unified_diff(scope_diff_text)
     diff_paths = set(parsed_diff)
     omitted_diff = sorted(diff_paths - declared)
     if omitted_diff:
@@ -1358,9 +1778,7 @@ def _build_light_plan(
 
     spec = LOW_RISK_CLASSES[risk_class]
     class_files = spec["files"]
-    reasons: list[str] = [
-        f"declared low-risk class {risk_class}: {spec['what']}"
-    ]
+    reasons: list[str] = [f"declared low-risk class {risk_class}: {spec['what']}"]
     in_class: list[str] = []
     out_of_class: list[str] = []
     for path in sorted(declared):
@@ -1380,7 +1798,6 @@ def _build_light_plan(
             )
         else:
             out_of_class.append(path)
-
     if out_of_class:
         return _refuse_light(
             plan,
@@ -1407,14 +1824,10 @@ def _build_light_plan(
 
     behavior_problems: list[str] = []
     for path in in_class:
-        if old_sources is not None and path in old_sources:
-            old_source = old_sources[path]
-        else:
-            old_source = git_source(path, base, tree)
-        if new_sources is not None and path in new_sources:
-            new_source = new_sources[path]
-        else:
-            new_source = git_source(path, tip, tree)
+        # Light mode exclusively reads verified commit blobs; caller-supplied
+        # old_sources/new_sources overrides are ignored.
+        old_source = git_source(path, scope_base, tree)
+        new_source = git_source(path, scope_tip, tree)
         behavior_problems.extend(
             validate_light_behavior(
                 path,
@@ -1429,7 +1842,7 @@ def _build_light_plan(
             plan,
             traceability,
             reason=(
-                "light mode cannot prove the bounded low-risk behavior: "
+                "light mode cannot prove the bounded side-effect-free behavior: "
                 + "; ".join(behavior_problems)
                 + ". Prescribed mode: full."
             ),
@@ -1439,22 +1852,22 @@ def _build_light_plan(
 
     normalised_evidence, problems, missing = validate_light_evidence(
         evidence,
-        expected_diff_id=identity,
-        changed_status=status,
-        tip=tip,
+        expected_diff_id=verified_identity,
+        changed_status=scope_status,
+        tip=scope_tip,
         root=tree,
-        new_sources=new_sources,
     )
     if problems:
         return _refuse_light(
             plan,
             traceability,
             reason=(
-                "light mode requires complete same-diff evidence, a positive "
-                "reproduced failure record, successful short smoke/health "
-                "verification, an available rollback, a recorded full-regression "
-                "obligation and an independent non-author approval bound to this "
-                "diff: " + "; ".join(problems) + ". Prescribed mode: full."
+                "light mode requires distinct retained JSON records bound to this "
+                "diff_id for failure reproduction, smoke pass, approved review, "
+                "available rollback and recorded/deferred full regression, plus "
+                "affected modified pytest files: "
+                + "; ".join(problems)
+                + ". Prescribed mode: full."
             ),
             risk_tier="light",
             missing_evidence=missing,
@@ -1473,11 +1886,14 @@ def _build_light_plan(
     plan["evidence"] = normalised_evidence
     plan["merge_verification"] = {
         "short_smoke": normalised_evidence["smoke_verification"]["outcome"],
-        "smoke_reference": normalised_evidence["smoke_verification"]["reference"],
-        "rollback_ready": normalised_evidence["rollback_plan"]["status"],
-        "rollback_reference": normalised_evidence["rollback_plan"]["reference"],
+        "smoke_record": normalised_evidence["smoke_verification"]["reference"],
+        "rollback_ready": normalised_evidence["rollback_plan"]["outcome"],
+        "rollback_record": normalised_evidence["rollback_plan"]["reference"],
+        "review": normalised_evidence["review"],
         "full_regression_record": normalised_evidence["full_regression_record"],
-        "full_regression_deferred": True,
+        "full_regression_deferred": (
+            normalised_evidence["full_regression_record"]["outcome"] == "deferred"
+        ),
         "emergency_recovery": bool(emergency_recovery),
         "post_recovery_full_regression_required": bool(emergency_recovery),
         "if_full_regression_red": "diagnose or roll back",
@@ -1501,7 +1917,7 @@ def _build_light_plan(
     traceability["risk_tier"] = "light"
     traceability["risk_class"] = risk_class
     traceability["classification_reasons"] = reasons
-    traceability["scope"] = "complete verified base..tip diff"
+    traceability["scope"] = "complete verified base..tip git object diff"
     return plan
 
 
@@ -1558,18 +1974,24 @@ def git_light_scope(
     if ancestor is None or ancestor.returncode != 0:
         return None
     status_proc = _run_git(
-        ["diff", "--name-status", "--no-renames", base_sha, tip_sha], root
+        ["diff", "--name-status", "--no-renames", "-z", base_sha, tip_sha], root
     )
     if status_proc is None or status_proc.returncode:
         return None
+    tokens = status_proc.stdout.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens = tokens[:-1]
+    if len(tokens) % 2:
+        return None
     status: dict[str, str] = {}
-    for line in status_proc.stdout.decode("utf-8", errors="replace").splitlines():
-        parts = line.split("\t")
-        if len(parts) != 2:
+    for index in range(0, len(tokens), 2):
+        try:
+            code = tokens[index].decode("utf-8")
+            raw_path = tokens[index + 1].decode("utf-8")
+        except UnicodeDecodeError:
             return None
-        code, raw_path = parts
-        path = normalise(raw_path)
-        if path is None or not code:
+        path = strict_path(raw_path)
+        if not code or path is None or path in status:
             return None
         status[path] = code
     diff_proc = _run_git(
@@ -1652,9 +2074,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--review-verdict", default=None, metavar="TEXT")
     parser.add_argument("--smoke-reference", default=None, metavar="PATH")
     parser.add_argument("--smoke-outcome", default=None, metavar="TEXT")
-    parser.add_argument("--rollback-reference", default=None, metavar="TEXT")
+    parser.add_argument("--review-reference", default=None, metavar="PATH")
+    parser.add_argument("--review-outcome", default=None, metavar="TEXT")
+    parser.add_argument("--rollback-reference", default=None, metavar="PATH")
+    parser.add_argument("--rollback-outcome", default=None, metavar="TEXT")
     parser.add_argument("--rollback-status", default=None, metavar="TEXT")
-    parser.add_argument("--full-regression-reference", default=None, metavar="TEXT")
+    parser.add_argument("--full-regression-reference", default=None, metavar="PATH")
+    parser.add_argument("--full-regression-outcome", default=None, metavar="TEXT")
     parser.add_argument("--full-regression-status", default=None, metavar="TEXT")
     parser.add_argument(
         "--emergency-recovery",
@@ -1682,7 +2108,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     diff_digest: Optional[str] = None
     diff_text: Optional[str] = None
     effective_base = args.base
-    effective_tip = args.tip or git_head(root)
+    effective_tip = args.tip or ("HEAD" if args.mode == "light" else git_head(root))
     if args.mode == "targeted":
         for raw in all_paths:
             path = normalise(raw)
@@ -1695,20 +2121,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             ):
                 unproven.append(path)
         changed_status = changed_status_from_git(all_paths, args.base, root)
-    elif args.mode == "light":
-        requested_tip = args.tip if args.tip is not None else "HEAD"
-        scope = git_light_scope(args.base, requested_tip, root)
-        if scope is None:
-            changed_status = None
-            diff_digest = None
-            diff_text = None
-            effective_tip = args.tip or ""
-        else:
-            effective_base = scope["base"]
-            effective_tip = scope["tip"]
-            changed_status = scope["changed_status"]
-            diff_digest = scope["diff_digest"]
-            diff_text = scope["diff_text"]
 
     evidence: Optional[dict[str, object]] = None
     if args.mode == "light":
@@ -1723,17 +2135,29 @@ def main(argv: Optional[list[str]] = None) -> int:
             "author": args.author,
             "reviewer": args.reviewer,
             "review_verdict": args.review_verdict,
+            "review": {
+                "reference": args.review_reference,
+                "outcome": args.review_outcome,
+            },
             "smoke_verification": {
                 "reference": args.smoke_reference,
                 "outcome": args.smoke_outcome,
             },
             "rollback_plan": {
                 "reference": args.rollback_reference,
-                "status": args.rollback_status,
+                "outcome": (
+                    args.rollback_outcome
+                    if args.rollback_outcome is not None
+                    else args.rollback_status
+                ),
             },
             "full_regression_record": {
                 "reference": args.full_regression_reference,
-                "status": args.full_regression_status,
+                "outcome": (
+                    args.full_regression_outcome
+                    if args.full_regression_outcome is not None
+                    else args.full_regression_status
+                ),
             },
         }
 

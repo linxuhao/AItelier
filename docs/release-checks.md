@@ -15,26 +15,34 @@ Development uses targeted fast checks and an independent workspace/visual previe
 completion, and the full suite is not paid at every step. The light path is narrow, opt-in and
 conservative — ordinary code is never automatically low-risk.
 
-A change may use `--mode light` only with two resolved, distinct base and tip commits, the complete
-unfiltered base..tip status and full diff digest, and exact agreement with the declared changed
-paths (omitted/extra paths, added/deleted/renamed files including new tests, and affected-test
-bypasses are refused). It must stay a bounded modification (`M`) of existing files inside one
-explicit low-risk class: `provider-error-classification` (only named pure classification symbols in
+A change may use `--mode light` only with verified Git object proofs: two resolved, distinct base
+and tip commit shas, the complete unfiltered base..tip NUL-exact name-status scope, the full diff
+digest (SHA-256 of the complete diff text), pre/post blobs read from the commits with `git show`
+(caller source overrides ignored), and exact agreement with the declared changed paths
+(omitted/extra paths, ambiguous/non-canonical Git filenames, added/deleted/renamed files including
+new tests, and affected-test bypasses are refused; fabricated revisions or mismatched scope/digest
+refuse). It must stay a bounded modification (`M`) of existing files inside one explicit low-risk
+class: `provider-error-classification` (only named pure classification functions/regex constants in
 `core/ai_router.py` and `core/llm_quota.py`; retry/failover policy, routing, imports and
 `AIGateway` are outside), `presentational-ui-text` (only static stylesheets `web/src/app.css` and
-`cli/tui/styles.tcss`), or `local-non-shared-state-edit` (only named local completion-display
-symbols in `cli/completer.py`). Auxiliary paths are existing modified pytest files and
-non-executable documentation (`docs/*.md`, `design/*.md`, `tests/README.md`, `README.md`);
-prompt templates and `AGENTS.md` are excluded. Globs are path-component-safe.
+`cli/tui/styles.tcss`), or `local-non-shared-state-edit` (only the named local completion-display
+function in `cli/completer.py`). Changed Python functions must pass a strict side-effect-free AST
+subset (allowlisted pure builtins/helpers/constructors/methods and local-container mutations only;
+unknown calls/method calls, shared-state writes, attribute/subscript writes, imports, global/
+nonlocal and nested defs refuse; allowed module constants are string literals or `re.compile`).
+Auxiliary paths are existing modified pytest files and non-executable documentation (`docs/*.md`,
+`design/*.md`, `tests/README.md`, `README.md`); prompt templates and `AGENTS.md` are excluded.
+Globs are path-component-safe.
 
-Same-diff evidence binds `diff_id` and `reviewed_diff_id` to
-`traceability.diff_identity`: a `failure_reproduction` outcome `reproduced_before_fix` and a
-`smoke_verification` outcome `passed` each referencing an existing non-empty retained file,
-affected modified pytest files from the complete diff, meaningful distinct `author`/`reviewer` with
-`review_verdict` `approved`, `rollback_plan` status `available`, and `full_regression_record`
-status `recorded`. Negative placeholders, failed outcomes and nonexistent references are refused.
-Merge keeps short smoke/health verification and is rollback-ready; the full regression is
-concentrated later by time or accumulated change.
+Evidence must be distinct retained structured JSON records bound to the reviewed
+`diff_id`/`traceability.diff_identity`, each carrying `role`, `diff_id`, `outcome` and a retained
+`reference`: `failure_reproduction` outcome `reproduced_before_fix`, `smoke_verification` outcome
+`passed`, `review` outcome `approved` with meaningful distinct `author`/`reviewer`,
+`rollback_plan` outcome `available`, and `full_regression_record` outcome `recorded` or `deferred`
+with `binding` equal to the diff_id. Reusing one record for two roles, non-JSON/README files,
+negative placeholders/outcomes and nonexistent references are refused. `affected_tests` lists
+existing modified pytest files from the complete diff. Merge keeps short smoke/health verification
+and is rollback-ready; the full regression is concentrated later by time or accumulated change.
 
 High-risk changes always keep the full strict gate: State data writes, auth/security/permission,
 persistence migrations, cross-project concurrency/scheduling, deployment mechanisms, and any scope

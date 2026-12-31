@@ -187,16 +187,12 @@ def test_cli_rejects_run_with_exit_code_2() -> None:
 
 import hashlib
 
-BASE = "1" * 40
-TIP = "2" * 40
 PROVIDER_PATH = "core/ai_router.py"
 QUOTA_PATH = "core/llm_quota.py"
 UI_PATH = "web/src/app.css"
 LOCAL_PATH = "cli/completer.py"
 DOC_PATH = "docs/release-checks.md"
 TEMPLATE_PATH = "templates/agent_prompt.md"
-REFERENCE = str(ROOT / EXISTING_TEST)
-_MISSING = object()
 
 PROVIDER_OLD = (
     "def _is_spent_credit(err):\n"
@@ -212,13 +208,19 @@ PROVIDER_NEW = (
     "def _failover():\n"
     "    return True\n"
 )
-QUOTA_OLD = (
+QUOTA_OLD = "def is_quota_exhausted(err):\n    return False\n"
+QUOTA_NEW = "def is_quota_exhausted(err):\n    return bool(str(err).strip())\n"
+QUOTA_REGEX_OLD = (
+    "import re\n"
+    "_SPEND_LIMIT_RE = re.compile(\"old\")\n"
     "def is_quota_exhausted(err):\n"
     "    return False\n"
 )
-QUOTA_NEW = (
+QUOTA_REGEX_NEW = (
+    "import re\n"
+    "_SPEND_LIMIT_RE = re.compile(\"new\", re.IGNORECASE)\n"
     "def is_quota_exhausted(err):\n"
-    "    return bool(str(err).strip())\n"
+    "    return False\n"
 )
 LOCAL_OLD = (
     "def _get_bottom_toolbar():\n"
@@ -232,6 +234,45 @@ LOCAL_NEW = (
     "\n"
     "flash_state = None\n"
 )
+TEST_OLD = "def test_old():\n    assert 1\n"
+TEST_NEW = "def test_new():\n    assert 2\n"
+
+LIGHT_ROLES = (
+    "failure_reproduction",
+    "smoke_verification",
+    "review",
+    "rollback_plan",
+    "full_regression_record",
+)
+ROLE_DEFAULTS = {
+    "failure_reproduction": {
+        "role": "failure_reproduction",
+        "outcome": "reproduced_before_fix",
+        "reference": "retained/failure-reproduction.log",
+    },
+    "smoke_verification": {
+        "role": "smoke_verification",
+        "outcome": "passed",
+        "reference": "retained/smoke.log",
+    },
+    "review": {
+        "role": "review",
+        "outcome": "approved",
+        "author": "maker-a",
+        "reviewer": "reviewer-b",
+        "reference": "retained/review.md",
+    },
+    "rollback_plan": {
+        "role": "rollback_plan",
+        "outcome": "available",
+        "reference": "retained/rollback-plan.txt",
+    },
+    "full_regression_record": {
+        "role": "full_regression_record",
+        "outcome": "deferred",
+        "reference": "retained/full-regression-batch.json",
+    },
+}
 
 
 def independent_digest(diff_text: str) -> str:
@@ -258,213 +299,261 @@ def independent_identity(
     return hashlib.sha256(blob).hexdigest()
 
 
-def line_patch(
-    path: str, old_line: int, new_line: int, old: str, new: str
-) -> str:
-    return (
-        f"diff --git a/{path} b/{path}\n"
-        f"index 1111111..2222222 100644\n"
-        f"--- a/{path}\n"
-        f"+++ b/{path}\n"
-        f"@@ -{old_line},1 +{new_line},1 @@\n"
-        f"-{old}\n"
-        f"+{new}\n"
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
     )
 
 
-def generic_patch(path: str, *, old: str = "x = 1", new: str = "x = 2") -> str:
-    return line_patch(path, 1, 1, old, new)
+def make_repo(
+    path: Path,
+    base_files: dict[str, str],
+    tip_changes: dict[str, str | None],
+) -> dict:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q")
+    _git(path, "config", "user.email", "test@example.invalid")
+    _git(path, "config", "user.name", "Test")
+    for rel, content in base_files.items():
+        target = path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    _git(path, "add", "-A")
+    _git(path, "commit", "-q", "-m", "base")
+    base_sha = _git(path, "rev-parse", "HEAD").stdout.strip()
+    for rel, content in tip_changes.items():
+        target = path / rel
+        if content is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+    _git(path, "add", "-A")
+    _git(path, "commit", "-q", "-m", "tip")
+    tip_sha = _git(path, "rev-parse", "HEAD").stdout.strip()
+    status: dict[str, str] = {}
+    for rel, content in tip_changes.items():
+        if content is None:
+            status[rel] = "D"
+        elif rel in base_files:
+            status[rel] = "M"
+        else:
+            status[rel] = "A"
+    diff_text = _git(
+        path,
+        "diff",
+        "--binary",
+        "--full-index",
+        "--no-renames",
+        "--unified=0",
+        base_sha,
+        tip_sha,
+    ).stdout
+    digest = independent_digest(diff_text)
+    identity = independent_identity(
+        base_sha, tip_sha, sorted(status), status, digest
+    )
+    return {
+        "repo": path,
+        "base": base_sha,
+        "tip": tip_sha,
+        "changed_paths": sorted(status),
+        "changed_status": status,
+        "diff_text": diff_text,
+        "diff_digest": digest,
+        "identity": identity,
+    }
+
+
+@pytest.fixture(scope="module")
+def light_scopes(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
+    root = tmp_path_factory.mktemp("light-repos")
+    base = {
+        PROVIDER_PATH: PROVIDER_OLD,
+        QUOTA_PATH: QUOTA_OLD,
+        UI_PATH: "a { color: black; }\n",
+        LOCAL_PATH: LOCAL_OLD,
+        EXISTING_TEST: TEST_OLD,
+    }
+    scopes = {
+        "provider": make_repo(
+            root / "provider",
+            {PROVIDER_PATH: PROVIDER_OLD, EXISTING_TEST: TEST_OLD},
+            {PROVIDER_PATH: PROVIDER_NEW, EXISTING_TEST: TEST_NEW},
+        ),
+        "quota": make_repo(
+            root / "quota",
+            {QUOTA_PATH: QUOTA_OLD, EXISTING_TEST: TEST_OLD},
+            {QUOTA_PATH: QUOTA_NEW, EXISTING_TEST: TEST_NEW},
+        ),
+        "quota_regex": make_repo(
+            root / "quota_regex",
+            {QUOTA_PATH: QUOTA_REGEX_OLD, EXISTING_TEST: TEST_OLD},
+            {QUOTA_PATH: QUOTA_REGEX_NEW, EXISTING_TEST: TEST_NEW},
+        ),
+        "ui": make_repo(
+            root / "ui",
+            {UI_PATH: "a { color: black; }\n", EXISTING_TEST: TEST_OLD},
+            {UI_PATH: "a { color: white; }\n", EXISTING_TEST: TEST_NEW},
+        ),
+        "local": make_repo(
+            root / "local",
+            {LOCAL_PATH: LOCAL_OLD, EXISTING_TEST: TEST_OLD},
+            {LOCAL_PATH: LOCAL_NEW, EXISTING_TEST: TEST_NEW},
+        ),
+    }
+    assert base  # keep fixture dict explicit
+    return scopes
 
 
 def make_evidence(
-    changed_paths: list[str],
-    status: dict[str, str],
-    diff_text: str,
+    tmp_path: Path,
+    identity: str,
     *,
-    base: str = BASE,
-    tip: str = TIP,
-    **overrides: object,
-) -> dict:
-    digest = independent_digest(diff_text)
-    identity = independent_identity(base, tip, changed_paths, status, digest)
-    evidence: dict = {
-        "diff_id": identity,
-        "reviewed_diff_id": identity,
-        "failure_reproduction": {
-            "reference": REFERENCE,
-            "outcome": "reproduced_before_fix",
-        },
-        "affected_tests": [EXISTING_TEST],
-        "author": "maker-a",
-        "reviewer": "reviewer-b",
-        "review_verdict": "approved",
-        "smoke_verification": {"reference": REFERENCE, "outcome": "passed"},
-        "rollback_plan": {"reference": "revert-merge-commit", "status": "available"},
-        "full_regression_record": {
-            "reference": "batched-full-regression-2026-12-31",
-            "status": "recorded",
-        },
+    records: dict[str, dict] | None = None,
+    raw_text: dict[str, str] | None = None,
+    reuse: dict[str, str] | None = None,
+    refs: dict[str, str] | None = None,
+    outcomes: dict[str, str | None] | None = None,
+) -> tuple[dict, dict[str, Path]]:
+    records = records or {}
+    raw_text = raw_text or {}
+    reuse = reuse or {}
+    refs = refs or {}
+    outcomes = outcomes or {}
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    defaults = {
+        "failure_reproduction": "reproduced_before_fix",
+        "smoke_verification": "passed",
+        "review": "approved",
+        "rollback_plan": "available",
+        "full_regression_record": "deferred",
     }
-    evidence.update(overrides)
-    return evidence
+    for role in LIGHT_ROLES:
+        if role in reuse:
+            paths[role] = paths[reuse[role]]
+            continue
+        path = tmp_path / f"record-{role}.json"
+        if role in raw_text:
+            path.write_text(raw_text[role], encoding="utf-8")
+        else:
+            record = {
+                "role": role,
+                "diff_id": identity,
+                **{k: v for k, v in ROLE_DEFAULTS[role].items() if k != "role"},
+                **records.get(role, {}),
+            }
+            if role == "full_regression_record" and "binding" not in records.get(
+                role, {}
+            ):
+                record["binding"] = identity
+            path.write_text(json.dumps(record), encoding="utf-8")
+        paths[role] = path
+
+    def entry(role: str) -> dict:
+        ref = refs.get(role, str(paths[role]))
+        outcome = outcomes.get(role, defaults[role])
+        return {"reference": ref, "outcome": outcome}
+
+    evidence = {
+        "diff_id": identity,
+        "failure_reproduction": entry("failure_reproduction"),
+        "affected_tests": [EXISTING_TEST],
+        "review": entry("review"),
+        "smoke_verification": entry("smoke_verification"),
+        "rollback_plan": entry("rollback_plan"),
+        "full_regression_record": entry("full_regression_record"),
+    }
+    return evidence, paths
 
 
 def build_light(
-    changed_paths: list[str],
+    scope: dict,
+    changed_paths: list[str] | None = None,
     *,
     risk_class: str,
-    diff_text: str,
-    status: dict[str, str] | None = None,
-    old_sources: dict[str, str | None] | None = None,
-    new_sources: dict[str, str | None] | None = None,
+    tmp_path: Path | None = None,
     evidence: dict | None = None,
-    base: str = BASE,
-    tip: str = TIP,
-    diff_digest: object = _MISSING,
-    root: Path | None = None,
     **kwargs: object,
 ) -> dict:
-    if status is None:
-        status = {path: "M" for path in changed_paths}
-    if diff_digest is _MISSING:
-        digest = independent_digest(diff_text)
-    else:
-        digest = diff_digest
+    changed = changed_paths if changed_paths is not None else scope["changed_paths"]
     if evidence is None:
-        evidence = make_evidence(
-            changed_paths, status, diff_text, base=base, tip=tip
-        )
+        assert tmp_path is not None
+        evidence, _ = make_evidence(tmp_path, scope["identity"])
     return gate.build_plan(
         "light",
-        changed_paths,
-        root=root,
-        base=base,
-        tip=tip,
-        old_sources=old_sources,
-        new_sources=new_sources,
-        changed_status=status,
-        diff_digest=digest,
-        diff_text=diff_text,
+        changed,
+        root=scope["repo"],
+        base=kwargs.pop("base", scope["base"]),
+        tip=kwargs.pop("tip", scope["tip"]),
         risk_class=risk_class,
         evidence=evidence,
         **kwargs,
     )
 
 
-def provider_scope() -> tuple[list[str], dict[str, str], str, dict, dict]:
-    changed = [PROVIDER_PATH, EXISTING_TEST]
-    status = {path: "M" for path in changed}
-    diff_text = line_patch(
-        PROVIDER_PATH, 2, 2, "    return False", "    return bool(str(err).strip())"
-    ) + generic_patch(EXISTING_TEST)
-    old_sources = {PROVIDER_PATH: PROVIDER_OLD}
-    new_sources = {PROVIDER_PATH: PROVIDER_NEW}
-    return changed, status, diff_text, old_sources, new_sources
-
-
-def quota_scope() -> tuple[list[str], dict[str, str], str, dict, dict]:
-    changed = [QUOTA_PATH, EXISTING_TEST]
-    status = {path: "M" for path in changed}
-    diff_text = line_patch(
-        QUOTA_PATH, 2, 2, "    return False", "    return bool(str(err).strip())"
-    ) + generic_patch(EXISTING_TEST)
-    old_sources = {QUOTA_PATH: QUOTA_OLD}
-    new_sources = {QUOTA_PATH: QUOTA_NEW}
-    return changed, status, diff_text, old_sources, new_sources
-
-
-def ui_scope() -> tuple[list[str], dict[str, str], str, dict, dict]:
-    changed = [UI_PATH, EXISTING_TEST]
-    status = {path: "M" for path in changed}
-    diff_text = line_patch(
-        UI_PATH, 1, 1, "a { color: black; }", "a { color: white; }"
-    ) + generic_patch(EXISTING_TEST)
-    return changed, status, diff_text, {}, {}
-
-
-def local_scope() -> tuple[list[str], dict[str, str], str, dict, dict]:
-    changed = [LOCAL_PATH, EXISTING_TEST]
-    status = {path: "M" for path in changed}
-    diff_text = line_patch(
-        LOCAL_PATH, 2, 2, "    return 'old'", "    return 'new'"
-    ) + generic_patch(EXISTING_TEST)
-    old_sources = {LOCAL_PATH: LOCAL_OLD}
-    new_sources = {LOCAL_PATH: LOCAL_NEW}
-    return changed, status, diff_text, old_sources, new_sources
-
-
 @pytest.mark.parametrize(
-    ("risk_class", "builder"),
+    ("scope_name", "risk_class"),
     [
-        pytest.param("provider-error-classification", provider_scope, id="provider-ai-router"),
-        pytest.param("provider-error-classification", quota_scope, id="provider-quota"),
-        pytest.param("presentational-ui-text", ui_scope, id="presentational-css"),
-        pytest.param("local-non-shared-state-edit", local_scope, id="local-completer"),
+        pytest.param("provider", "provider-error-classification", id="provider-ai-router"),
+        pytest.param("quota", "provider-error-classification", id="provider-quota"),
+        pytest.param("quota_regex", "provider-error-classification", id="provider-regex-const"),
+        pytest.param("ui", "presentational-ui-text", id="presentational-css"),
+        pytest.param("local", "local-non-shared-state-edit", id="local-completer"),
     ],
 )
-def test_light_accepts_provably_bounded_low_risk_classes(
-    risk_class: str, builder
+def test_light_accepts_provably_pure_low_risk_classes(
+    light_scopes: dict[str, dict], scope_name: str, risk_class: str, tmp_path: Path
 ) -> None:
-    changed, status, diff_text, old_sources, new_sources = builder()
-    plan = build_light(
-        changed,
-        risk_class=risk_class,
-        diff_text=diff_text,
-        status=status,
-        old_sources=old_sources,
-        new_sources=new_sources,
-    )
+    scope = light_scopes[scope_name]
+    plan = build_light(scope, risk_class=risk_class, tmp_path=tmp_path)
     assert plan["allowed"] is True, plan
     assert plan["risk_tier"] == "light"
     assert plan["risk_class"] == risk_class
-    assert plan["traceability"]["base"] == BASE
-    assert plan["traceability"]["tip"] == TIP
-    assert plan["traceability"]["diff_digest"] == independent_digest(diff_text)
-    assert plan["traceability"]["diff_identity"] == independent_identity(
-        BASE, TIP, changed, status, independent_digest(diff_text)
-    )
+    trace = plan["traceability"]
+    assert trace["base"] == scope["base"]
+    assert trace["tip"] == scope["tip"]
+    assert trace["diff_digest"] == scope["diff_digest"]
+    assert trace["diff_identity"] == scope["identity"]
+    assert "complete verified" in trace["scope"]
     assert job_names(plan) == ["affected-tests"]
     assert plan["jobs"][0]["argv"][-1] == EXISTING_TEST
     assert not has_deselectors(plan)
     assert plan["merge_verification"]["short_smoke"] == "passed"
     assert plan["merge_verification"]["rollback_ready"] == "available"
     assert plan["merge_verification"]["full_regression_deferred"] is True
-    assert plan["merge_verification"]["full_regression_record"]["status"] == "recorded"
+    assert plan["merge_verification"]["full_regression_record"]["outcome"] == "deferred"
 
 
-def test_light_allows_non_executable_doc_auxiliary_but_not_templates() -> None:
-    changed, status, diff_text, _, _ = ui_scope()
-    doc_changed = [UI_PATH, DOC_PATH, EXISTING_TEST]
-    doc_status = {path: "M" for path in doc_changed}
-    doc_diff = (
-        line_patch(UI_PATH, 1, 1, "a { color: black; }", "a { color: white; }")
-        + generic_patch(DOC_PATH)
-        + generic_patch(EXISTING_TEST)
+def test_light_allows_non_executable_doc_auxiliary_but_not_templates(
+    tmp_path: Path,
+) -> None:
+    scope = make_repo(
+        tmp_path / "docs_repo",
+        {UI_PATH: "a { color: black; }\n", DOC_PATH: "old\n", EXISTING_TEST: TEST_OLD},
+        {UI_PATH: "a { color: white; }\n", DOC_PATH: "new\n", EXISTING_TEST: TEST_NEW},
     )
     plan = build_light(
-        doc_changed,
-        risk_class="presentational-ui-text",
-        diff_text=doc_diff,
-        status=doc_status,
+        scope, risk_class="presentational-ui-text", tmp_path=tmp_path
     )
     assert plan["allowed"] is True, plan
     assert DOC_PATH not in plan["jobs"][0]["argv"]
 
-    template_changed = [UI_PATH, TEMPLATE_PATH, EXISTING_TEST]
-    template_status = {path: "M" for path in template_changed}
-    template_diff = (
-        line_patch(UI_PATH, 1, 1, "a { color: black; }", "a { color: white; }")
-        + generic_patch(TEMPLATE_PATH)
-        + generic_patch(EXISTING_TEST)
+    template_scope = make_repo(
+        tmp_path / "template_repo",
+        {UI_PATH: "a { color: black; }\n", TEMPLATE_PATH: "old\n", EXISTING_TEST: TEST_OLD},
+        {UI_PATH: "a { color: white; }\n", TEMPLATE_PATH: "new\n", EXISTING_TEST: TEST_NEW},
     )
+    evidence, _ = make_evidence(tmp_path / "ev", template_scope["identity"])
     refused = build_light(
-        template_changed,
+        template_scope,
         risk_class="presentational-ui-text",
-        diff_text=template_diff,
-        status=template_status,
-        evidence=make_evidence(
-            template_changed, template_status, template_diff
-        ),
+        evidence=evidence,
     )
     assert refused["allowed"] is False
     assert TEMPLATE_PATH in refused["reason"]
@@ -480,30 +569,162 @@ def test_light_glob_matching_is_path_component_safe() -> None:
     assert gate.path_matches("dockerfile", "docker/**") is False
 
 
-def test_light_refuses_nested_doc_and_agents_md_and_state_writing_ui() -> None:
-    for extra in ("docs/nested/guide.md", "AGENTS.md", "web/src/views/NewStateProject.svelte"):
-        changed = [UI_PATH, extra, EXISTING_TEST]
-        status = {path: "M" for path in changed}
-        diff_text = (
-            line_patch(UI_PATH, 1, 1, "a { color: black; }", "a { color: white; }")
-            + generic_patch(extra)
-            + generic_patch(EXISTING_TEST)
+def test_strict_path_rejects_whitespace_quotes_and_ambiguous_forms() -> None:
+    assert gate.strict_path("tests/unit/test_gate_modes_plan.py") == EXISTING_TEST
+    for bad in (
+        " tests/unit/test_gate_modes_plan.py",
+        "tests/unit/test_gate_modes_plan.py ",
+        '"tests/unit/test_gate_modes_plan.py"',
+        "tests//unit/test_gate_modes_plan.py",
+        "tests/./unit/test_gate_modes_plan.py",
+        "tests/../unit/test_gate_modes_plan.py",
+        "tests/unit/bad\nname.py",
+        "tests/unit/back\\slash.py",
+        "/absolute.py",
+    ):
+        assert gate.strict_path(bad) is None, bad
+
+
+def test_leading_space_added_test_cannot_collapse_into_modified_test(
+    tmp_path: Path,
+) -> None:
+    leading = " tests/unit/test_gate_modes_plan.py"
+    scope = make_repo(
+        tmp_path / "space_repo",
+        {UI_PATH: "a { color: black; }\n", EXISTING_TEST: TEST_OLD},
+        {
+            UI_PATH: "a { color: white; }\n",
+            EXISTING_TEST: TEST_NEW,
+            leading: "def test_added():\n    pass\n",
+        },
+    )
+    evidence, _ = make_evidence(tmp_path / "ev", scope["identity"])
+    plan = build_light(
+        scope,
+        changed_paths=[UI_PATH, EXISTING_TEST, leading],
+        risk_class="presentational-ui-text",
+        evidence=evidence,
+    )
+    assert plan["allowed"] is False
+    assert "canonical" in plan["reason"] or "complete unfiltered" in plan["reason"]
+    assert plan["prescribed_mode"] == "full"
+
+    # Declaring only the ordinary path must also fail closed on exact Git names.
+    ordinary_only = build_light(
+        scope,
+        changed_paths=[UI_PATH, EXISTING_TEST],
+        risk_class="presentational-ui-text",
+        evidence=evidence,
+    )
+    assert ordinary_only["allowed"] is False
+    assert ordinary_only["prescribed_mode"] == "full"
+
+
+def test_light_refuses_nested_doc_agents_and_state_writing_ui(tmp_path: Path) -> None:
+    for index, extra in enumerate(
+        ("docs/nested/guide.md", "AGENTS.md", "web/src/views/NewStateProject.svelte")
+    ):
+        scope = make_repo(
+            tmp_path / f"extra_{index}",
+            {UI_PATH: "a { color: black; }\n", extra: "old\n", EXISTING_TEST: TEST_OLD},
+            {UI_PATH: "a { color: white; }\n", extra: "new\n", EXISTING_TEST: TEST_NEW},
         )
+        evidence, _ = make_evidence(tmp_path / f"ev_{index}", scope["identity"])
         plan = build_light(
-            changed,
-            risk_class="presentational-ui-text",
-            diff_text=diff_text,
-            status=status,
-            evidence=make_evidence(changed, status, diff_text),
+            scope, risk_class="presentational-ui-text", evidence=evidence
         )
         assert plan["allowed"] is False, (extra, plan)
         assert extra in plan["reason"]
         assert plan["prescribed_mode"] == "full"
 
 
-def test_light_refuses_historical_failover_policy_edit_inside_allowed_file() -> None:
-    changed = [PROVIDER_PATH, EXISTING_TEST]
-    status = {path: "M" for path in changed}
+def test_light_refuses_shared_state_call_reset_endpoint_cooldowns(
+    tmp_path: Path,
+) -> None:
+    mutated = (
+        "def _is_spent_credit(err):\n"
+        "    return reset_endpoint_cooldowns()\n"
+        "\n"
+        "def _failover():\n"
+        "    return True\n"
+    )
+    scope = make_repo(
+        tmp_path / "reset_repo",
+        {PROVIDER_PATH: PROVIDER_OLD, EXISTING_TEST: TEST_OLD},
+        {PROVIDER_PATH: mutated, EXISTING_TEST: TEST_NEW},
+    )
+    evidence, _ = make_evidence(tmp_path / "ev", scope["identity"])
+    plan = build_light(
+        scope, risk_class="provider-error-classification", evidence=evidence
+    )
+    assert plan["allowed"] is False, plan
+    assert "reset_endpoint_cooldowns" in plan["reason"]
+    assert "non-pure helper" in plan["reason"]
+    assert plan["prescribed_mode"] == "full"
+
+
+def test_light_refuses_shared_state_call_flash_state_clear(tmp_path: Path) -> None:
+    mutated = (
+        "def _get_bottom_toolbar():\n"
+        "    flash_state.clear()\n"
+        "    return 'old'\n"
+        "\n"
+        "flash_state = None\n"
+    )
+    scope = make_repo(
+        tmp_path / "clear_repo",
+        {LOCAL_PATH: LOCAL_OLD, EXISTING_TEST: TEST_OLD},
+        {LOCAL_PATH: mutated, EXISTING_TEST: TEST_NEW},
+    )
+    evidence, _ = make_evidence(tmp_path / "ev", scope["identity"])
+    plan = build_light(
+        scope, risk_class="local-non-shared-state-edit", evidence=evidence
+    )
+    assert plan["allowed"] is False, plan
+    assert "clear" in plan["reason"]
+    assert "non-pure method" in plan["reason"]
+    assert plan["prescribed_mode"] == "full"
+
+
+@pytest.mark.parametrize(
+    "mutated_body",
+    [
+        pytest.param("    flash_state.x = 1\n    return 'old'\n", id="attribute-assign"),
+        pytest.param("    flash_state['x'] = 1\n    return 'old'\n", id="subscript-assign"),
+        pytest.param("    def inner():\n        return 1\n    return inner()\n", id="nested-def"),
+        pytest.param("    global flash_state\n    flash_state = {}\n    return 'old'\n", id="global-write"),
+        pytest.param("    return open('/tmp/x').read()\n", id="file-call"),
+        pytest.param("    return __import__('os').system('x')\n", id="import-call"),
+        pytest.param(
+            "    parts = []\n    parts = flash_state\n    parts.append('x')\n    return 'old'\n",
+            id="local-container-alias-to-shared-state",
+        ),
+        pytest.param(
+            "    str = reset_endpoint_cooldowns\n    return str('x')\n",
+            id="shadow-pure-call-name",
+        ),
+    ],
+)
+def test_light_refuses_other_side_effectful_edits_inside_allowed_symbol(
+    tmp_path: Path, mutated_body: str
+) -> None:
+    mutated = f"def _get_bottom_toolbar():\n{mutated_body}\nflash_state = None\n"
+    scope = make_repo(
+        tmp_path / "mut_repo",
+        {LOCAL_PATH: LOCAL_OLD, EXISTING_TEST: TEST_OLD},
+        {LOCAL_PATH: mutated, EXISTING_TEST: TEST_NEW},
+    )
+    evidence, _ = make_evidence(tmp_path / "ev", scope["identity"])
+    plan = build_light(
+        scope, risk_class="local-non-shared-state-edit", evidence=evidence
+    )
+    assert plan["allowed"] is False, plan
+    assert plan["prescribed_mode"] == "full"
+
+
+def test_light_refuses_historical_failover_policy_edit_inside_allowed_file(
+    tmp_path: Path,
+) -> None:
     old = (
         "FAILOVER_EXCEPTIONS = ()\n"
         "\n"
@@ -519,80 +740,135 @@ def test_light_refuses_historical_failover_policy_edit_inside_allowed_file() -> 
         "    def _binding_service_tier(self):\n"
         "        return None\n"
     )
-    diff_text = (
-        line_patch(
-            PROVIDER_PATH,
-            2,
-            2,
-            "",
-            "_FLEX_STANDARD_FALLBACK_ERRORS = ()",
-        )
-        + generic_patch(EXISTING_TEST)
+    scope = make_repo(
+        tmp_path / "history_repo",
+        {PROVIDER_PATH: old, EXISTING_TEST: TEST_OLD},
+        {PROVIDER_PATH: new, EXISTING_TEST: TEST_NEW},
     )
+    evidence, _ = make_evidence(tmp_path / "ev", scope["identity"])
     plan = build_light(
-        changed,
-        risk_class="provider-error-classification",
-        diff_text=diff_text,
-        status=status,
-        old_sources={PROVIDER_PATH: old},
-        new_sources={PROVIDER_PATH: new},
+        scope, risk_class="provider-error-classification", evidence=evidence
     )
     assert plan["allowed"] is False
     assert "outside the allowed symbols" in plan["reason"]
     assert plan["prescribed_mode"] == "full"
 
 
-def test_light_refuses_disallowed_edit_inside_allowed_python_file_symbol_gap() -> None:
-    changed, status, _, old_sources, _ = provider_scope()
-    diff_text = (
-        line_patch(PROVIDER_PATH, 5, 5, "    return True", "    return False")
-        + generic_patch(EXISTING_TEST)
+def test_light_refuses_disallowed_edit_inside_allowed_python_file_symbol_gap(
+    tmp_path: Path,
+) -> None:
+    new = PROVIDER_NEW.replace("    return True\n", "    return False\n")
+    scope = make_repo(
+        tmp_path / "gap_repo",
+        {PROVIDER_PATH: PROVIDER_OLD, EXISTING_TEST: TEST_OLD},
+        {PROVIDER_PATH: new, EXISTING_TEST: TEST_NEW},
     )
+    evidence, _ = make_evidence(tmp_path / "ev", scope["identity"])
     plan = build_light(
-        changed,
-        risk_class="provider-error-classification",
-        diff_text=diff_text,
-        status=status,
-        old_sources=old_sources,
-        new_sources={PROVIDER_PATH: PROVIDER_NEW},
+        scope, risk_class="provider-error-classification", evidence=evidence
     )
     assert plan["allowed"] is False
     assert "outside the allowed symbols" in plan["reason"]
 
 
-def test_light_refuses_disallowed_local_state_edit_in_allowed_file() -> None:
-    changed, status, _, old_sources, _ = local_scope()
-    diff_text = (
-        line_patch(LOCAL_PATH, 4, 4, "flash_state = None", "flash_state = {}")
-        + generic_patch(EXISTING_TEST)
+def test_light_refuses_forbidden_added_css_tokens(tmp_path: Path) -> None:
+    scope = make_repo(
+        tmp_path / "css_repo",
+        {UI_PATH: "a { color: black; }\n", EXISTING_TEST: TEST_OLD},
+        {UI_PATH: "@import url(evil.css);\n", EXISTING_TEST: TEST_NEW},
     )
-    plan = build_light(
-        changed,
-        risk_class="local-non-shared-state-edit",
-        diff_text=diff_text,
-        status=status,
-        old_sources=old_sources,
-        new_sources={LOCAL_PATH: LOCAL_NEW.replace("flash_state = None", "flash_state = {}")},
-    )
-    assert plan["allowed"] is False
-    assert "outside the allowed symbols" in plan["reason"]
-
-
-def test_light_refuses_forbidden_added_css_tokens() -> None:
-    changed = [UI_PATH, EXISTING_TEST]
-    status = {path: "M" for path in changed}
-    diff_text = (
-        line_patch(UI_PATH, 1, 1, "a { color: black; }", "@import url(evil.css);")
-        + generic_patch(EXISTING_TEST)
-    )
-    plan = build_light(
-        changed,
-        risk_class="presentational-ui-text",
-        diff_text=diff_text,
-        status=status,
-    )
+    evidence, _ = make_evidence(tmp_path / "ev", scope["identity"])
+    plan = build_light(scope, risk_class="presentational-ui-text", evidence=evidence)
     assert plan["allowed"] is False
     assert "disallowed token" in plan["reason"]
+
+
+def test_light_ignores_caller_source_overrides_and_uses_commit_blobs(
+    tmp_path: Path,
+) -> None:
+    # Real tip touches a disallowed symbol (_failover); the caller tries to
+    # supply an unrelated old blob covering that line.
+    new = PROVIDER_NEW.replace("    return True\n", "    return False\n")
+    scope = make_repo(
+        tmp_path / "override_repo",
+        {PROVIDER_PATH: PROVIDER_OLD, EXISTING_TEST: TEST_OLD},
+        {PROVIDER_PATH: new, EXISTING_TEST: TEST_NEW},
+    )
+    evidence, _ = make_evidence(tmp_path / "ev", scope["identity"])
+    fake_old = PROVIDER_NEW
+    fake_new = PROVIDER_NEW
+    plan = gate.build_plan(
+        "light",
+        scope["changed_paths"],
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
+        old_sources={PROVIDER_PATH: fake_old, EXISTING_TEST: TEST_OLD},
+        new_sources={PROVIDER_PATH: fake_new, EXISTING_TEST: TEST_NEW},
+        risk_class="provider-error-classification",
+        evidence=evidence,
+    )
+    assert plan["allowed"] is False, plan
+    assert "outside the allowed symbols" in plan["reason"]
+
+
+def test_light_refuses_fabricated_revisions_and_inconsistent_scope(
+    light_scopes: dict[str, dict], tmp_path: Path
+) -> None:
+    scope = light_scopes["ui"]
+    evidence, _ = make_evidence(tmp_path, scope["identity"])
+    fabricated = gate.build_plan(
+        "light",
+        scope["changed_paths"],
+        root=scope["repo"],
+        base="a" * 40,
+        tip="b" * 40,
+        risk_class="presentational-ui-text",
+        evidence=evidence,
+    )
+    assert fabricated["allowed"] is False
+    assert "verified base and tip commit object proofs" in fabricated["reason"]
+
+    bad_status = {path: "M" for path in scope["changed_paths"]}
+    bad_status[UI_PATH] = "A"
+    inconsistent = gate.build_plan(
+        "light",
+        scope["changed_paths"],
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
+        changed_status=bad_status,
+        risk_class="presentational-ui-text",
+        evidence=evidence,
+    )
+    assert inconsistent["allowed"] is False
+    assert "does not match the verified complete base..tip Git scope" in inconsistent["reason"]
+
+    bad_digest = gate.build_plan(
+        "light",
+        scope["changed_paths"],
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
+        diff_digest="0" * 64,
+        risk_class="presentational-ui-text",
+        evidence=evidence,
+    )
+    assert bad_digest["allowed"] is False
+    assert "diff digest does not match" in bad_digest["reason"]
+
+    bad_text = gate.build_plan(
+        "light",
+        scope["changed_paths"],
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
+        diff_text="not the verified diff",
+        risk_class="presentational-ui-text",
+        evidence=evidence,
+    )
+    assert bad_text["allowed"] is False
+    assert "diff text does not match" in bad_text["reason"]
 
 
 @pytest.mark.parametrize(
@@ -614,16 +890,21 @@ def test_light_refuses_forbidden_added_css_tokens() -> None:
     ],
 )
 def test_light_refuses_each_high_risk_category_to_full_gate(
-    category: str, path: str
+    tmp_path: Path, category: str, path: str
 ) -> None:
-    status = {path: "M"}
-    diff_text = line_patch(path, 1, 1, "old", "new")
-    plan = build_light(
+    scope = make_repo(
+        tmp_path / "high_repo",
+        {path: "old\n"},
+        {path: "new\n"},
+    )
+    plan = gate.build_plan(
+        "light",
         [path],
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
         risk_class="local-non-shared-state-edit",
-        diff_text=diff_text,
-        status=status,
-        evidence=make_evidence([path], status, diff_text),
+        evidence={},
     )
     assert plan["allowed"] is False, plan
     assert plan["risk_tier"] == "high"
@@ -635,58 +916,63 @@ def test_light_refuses_each_high_risk_category_to_full_gate(
     assert plan["jobs"] == []
 
 
-def test_light_refuses_unknown_and_missing_low_risk_classes() -> None:
-    changed, status, diff_text, old_sources, new_sources = local_scope()
+def test_light_refuses_unknown_and_missing_low_risk_classes(
+    light_scopes: dict[str, dict], tmp_path: Path
+) -> None:
+    scope = light_scopes["ui"]
+    evidence, _ = make_evidence(tmp_path, scope["identity"])
     missing = gate.build_plan(
         "light",
-        changed,
-        base=BASE,
-        tip=TIP,
-        old_sources=old_sources,
-        new_sources=new_sources,
-        changed_status=status,
-        diff_digest=independent_digest(diff_text),
-        diff_text=diff_text,
-        evidence=make_evidence(changed, status, diff_text),
+        scope["changed_paths"],
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
+        evidence=evidence,
     )
     assert missing["allowed"] is False
     assert "ordinary code is never automatically low-risk" in missing["reason"]
     assert missing["prescribed_mode"] == "full"
-    assert missing["risk_tier"] == "full"
 
-    unknown = build_light(
-        changed,
+    unknown = gate.build_plan(
+        "light",
+        scope["changed_paths"],
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
         risk_class="ordinary-bugfix",
-        diff_text=diff_text,
-        status=status,
-        old_sources=old_sources,
-        new_sources=new_sources,
+        evidence=evidence,
     )
     assert unknown["allowed"] is False
     assert "unknown low-risk class" in unknown["reason"]
     assert "local-non-shared-state-edit" in unknown["known_low_risk_classes"]
-    assert unknown["prescribed_mode"] == "full"
 
 
-def test_light_refuses_unbounded_scope_by_path_count() -> None:
-    changed = [f"web/src/app.css" for _ in range(9)]
-    changed = [f"docs/doc{i}.md" for i in range(9)]
-    status = {path: "M" for path in changed}
-    diff_text = "".join(generic_patch(path) for path in changed)
-    plan = build_light(
-        changed,
+def test_light_refuses_unbounded_scope_by_path_count(tmp_path: Path) -> None:
+    base_files = {f"docs/doc{i}.md": "old\n" for i in range(9)}
+    tip_changes = {f"docs/doc{i}.md": "new\n" for i in range(9)}
+    scope = make_repo(tmp_path / "many", base_files, tip_changes)
+    evidence, _ = make_evidence(tmp_path / "ev", scope["identity"])
+    plan = gate.build_plan(
+        "light",
+        scope["changed_paths"],
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
         risk_class="presentational-ui-text",
-        diff_text=diff_text,
-        status=status,
+        evidence=evidence,
     )
     assert plan["allowed"] is False
     assert "unbounded" in plan["reason"]
     assert plan["prescribed_mode"] == "full"
 
 
-def test_light_refuses_empty_unsafe_and_unproven_scope() -> None:
+def test_light_refuses_empty_unsafe_and_duplicate_declared_paths(
+    light_scopes: dict[str, dict],
+) -> None:
+    scope = light_scopes["ui"]
     empty = gate.build_plan(
-        "light", [], risk_class="presentational-ui-text", evidence={}
+        "light", [], root=scope["repo"], base=scope["base"], tip=scope["tip"],
+        risk_class="presentational-ui-text", evidence={},
     )
     assert empty["allowed"] is False
     assert empty["prescribed_mode"] == "full"
@@ -694,268 +980,119 @@ def test_light_refuses_empty_unsafe_and_unproven_scope() -> None:
     unsafe = gate.build_plan(
         "light",
         ["../outside.py"],
-        base=BASE,
-        tip=TIP,
-        changed_status={"../outside.py": "M"},
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
+        risk_class="presentational-ui-text",
         evidence={},
     )
     assert unsafe["allowed"] is False
-    assert "safe repo-relative path" in unsafe["reason"]
+    assert "canonical repo-relative Git path" in unsafe["reason"]
 
-    unproven = build_light(
-        [UI_PATH],
+    duplicate = gate.build_plan(
+        "light",
+        [UI_PATH, UI_PATH],
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
         risk_class="presentational-ui-text",
-        diff_text=line_patch(UI_PATH, 1, 1, "a", "b"),
-        status={UI_PATH: "M"},
         evidence={},
     )
-    # Missing evidence is refused; removing status proof is refused earlier.
-    assert unproven["allowed"] is False
-    no_status = gate.build_plan(
+    assert duplicate["allowed"] is False
+    assert "duplicate declared changed paths" in duplicate["reason"]
+
+
+def test_light_refuses_omitted_extra_and_added_test_scope(
+    light_scopes: dict[str, dict], tmp_path: Path
+) -> None:
+    scope = light_scopes["ui"]
+    evidence, _ = make_evidence(tmp_path, scope["identity"])
+    omitted = gate.build_plan(
         "light",
         [UI_PATH],
-        base=BASE,
-        tip=TIP,
-        changed_status=None,
-        diff_digest=independent_digest(line_patch(UI_PATH, 1, 1, "a", "b")),
-        diff_text=line_patch(UI_PATH, 1, 1, "a", "b"),
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
         risk_class="presentational-ui-text",
-        evidence={},
-    )
-    assert no_status["allowed"] is False
-    assert "status proof" in no_status["reason"]
-
-
-def test_light_refuses_omitted_extra_and_incomplete_diff_scope() -> None:
-    changed = [UI_PATH, EXISTING_TEST]
-    status = {path: "M" for path in changed}
-    diff_text = (
-        line_patch(UI_PATH, 1, 1, "a", "b") + generic_patch(EXISTING_TEST)
-    )
-
-    omitted = build_light(
-        changed,
-        risk_class="presentational-ui-text",
-        diff_text=diff_text,
-        status={**status, "core/state_service.py": "M"},
+        evidence=evidence,
     )
     assert omitted["allowed"] is False
-    assert "omitted changed path core/state_service.py" in omitted["reason"]
-    assert omitted["offending_path"] == "core/state_service.py"
+    assert EXISTING_TEST in omitted["reason"]
+    assert "omitted changed path" in omitted["reason"]
 
-    extra_path = "core/random_edit.py"
-    status_extra = {**status, extra_path: "M"}
-    extra = build_light(
-        changed + [extra_path],
+    extra = gate.build_plan(
+        "light",
+        scope["changed_paths"] + [DOC_PATH],
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
         risk_class="presentational-ui-text",
-        diff_text=diff_text + generic_patch(extra_path),
-        status=status_extra,
-        evidence=make_evidence(
-            changed + [extra_path], status_extra, diff_text + generic_patch(extra_path)
-        ),
+        evidence=evidence,
     )
     assert extra["allowed"] is False
-    assert extra_path in extra["reason"]
-    assert extra["prescribed_mode"] == "full"
+    assert DOC_PATH in extra["reason"]
+    assert "not in the complete base..tip diff" in extra["reason"]
 
-    missing_hunk = build_light(
-        changed,
-        risk_class="presentational-ui-text",
-        diff_text=generic_patch(EXISTING_TEST),
-        status=status,
-        evidence=make_evidence(changed, status, generic_patch(EXISTING_TEST)),
-    )
-    assert missing_hunk["allowed"] is False
-    assert "no provable text diff hunk" in missing_hunk["reason"]
-
-
-@pytest.mark.parametrize("code", ["A", "D", "R100", "T"])
-def test_light_refuses_non_modification_status_as_scope_expansion(code: str) -> None:
-    changed = [UI_PATH]
-    status = {UI_PATH: code}
-    diff_text = line_patch(UI_PATH, 1, 1, "a", "b")
-    plan = build_light(
-        changed,
-        risk_class="presentational-ui-text",
-        diff_text=diff_text,
-        status=status,
-        evidence=make_evidence(changed, status, diff_text),
-    )
-    assert plan["allowed"] is False
-    assert "expand scope" in plan["reason"]
-    assert plan["prescribed_mode"] == "full"
-    assert plan["jobs"] == []
-
-
-def test_light_refuses_added_test_file_and_affected_test_bypass() -> None:
     new_test = "tests/unit/test_new_light_path.py"
-    changed = [UI_PATH, EXISTING_TEST, new_test]
-    status = {UI_PATH: "M", EXISTING_TEST: "M", new_test: "A"}
-    diff_text = (
-        line_patch(UI_PATH, 1, 1, "a", "b")
-        + generic_patch(EXISTING_TEST)
-        + line_patch(new_test, 1, 1, "old", "new")
+    added_scope = make_repo(
+        tmp_path / "added",
+        {UI_PATH: "a { color: black; }\n", EXISTING_TEST: TEST_OLD},
+        {UI_PATH: "a { color: white; }\n", EXISTING_TEST: TEST_NEW, new_test: TEST_OLD},
     )
-    declared_added = build_light(
-        changed,
+    evidence_added, _ = make_evidence(tmp_path / "ev2", added_scope["identity"])
+    added = gate.build_plan(
+        "light",
+        added_scope["changed_paths"],
+        root=added_scope["repo"],
+        base=added_scope["base"],
+        tip=added_scope["tip"],
         risk_class="presentational-ui-text",
-        diff_text=diff_text,
-        status=status,
-        evidence=make_evidence(
-            changed, status, diff_text, affected_tests=[EXISTING_TEST, new_test]
-        ),
-    )
-    assert declared_added["allowed"] is False
-    assert new_test in declared_added["reason"]
-    assert "expand scope" in declared_added["reason"]
-
-    # Complete diff contains an added test, but caller declares only allowed file.
-    changed_existing = [UI_PATH, EXISTING_TEST]
-    status_existing = {path: "M" for path in changed_existing}
-    omitted_added = build_light(
-        changed_existing,
-        risk_class="presentational-ui-text",
-        diff_text=diff_text,
-        status=status,
-    )
-    assert omitted_added["allowed"] is False
-    assert new_test in omitted_added["reason"]
-    assert "omitted changed path" in omitted_added["reason"]
-
-    # Added test supplied only as affected-test is still caught by complete diff.
-    evidence_added = make_evidence(
-        changed_existing,
-        status_existing,
-        diff_text,
-        affected_tests=[new_test],
-    )
-    added_only = build_light(
-        changed_existing,
-        risk_class="presentational-ui-text",
-        diff_text=diff_text,
-        status=status_existing,
         evidence=evidence_added,
     )
-    assert added_only["allowed"] is False
-    assert new_test in added_only["reason"]
+    assert added["allowed"] is False
+    assert new_test in added["reason"]
+    assert "expand scope" in added["reason"]
 
-    # Nonexistent test supplied only as affected-test is refused by evidence.
-    clean_diff = line_patch(UI_PATH, 1, 1, "a", "b") + generic_patch(EXISTING_TEST)
-    evidence_missing = make_evidence(
-        changed_existing,
-        status_existing,
-        clean_diff,
-        affected_tests=["tests/unit/test_does_not_exist.py"],
-    )
-    missing_only = build_light(
-        changed_existing,
+
+def test_light_refuses_scope_expansion_and_mismatched_class(
+    light_scopes: dict[str, dict], tmp_path: Path
+) -> None:
+    scope = light_scopes["provider"]
+    evidence, _ = make_evidence(tmp_path, scope["identity"])
+    mismatch = gate.build_plan(
+        "light",
+        scope["changed_paths"],
+        root=scope["repo"],
+        base=scope["base"],
+        tip=scope["tip"],
         risk_class="presentational-ui-text",
-        diff_text=clean_diff,
-        status=status_existing,
-        evidence=evidence_missing,
+        evidence=evidence,
     )
-    assert missing_only["allowed"] is False
-    assert "affected_tests" in missing_only["missing_evidence"]
-
-
-def test_light_refuses_scope_expansion_extra_path_outside_declared_class() -> None:
-    changed = [UI_PATH, PROVIDER_PATH]
-    status = {path: "M" for path in changed}
-    diff_text = line_patch(UI_PATH, 1, 1, "a", "b") + line_patch(
-        PROVIDER_PATH, 2, 2, "    return False", "    return True"
-    )
-    plan = build_light(
-        changed,
-        risk_class="presentational-ui-text",
-        diff_text=diff_text,
-        status=status,
-        old_sources={PROVIDER_PATH: PROVIDER_OLD},
-        new_sources={PROVIDER_PATH: PROVIDER_NEW},
-        evidence=make_evidence(changed, status, diff_text),
-    )
-    assert plan["allowed"] is False
-    assert plan["offending_path"] == PROVIDER_PATH
-    assert "outside the declared low-risk class" in plan["reason"]
-
-
-def test_light_refuses_declared_class_not_matching_any_path() -> None:
-    changed = [DOC_PATH]
-    status = {DOC_PATH: "M"}
-    diff_text = generic_patch(DOC_PATH)
-    plan = build_light(
-        changed,
-        risk_class="presentational-ui-text",
-        diff_text=diff_text,
-        status=status,
-        evidence=make_evidence(changed, status, diff_text, affected_tests=[EXISTING_TEST]),
-    )
-    assert plan["allowed"] is False
-    assert "no changed path belongs to declared low-risk class" in plan["reason"]
-    assert plan["prescribed_mode"] == "full"
-
-
-def test_light_refuses_unverified_equal_or_mismatched_revisions() -> None:
-    changed, status, diff_text, old_sources, new_sources = ui_scope()
-    for base, tip in ((BASE, BASE), ("HEAD", TIP), ("not-a-sha", TIP), (BASE, "2" * 8)):
-        plan = build_light(
-            changed,
-            risk_class="presentational-ui-text",
-            diff_text=diff_text,
-            status=status,
-            evidence=make_evidence(changed, status, diff_text, base=base, tip=tip),
-            base=base,
-            tip=tip,
-        )
-        assert plan["allowed"] is False, (base, tip, plan)
-        assert "two distinct verified base and tip" in plan["reason"]
-
-
-def test_light_refuses_missing_or_mismatched_complete_diff_digest() -> None:
-    changed, status, diff_text, _, _ = ui_scope()
-    evidence = make_evidence(changed, status, diff_text)
-    for bad_digest in (None, "", "0" * 64, "not-a-digest"):
-        plan = build_light(
-            changed,
-            risk_class="presentational-ui-text",
-            diff_text=diff_text,
-            status=status,
-            evidence=evidence,
-            diff_digest=bad_digest,
-        )
-        assert plan["allowed"] is False, bad_digest
-        assert "diff digest" in plan["reason"]
-        assert plan["prescribed_mode"] == "full"
+    assert mismatch["allowed"] is False
+    assert PROVIDER_PATH in mismatch["reason"]
+    assert "outside the declared low-risk class" in mismatch["reason"]
 
 
 @pytest.mark.parametrize(
     "key",
     [
         "diff_id",
-        "reviewed_diff_id",
         "failure_reproduction",
         "affected_tests",
-        "author",
-        "reviewer",
-        "review_verdict",
+        "review",
         "smoke_verification",
         "rollback_plan",
         "full_regression_record",
     ],
 )
-def test_light_requires_every_same_diff_evidence_and_review_marker(key: str) -> None:
-    changed = [LOCAL_PATH, EXISTING_TEST]
-    status = {path: "M" for path in changed}
-    diff_text = line_patch(LOCAL_PATH, 2, 2, "    return 'old'", "    return 'new'") + generic_patch(EXISTING_TEST)
-    evidence = make_evidence(changed, status, diff_text)
+def test_light_requires_every_bound_evidence_key(
+    light_scopes: dict[str, dict], tmp_path: Path, key: str
+) -> None:
+    scope = light_scopes["local"]
+    evidence, _ = make_evidence(tmp_path, scope["identity"])
     evidence.pop(key)
     plan = build_light(
-        changed,
-        risk_class="local-non-shared-state-edit",
-        diff_text=diff_text,
-        status=status,
-        old_sources={LOCAL_PATH: LOCAL_OLD},
-        new_sources={LOCAL_PATH: LOCAL_NEW},
-        evidence=evidence,
+        scope, risk_class="local-non-shared-state-edit", evidence=evidence
     )
     assert plan["allowed"] is False, plan
     assert key in plan["missing_evidence"]
@@ -963,197 +1100,236 @@ def test_light_requires_every_same_diff_evidence_and_review_marker(key: str) -> 
     assert plan["jobs"] == []
 
 
-def test_light_requires_independent_author_and_approval_verdict() -> None:
-    changed, status, diff_text, old_sources, new_sources = local_scope()
-    same_author = make_evidence(
-        changed, status, diff_text, author="same-person", reviewer="Same-Person"
-    )
-    plan = build_light(
-        changed,
-        risk_class="local-non-shared-state-edit",
-        diff_text=diff_text,
-        status=status,
-        old_sources=old_sources,
-        new_sources=new_sources,
-        evidence=same_author,
-    )
-    assert plan["allowed"] is False
-    assert "independent_review" in plan["missing_evidence"]
-
-    for verdict in (None, "", "requested", "changes_requested", "none", "approved "):
-        evidence = make_evidence(changed, status, diff_text, review_verdict=verdict)
-        plan = build_light(
-            changed,
-            risk_class="local-non-shared-state-edit",
-            diff_text=diff_text,
-            status=status,
-            old_sources=old_sources,
-            new_sources=new_sources,
-            evidence=evidence,
-        )
-        if verdict == "approved ":
-            assert plan["allowed"] is True, plan
-        else:
-            assert plan["allowed"] is False, (verdict, plan)
-            assert "review_verdict" in plan["missing_evidence"]
-
-    for field in ("diff_id", "reviewed_diff_id"):
-        evidence = make_evidence(
-            changed, status, diff_text, **{field: "0" * 64}
-        )
-        plan = build_light(
-            changed,
-            risk_class="local-non-shared-state-edit",
-            diff_text=diff_text,
-            status=status,
-            old_sources=old_sources,
-            new_sources=new_sources,
-            evidence=evidence,
-        )
-        assert plan["allowed"] is False
-        assert field in plan["missing_evidence"]
-
-
 @pytest.mark.parametrize(
-    ("key", "replacement"),
+    ("role", "mutator"),
     [
         pytest.param(
             "failure_reproduction",
-            {"reference": REFERENCE, "outcome": "none"},
-            id="failure-none",
+            lambda p, i: make_evidence(
+                p, i, records={"failure_reproduction": {"diff_id": "0" * 64}}
+            ),
+            id="failure-wrong-diff-binding",
         ),
         pytest.param(
             "failure_reproduction",
-            {"reference": REFERENCE, "outcome": "failed"},
-            id="failure-failed",
+            lambda p, i: make_evidence(
+                p, i, records={"failure_reproduction": {"outcome": "none"}}
+            ),
+            id="failure-negative-record-outcome",
         ),
         pytest.param(
             "failure_reproduction",
-            {"reference": "no/such/file.log", "outcome": "reproduced_before_fix"},
-            id="failure-missing-reference",
+            lambda p, i: make_evidence(
+                p, i, outcomes={"failure_reproduction": "failed"}
+            ),
+            id="failure-failed-evidence-outcome",
         ),
         pytest.param(
             "failure_reproduction",
-            {"reference": "none", "outcome": "reproduced_before_fix"},
-            id="failure-negative-reference",
+            lambda p, i: make_evidence(
+                p, i, raw_text={"failure_reproduction": "this is a README, not JSON\n"}
+            ),
+            id="failure-non-json-readme",
+        ),
+        pytest.param(
+            "failure_reproduction",
+            lambda p, i: make_evidence(
+                p, i, refs={"failure_reproduction": str(p / "missing.json")}
+            ),
+            id="failure-missing-file",
         ),
         pytest.param(
             "smoke_verification",
-            {"reference": REFERENCE, "outcome": "failed"},
-            id="smoke-failed",
+            lambda p, i: make_evidence(
+                p, i, records={"smoke_verification": {"outcome": "failed"}}
+            ),
+            id="smoke-failed-record",
         ),
         pytest.param(
             "smoke_verification",
-            {"reference": "no/such/smoke.log", "outcome": "passed"},
-            id="smoke-missing-reference",
+            lambda p, i: make_evidence(
+                p, i, raw_text={"smoke_verification": "plain text\n"}
+            ),
+            id="smoke-non-json",
+        ),
+        pytest.param(
+            "review",
+            lambda p, i: make_evidence(
+                p, i, records={"review": {"outcome": "changes_requested"}}
+            ),
+            id="review-not-approved",
+        ),
+        pytest.param(
+            "review",
+            lambda p, i: make_evidence(
+                p, i, records={"review": {"author": "same", "reviewer": "Same"}}
+            ),
+            id="review-same-author",
+        ),
+        pytest.param(
+            "review",
+            lambda p, i: make_evidence(
+                p, i, records={"review": {"author": "none"}}
+            ),
+            id="review-negative-author",
+        ),
+        pytest.param(
+            "review",
+            lambda p, i: make_evidence(
+                p, i, records={"review": {"diff_id": "f" * 64}}
+            ),
+            id="review-wrong-diff-binding",
         ),
         pytest.param(
             "rollback_plan",
-            {"reference": "none", "status": "available"},
-            id="rollback-negative-reference",
-        ),
-        pytest.param(
-            "rollback_plan",
-            {"reference": "revert", "status": "unavailable"},
+            lambda p, i: make_evidence(
+                p, i, records={"rollback_plan": {"outcome": "unavailable"}}
+            ),
             id="rollback-unavailable",
         ),
         pytest.param(
-            "full_regression_record",
-            {"reference": "never", "status": "recorded"},
-            id="full-regression-never-reference",
+            "rollback_plan",
+            lambda p, i: make_evidence(
+                p, i, refs={"rollback_plan": str(p / "no-such-rollback.json")}
+            ),
+            id="rollback-missing-file",
         ),
         pytest.param(
             "full_regression_record",
-            {"reference": "batched", "status": "never"},
-            id="full-regression-never-status",
+            lambda p, i: make_evidence(
+                p, i, records={"full_regression_record": {"outcome": "never"}}
+            ),
+            id="full-regression-never",
         ),
         pytest.param(
-            "author",
-            "none",
-            id="author-none",
+            "full_regression_record",
+            lambda p, i: make_evidence(
+                p,
+                i,
+                records={"full_regression_record": {"binding": "wrong"}},
+            ),
+            id="deferred-full-regression-missing-binding",
         ),
         pytest.param(
-            "reviewer",
-            "unknown",
-            id="reviewer-placeholder",
-        ),
-        pytest.param(
-            "affected_tests",
-            [],
-            id="affected-tests-empty",
-        ),
-        pytest.param(
-            "affected_tests",
-            ["tests/unit/test_does_not_exist.py"],
-            id="affected-test-nonexistent",
-        ),
-        pytest.param(
-            "affected_tests",
-            ["README.md"],
-            id="affected-test-not-pytest",
+            "full_regression_record",
+            lambda p, i: make_evidence(
+                p, i, refs={"full_regression_record": str(p / "missing.json")}
+            ),
+            id="full-regression-missing-file",
         ),
     ],
 )
-def test_light_refuses_negative_or_nonexistent_evidence(
-    key: str, replacement: object
+def test_light_refuses_invalid_or_unverifiable_evidence_records(
+    light_scopes: dict[str, dict], tmp_path: Path, role: str, mutator
 ) -> None:
-    changed, status, diff_text, old_sources, new_sources = local_scope()
-    evidence = make_evidence(
-        changed, status, diff_text, **{key: replacement}
-    )
+    scope = light_scopes["local"]
+    evidence, _ = mutator(tmp_path, scope["identity"])
     plan = build_light(
-        changed,
-        risk_class="local-non-shared-state-edit",
-        diff_text=diff_text,
-        status=status,
-        old_sources=old_sources,
-        new_sources=new_sources,
-        evidence=evidence,
+        scope, risk_class="local-non-shared-state-edit", evidence=evidence
     )
-    assert plan["allowed"] is False, (key, replacement, plan)
-    assert key in plan["missing_evidence"]
+    assert plan["allowed"] is False, (role, plan)
+    assert role in plan["missing_evidence"]
     assert plan["prescribed_mode"] == "full"
     assert plan["jobs"] == []
 
 
-def test_light_emergency_recovery_uses_short_gate_and_same_evidence_bar() -> None:
-    changed, status, diff_text, old_sources, new_sources = local_scope()
+def test_light_refuses_reused_record_file_for_distinct_roles(
+    light_scopes: dict[str, dict], tmp_path: Path
+) -> None:
+    scope = light_scopes["ui"]
+    evidence, paths = make_evidence(
+        tmp_path,
+        scope["identity"],
+        reuse={"smoke_verification": "failure_reproduction"},
+    )
+    assert paths["smoke_verification"] == paths["failure_reproduction"]
     plan = build_light(
-        changed,
+        scope, risk_class="presentational-ui-text", evidence=evidence
+    )
+    assert plan["allowed"] is False
+    assert "smoke_verification" in plan["missing_evidence"]
+    assert "reused" in plan["reason"]
+    assert plan["prescribed_mode"] == "full"
+
+
+def test_light_refuses_readme_as_both_failure_and_smoke_evidence(
+    light_scopes: dict[str, dict], tmp_path: Path
+) -> None:
+    scope = light_scopes["ui"]
+    readme = str(ROOT / "README.md")
+    evidence, _ = make_evidence(
+        tmp_path,
+        scope["identity"],
+        refs={
+            "failure_reproduction": readme,
+            "smoke_verification": readme,
+            "rollback_plan": str(tmp_path / "no-rollback.json"),
+            "full_regression_record": str(tmp_path / "no-full.json"),
+        },
+    )
+    evidence["review"]["reference"] = readme
+    plan = build_light(
+        scope,
+        risk_class="presentational-ui-text",
+        evidence=evidence,
+        emergency_recovery=True,
+    )
+    assert plan["allowed"] is False, plan
+    for role in (
+        "failure_reproduction",
+        "smoke_verification",
+        "review",
+        "rollback_plan",
+        "full_regression_record",
+    ):
+        assert role in plan["missing_evidence"]
+    assert plan["prescribed_mode"] == "full"
+
+
+def test_light_refuses_affected_test_bypass(
+    light_scopes: dict[str, dict], tmp_path: Path
+) -> None:
+    scope = light_scopes["ui"]
+    for fake in ("tests/unit/test_does_not_exist.py", "README.md"):
+        evidence, _ = make_evidence(tmp_path, scope["identity"])
+        evidence["affected_tests"] = [fake]
+        plan = build_light(
+            scope, risk_class="presentational-ui-text", evidence=evidence
+        )
+        assert plan["allowed"] is False, (fake, plan)
+        assert "affected_tests" in plan["missing_evidence"]
+
+
+def test_light_emergency_recovery_requires_same_valid_records(
+    light_scopes: dict[str, dict], tmp_path: Path
+) -> None:
+    scope = light_scopes["local"]
+    plan = build_light(
+        scope,
         risk_class="local-non-shared-state-edit",
-        diff_text=diff_text,
-        status=status,
-        old_sources=old_sources,
-        new_sources=new_sources,
+        tmp_path=tmp_path,
         emergency_recovery=True,
     )
     assert plan["allowed"] is True, plan
     verification = plan["merge_verification"]
     assert verification["emergency_recovery"] is True
     assert verification["post_recovery_full_regression_required"] is True
-    assert verification["full_regression_record"]["status"] == "recorded"
     assert verification["if_full_regression_red"] == "diagnose or roll back"
+    assert verification["full_regression_record"]["outcome"] == "deferred"
 
-    for key, replacement in (
-        ("failure_reproduction", {"reference": REFERENCE, "outcome": "none"}),
-        ("rollback_plan", {"reference": "revert", "status": "unavailable"}),
-        ("review_verdict", "none"),
-    ):
-        evidence = make_evidence(
-            changed, status, diff_text, **{key: replacement}
-        )
-        refused = build_light(
-            changed,
-            risk_class="local-non-shared-state-edit",
-            diff_text=diff_text,
-            status=status,
-            old_sources=old_sources,
-            new_sources=new_sources,
-            evidence=evidence,
-            emergency_recovery=True,
-        )
-        assert refused["allowed"] is False
-        assert key in refused["missing_evidence"]
+    evidence, _ = make_evidence(
+        tmp_path / "bad",
+        scope["identity"],
+        records={"rollback_plan": {"outcome": "unavailable"}},
+    )
+    refused = build_light(
+        scope,
+        risk_class="local-non-shared-state-edit",
+        evidence=evidence,
+        emergency_recovery=True,
+    )
+    assert refused["allowed"] is False
+    assert "rollback_plan" in refused["missing_evidence"]
 
 
 def test_light_refusal_keeps_existing_targeted_and_full_plans_unchanged() -> None:
@@ -1168,6 +1344,7 @@ def test_light_refusal_keeps_existing_targeted_and_full_plans_unchanged() -> Non
     assert job_names(targeted) == ["affected-tests"]
     assert targeted["allowed"] is True
     assert targeted["risk_tier"] == "targeted"
+    assert "diff_digest" not in targeted["traceability"]
 
     refused_targeted = gate.build_plan(
         "targeted",
@@ -1180,28 +1357,26 @@ def test_light_refusal_keeps_existing_targeted_and_full_plans_unchanged() -> Non
     assert refused_targeted["jobs"] == []
 
 
-def test_every_plan_carries_same_diff_traceability() -> None:
-    changed, status, diff_text, _, _ = ui_scope()
-    digest = independent_digest(diff_text)
-    identity = independent_identity(BASE, TIP, changed, status, digest)
+def test_every_plan_carries_same_diff_traceability(
+    light_scopes: dict[str, dict], tmp_path: Path
+) -> None:
+    scope = light_scopes["ui"]
     plan = build_light(
-        changed,
+        scope,
         risk_class="presentational-ui-text",
-        diff_text=diff_text,
-        status=status,
-        evidence=make_evidence(changed, status, diff_text),
+        tmp_path=tmp_path,
     )
     assert plan["allowed"] is True, plan
     trace = plan["traceability"]
     assert trace["mode"] == "light"
-    assert trace["base"] == BASE
-    assert trace["tip"] == TIP
-    assert trace["changed_paths"] == changed
+    assert trace["base"] == scope["base"]
+    assert trace["tip"] == scope["tip"]
+    assert trace["changed_paths"] == scope["changed_paths"]
     assert trace["risk_class"] == "presentational-ui-text"
     assert trace["risk_tier"] == "light"
     assert trace["classification_reasons"]
-    assert trace["diff_digest"] == digest
-    assert trace["diff_identity"] == identity
+    assert trace["diff_digest"] == scope["diff_digest"]
+    assert trace["diff_identity"] == scope["identity"]
 
     for mode in ("targeted", "merge", "full"):
         other = gate.build_plan(mode, [EXISTING_TEST], changed_status={EXISTING_TEST: "M"})
@@ -1211,88 +1386,54 @@ def test_every_plan_carries_same_diff_traceability() -> None:
         assert other["traceability"]["changed_paths"] == [EXISTING_TEST]
         assert len(other["traceability"]["diff_identity"]) == 64
 
-    same = independent_identity(BASE, TIP, changed, status, digest)
-    other_tip = independent_identity(BASE, "3" * 40, changed, status, digest)
+    same = independent_identity(
+        scope["base"],
+        scope["tip"],
+        scope["changed_paths"],
+        scope["changed_status"],
+        scope["diff_digest"],
+    )
+    other_tip = independent_identity(
+        scope["base"],
+        "3" * 40,
+        scope["changed_paths"],
+        scope["changed_status"],
+        scope["diff_digest"],
+    )
     other_content = independent_identity(
-        BASE, TIP, changed, status, independent_digest(diff_text + "\n")
+        scope["base"],
+        scope["tip"],
+        scope["changed_paths"],
+        scope["changed_status"],
+        independent_digest(scope["diff_text"] + "\n"),
     )
     assert len({same, other_tip, other_content}) == 3
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-
-
-def make_git_repo(tmp_path: Path) -> tuple[Path, str, str]:
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-q")
-    _git(repo, "config", "user.email", "test@example.invalid")
-    _git(repo, "config", "user.name", "Test")
-    files = {
-        PROVIDER_PATH: PROVIDER_OLD,
-        EXISTING_TEST: "def test_old():\n    assert 1\n",
-        "failure.log": "before fix: test failed\n",
-        "smoke.log": "short smoke passed\n",
-    }
-    for rel, content in files.items():
-        target = repo / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-q", "-m", "base")
-    base_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
-    (repo / PROVIDER_PATH).write_text(PROVIDER_NEW, encoding="utf-8")
-    (repo / EXISTING_TEST).write_text(
-        "def test_new():\n    assert 2\n", encoding="utf-8"
-    )
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-q", "-m", "tip")
-    tip_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
-    return repo, base_sha, tip_sha
-
-
-def test_cli_light_accepts_real_git_scope_with_independent_digest(tmp_path: Path) -> None:
-    repo, base_sha, tip_sha = make_git_repo(tmp_path)
-    diff_text = _git(
-        repo,
-        "diff",
-        "--binary",
-        "--full-index",
-        "--no-renames",
-        "--unified=0",
-        base_sha,
-        tip_sha,
-    ).stdout
-    digest = independent_digest(diff_text)
-    changed = [PROVIDER_PATH, EXISTING_TEST]
-    status = {path: "M" for path in changed}
-    identity = independent_identity(base_sha, tip_sha, changed, status, digest)
+def test_cli_light_accepts_real_git_scope_with_bound_records(
+    light_scopes: dict[str, dict], tmp_path: Path
+) -> None:
+    scope = light_scopes["provider"]
+    evidence, paths = make_evidence(tmp_path, scope["identity"])
     proc = cli(
         "--mode",
         "light",
         "--root",
-        str(repo),
+        str(scope["repo"]),
         "--base",
-        base_sha,
+        scope["base"],
         "--tip",
-        tip_sha,
+        scope["tip"],
         "--changed",
-        *changed,
+        *scope["changed_paths"],
         "--risk-class",
         "provider-error-classification",
         "--diff-id",
-        identity,
+        scope["identity"],
         "--reviewed-diff-id",
-        identity,
+        scope["identity"],
         "--failure-reference",
-        "failure.log",
+        str(paths["failure_reproduction"]),
         "--failure-outcome",
         "reproduced_before_fix",
         "--affected-test",
@@ -1303,53 +1444,50 @@ def test_cli_light_accepts_real_git_scope_with_independent_digest(tmp_path: Path
         "reviewer-b",
         "--review-verdict",
         "approved",
+        "--review-reference",
+        str(paths["review"]),
+        "--review-outcome",
+        "approved",
         "--smoke-reference",
-        "smoke.log",
+        str(paths["smoke_verification"]),
         "--smoke-outcome",
         "passed",
         "--rollback-reference",
-        "revert-commit",
+        str(paths["rollback_plan"]),
         "--rollback-status",
         "available",
         "--full-regression-reference",
-        "batch-2027",
+        str(paths["full_regression_record"]),
         "--full-regression-status",
-        "recorded",
+        "deferred",
     )
     assert proc.returncode == 0, proc.stderr
     plan = json.loads(proc.stdout)
     assert plan["allowed"] is True, plan
-    assert plan["traceability"]["base"] == base_sha
-    assert plan["traceability"]["tip"] == tip_sha
-    assert plan["traceability"]["diff_digest"] == digest
-    assert plan["traceability"]["diff_identity"] == identity
+    assert plan["traceability"]["base"] == scope["base"]
+    assert plan["traceability"]["tip"] == scope["tip"]
+    assert plan["traceability"]["diff_digest"] == scope["diff_digest"]
+    assert plan["traceability"]["diff_identity"] == scope["identity"]
     assert job_names(plan) == ["affected-tests"]
 
 
-def test_cli_light_refuses_omitted_paths_in_real_git_diff(tmp_path: Path) -> None:
-    repo, base_sha, tip_sha = make_git_repo(tmp_path)
-    (repo / "core" / "state_service.py").write_text("STATE = 1\n", encoding="utf-8")
-    (repo / "tests" / "unit" / "test_added.py").write_text(
-        "def test_added():\n    pass\n", encoding="utf-8"
-    )
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-q", "-m", "tip with state and added test")
-    tip_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+def test_cli_light_refuses_omitted_paths_in_real_git_diff(
+    light_scopes: dict[str, dict],
+) -> None:
+    scope = light_scopes["provider"]
     proc = cli(
         "--mode",
         "light",
         "--root",
-        str(repo),
+        str(scope["repo"]),
         "--base",
-        base_sha,
+        scope["base"],
         "--tip",
-        tip_sha,
+        scope["tip"],
         "--changed",
         PROVIDER_PATH,
         "--risk-class",
         "provider-error-classification",
-        "--affected-test",
-        "tests/unit/test_added.py",
     )
     assert proc.returncode == 0, proc.stderr
     plan = json.loads(proc.stdout)
@@ -1360,25 +1498,25 @@ def test_cli_light_refuses_omitted_paths_in_real_git_diff(tmp_path: Path) -> Non
 
 
 def test_cli_light_refuses_nonexistent_equal_and_non_ancestor_revisions(
-    tmp_path: Path,
+    light_scopes: dict[str, dict],
 ) -> None:
-    repo, base_sha, tip_sha = make_git_repo(tmp_path)
+    scope = light_scopes["provider"]
     for base_arg, tip_arg in (
-        (base_sha, tip_sha + "dead"),
-        (base_sha, base_sha),
-        (tip_sha, base_sha),
+        (scope["base"], scope["tip"] + "dead"),
+        (scope["base"], scope["base"]),
+        (scope["tip"], scope["base"]),
     ):
         proc = cli(
             "--mode",
             "light",
             "--root",
-            str(repo),
+            str(scope["repo"]),
             "--base",
             base_arg,
             "--tip",
             tip_arg,
             "--changed",
-            PROVIDER_PATH,
+            *scope["changed_paths"],
             "--risk-class",
             "provider-error-classification",
         )
@@ -1389,70 +1527,58 @@ def test_cli_light_refuses_nonexistent_equal_and_non_ancestor_revisions(
         assert plan["jobs"] == []
 
 
-def test_cli_light_refuses_invalid_evidence(tmp_path: Path) -> None:
-    repo, base_sha, tip_sha = make_git_repo(tmp_path)
-    diff_text = _git(
-        repo,
-        "diff",
-        "--binary",
-        "--full-index",
-        "--no-renames",
-        "--unified=0",
-        base_sha,
-        tip_sha,
-    ).stdout
-    digest = independent_digest(diff_text)
-    changed = [PROVIDER_PATH, EXISTING_TEST]
-    status = {path: "M" for path in changed}
-    identity = independent_identity(base_sha, tip_sha, changed, status, digest)
-    args = [
+def test_cli_light_refuses_invalid_evidence_records(
+    light_scopes: dict[str, dict], tmp_path: Path
+) -> None:
+    scope = light_scopes["provider"]
+    evidence, paths = make_evidence(
+        tmp_path,
+        scope["identity"],
+        records={"failure_reproduction": {"outcome": "none"}},
+    )
+    proc = cli(
         "--mode",
         "light",
         "--root",
-        str(repo),
+        str(scope["repo"]),
         "--base",
-        base_sha,
+        scope["base"],
         "--tip",
-        tip_sha,
+        scope["tip"],
         "--changed",
-        *changed,
+        *scope["changed_paths"],
         "--risk-class",
         "provider-error-classification",
         "--diff-id",
-        identity,
-        "--reviewed-diff-id",
-        identity,
+        scope["identity"],
         "--failure-reference",
-        "failure.log",
+        str(paths["failure_reproduction"]),
         "--failure-outcome",
-        "none",
+        "reproduced_before_fix",
         "--affected-test",
         EXISTING_TEST,
-        "--author",
-        "maker-a",
-        "--reviewer",
-        "reviewer-b",
-        "--review-verdict",
+        "--review-reference",
+        str(paths["review"]),
+        "--review-outcome",
         "approved",
         "--smoke-reference",
-        "smoke.log",
+        str(paths["smoke_verification"]),
         "--smoke-outcome",
-        "failed",
+        "passed",
         "--rollback-reference",
-        "revert-commit",
-        "--rollback-status",
-        "unavailable",
+        str(paths["rollback_plan"]),
+        "--rollback-outcome",
+        "available",
         "--full-regression-reference",
-        "never",
-        "--full-regression-status",
-        "never",
-    ]
-    proc = cli(*args)
+        str(paths["full_regression_record"]),
+        "--full-regression-outcome",
+        "deferred",
+    )
     assert proc.returncode == 0, proc.stderr
     plan = json.loads(proc.stdout)
     assert plan["allowed"] is False, plan
+    assert "failure_reproduction" in plan["missing_evidence"]
     assert plan["prescribed_mode"] == "full"
-    assert plan["jobs"] == []
 
 
 def test_cli_merge_and_full_do_not_require_git(monkeypatch: pytest.MonkeyPatch) -> None:

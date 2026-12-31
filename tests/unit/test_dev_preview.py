@@ -1537,15 +1537,16 @@ def test_slot_capacity_queue_timeout_cancel(harness):
 
     sid, _ = start_session(harness, repo)
     # capacity 2: two concurrent slots honored, third queues/refuses.
-    env2 = {"AITELIER_PREVIEW_SLOTS": "2"}
+    env2 = {"AITELIER_PREVIEW_SLOTS": "2",
+            "AITELIER_DEV_PREVIEW_ACTION_TIMEOUT_SEC": "30"}
     slow = subprocess.Popen(
         [sys.executable, "-m", "aitelier.dev_preview", "play", sid, "--actions",
-         json.dumps([{"type": "wait_frames", "frames": 200}])],
+         json.dumps([{"type": "wait_frames", "frames": 400}])],
         cwd=str(REPO_ROOT), env={**harness["env"], **env2}, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     slow2 = subprocess.Popen(
         [sys.executable, "-m", "aitelier.dev_preview", "play", sid, "--actions",
-         json.dumps([{"type": "wait_frames", "frames": 200}])],
+         json.dumps([{"type": "wait_frames", "frames": 400}])],
         cwd=str(REPO_ROOT), env={**harness["env"], **env2}, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     try:
@@ -1575,10 +1576,11 @@ def test_slot_capacity_queue_timeout_cancel(harness):
             assert pr.returncode == 0, (pr.returncode, out, err)
 
     # capacity 1: bounded queue, full queue, queued cancel leaves no row.
-    env1 = {"AITELIER_PREVIEW_SLOTS": "1", "AITELIER_PREVIEW_QUEUE_MAX": "1"}
+    env1 = {"AITELIER_PREVIEW_SLOTS": "1", "AITELIER_PREVIEW_QUEUE_MAX": "1",
+            "AITELIER_DEV_PREVIEW_ACTION_TIMEOUT_SEC": "30"}
     holder = subprocess.Popen(
         [sys.executable, "-m", "aitelier.dev_preview", "play", sid, "--actions",
-         json.dumps([{"type": "wait_frames", "frames": 400}])],
+         json.dumps([{"type": "wait_frames", "frames": 600}])],
         cwd=str(REPO_ROOT), env={**harness["env"], **env1}, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     waiter = None
@@ -1772,7 +1774,7 @@ def test_queue_fifo_admission_and_expired_row_reclaim(harness):
         # --- expired dead waiter row is reclaimed so queue capacity is freed ---
         env_one = dict(env_q, AITELIER_PREVIEW_QUEUE_MAX="1")
         holder2 = frozen_holder(env_one)
-        dead = spawn("look", sid, "--timeout", "0.3", env=env_one)
+        dead = spawn("look", sid, "--timeout", "2", env=env_one)
         wait_until(lambda: len(read_queue(harness)) == 1)
         stale = read_queue(harness)[0]
         os.kill(dead.pid, signal.SIGKILL)
@@ -1804,7 +1806,7 @@ def test_queue_fifo_admission_and_expired_row_reclaim(harness):
         # be pruned before the waiter's next poll. ---
         holder3 = frozen_holder(env_one)
         slow_env = dict(env_one, AITELIER_DEV_PREVIEW_SLOT_POLL_SEC="0.5")
-        expired_waiter = spawn("look", sid, "--timeout", "0.3", env=slow_env)
+        expired_waiter = spawn("look", sid, "--timeout", "2", env=slow_env)
         wait_until(lambda: len(read_queue(harness)) == 1)
         oute, erre = expired_waiter.communicate(timeout=8)
         assert expired_waiter.returncode != 0

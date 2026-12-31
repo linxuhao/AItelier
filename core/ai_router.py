@@ -288,14 +288,21 @@ def reset_endpoint_cooldowns() -> None:
 
 
 def _is_spent_credit(err) -> bool:
-    """Known HTTP 400 account-credit / entitlement refusals.
+    """Known account-credit / entitlement refusals.
 
-    LiteLLM also uses BadRequestError for malformed requests. Keep the known
-    refusal phrases narrow: merely mentioning a subscription is not enough.
+    A spent Vercel Token Pass is returned as a bare LiteLLM APIError on the
+    OpenAI-compatible endpoint, not necessarily BadRequestError or a 429.
+    Recognise its exact provider refusal, rather than treating every APIError
+    as a provider failure: malformed requests must not traverse the route.
     """
+    message = str(err).lower()
+    if (isinstance(err, litellm.exceptions.APIError)
+            and str(getattr(err, "llm_provider", "") or "").lower() in ("openai", "vercel")
+            and "your vercel token pass credits are used up until your next billing cycle" in message
+            and "token pass requests fail rather than falling back to ai gateway credits" in message):
+        return True
     if not isinstance(err, litellm.exceptions.BadRequestError):
         return False
-    message = str(err).lower()
     return ("credit balance is too low" in message
             or "does not have a valid codingplan subscription, "
                "or your subscription has expired" in message)
@@ -1741,7 +1748,8 @@ class AIGateway:
                 # Spent Anthropic credit, an observed Anthropic API spend-limit
                 # refusal and invalid/expired Ark CodingPlan entitlement arrive
                 # as 400s: endpoint failures dressed as request errors. So is a
-                # model the provider retired. Reuse the bounded candidate walk
+                # spent Vercel Token Pass or a model the provider retired.
+                # Reuse the bounded candidate walk
                 # and cooldown.
                 if (_is_spent_credit(e) or is_spend_limit_refusal(e)
                         or _is_retired_model(e)):

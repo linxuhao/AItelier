@@ -10,9 +10,9 @@ from types import SimpleNamespace
 
 from .config import MAX_TIMEOUT_SEC, PreviewError, load_config
 from .envelope import (base_envelope, emit_envelope, sanitize_text)
-from .session import (CommandContext, _public_slot, cmd_check, cmd_health,
-                      cmd_logs, cmd_look, cmd_play, cmd_reload, cmd_start,
-                      cmd_stop, watch_main)
+from .session import (CommandContext, _attach_reconciliation_from_session,
+                      _public_slot, cmd_check, cmd_health, cmd_logs, cmd_look,
+                      cmd_play, cmd_reload, cmd_start, cmd_stop, watch_main)
 from .slots import CancelToken
 
 
@@ -171,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         exc = PreviewError("cancelled", "cancelled/not rendered",
                            blocked_by="cancelled", status="refused",
                            error="preview request cancelled", exit_code=130)
+        _attach_reconciliation_from_session(exc, ctx.session, persisted=True)
         env = _error_envelope(cfg, args.command, ctx.operation_id, exc,
                               session=ctx.session,
                               requested_session=ctx.requested_session,

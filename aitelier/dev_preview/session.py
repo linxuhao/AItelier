@@ -419,6 +419,100 @@ def _close_registration_fd(fd) -> None:
         pass
 
 
+def _attach_cleanup_facts(target: BaseException, stop_res: dict, *,
+                           persisted: bool | None = None) -> dict:
+    """Attach truthful cleanup/reconciliation facts to any exception."""
+    extra = getattr(target, "extra", None)
+    if not isinstance(extra, dict):
+        extra = {}
+        try:
+            setattr(target, "extra", extra)
+        except Exception:
+            return {}
+    if not stop_res.get("stopped"):
+        extra["residual_processes"] = list(stop_res.get("residual_processes") or [])
+        extra["residual_records"] = list(stop_res.get("residual_records") or [])
+        extra["cleanup_confirmed"] = False
+        if persisted is not None:
+            extra["residuals_persisted"] = bool(persisted)
+        try:
+            setattr(target, "needs_reconciliation", True)
+        except Exception:
+            pass
+    else:
+        extra.setdefault("cleanup_confirmed", True)
+        if persisted is not None:
+            extra.setdefault("residuals_persisted", bool(persisted))
+    return extra
+
+
+def _runtime_residual_lists(runtime: dict | None) -> tuple[list, list]:
+    if not isinstance(runtime, dict):
+        return [], []
+    if not (runtime.get("residual_unconfirmed") or
+            runtime.get("residual_processes") or
+            runtime.get("residual_records")):
+        return [], []
+    records = [dict(p) for p in (runtime.get("residual_records") or [])
+               if isinstance(p, dict)]
+    procs = [dict(p) for p in (runtime.get("residual_processes") or [])
+             if isinstance(p, dict)]
+    if not records:
+        records = [dict(p) for p in (runtime.get("processes") or [])
+                   if isinstance(p, dict)]
+    if not procs:
+        procs = [dict(p) for p in records]
+    return procs, records
+
+
+def _merge_residual_lists(procs_a, records_a, procs_b, records_b
+                          ) -> tuple[list, list]:
+    def merge(first, second):
+        out: list = []
+        seen: set = set()
+        for item in list(first or []) + list(second or []):
+            if not isinstance(item, dict):
+                continue
+            key = (item.get("role"), item.get("pid"), item.get("pgid"))
+            if key in seen:
+                continue
+            out.append(dict(item))
+            seen.add(key)
+        return out
+    procs = merge(procs_a, procs_b)
+    records = merge(records_a, records_b)
+    if not records:
+        records = [dict(p) for p in procs]
+    if not procs:
+        procs = [dict(r) for r in records]
+    return procs, records
+
+
+def _attach_reconciliation_from_session(target: BaseException, session: dict | None,
+                                        *, persisted: bool = True
+                                        ) -> BaseException:
+    rt = (session or {}).get("runtime") if isinstance(session, dict) else None
+    procs, records = _runtime_residual_lists(rt)
+    if not procs and not records:
+        return target
+    extra = getattr(target, "extra", None)
+    if not isinstance(extra, dict):
+        extra = {}
+        try:
+            setattr(target, "extra", extra)
+        except Exception:
+            return target
+    extra["residual_processes"] = procs
+    extra["residual_records"] = records
+    extra["cleanup_confirmed"] = False
+    extra["residuals_persisted"] = bool(persisted)
+    try:
+        setattr(target, "needs_reconciliation", True)
+    except Exception:
+        pass
+    return target
+
+
 def _cleanup_failed_registration(cfg: Config, runtime: dict, sdir: Path,
                                  sid: str, mode: str,
                                  exc: BaseException) -> dict:
@@ -434,17 +528,14 @@ def _cleanup_failed_registration(cfg: Config, runtime: dict, sdir: Path,
                     "residual_records": records}
     if isinstance(exc, PreviewError):
         err = exc
+        _attach_cleanup_facts(err, stop_res)
     else:
         err = PreviewError(
             "runtime_start_failed",
             f"watcher registration failed: {type(exc).__name__}",
             status="failed", blocked_by="runtime_absent")
-    if not stop_res.get("stopped"):
-        err.extra["residual_processes"] = \
-            stop_res.get("residual_processes") or []
-        err.extra["residual_records"] = \
-            stop_res.get("residual_records") or []
-        err.needs_reconciliation = True
+        _attach_cleanup_facts(err, stop_res)
+        _attach_cleanup_facts(exc, stop_res)
     return _failed_runtime_from_exc(err, mode)
 
 
@@ -464,6 +555,10 @@ def _runtime_ready_verified(cfg: Config, runtime: dict, sdir: Path,
         data = json.loads(ready_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         return False
+    # Recheck liveness after the final ready.json read so an exit during that
+    # read cannot be reported as a live runtime.
+    if not runtime_alive(runtime, cfg, sdir, sid):
+        return False
     procs = runtime.get("processes") or []
     godot = next((p for p in procs
                   if isinstance(p, dict) and p.get("role") == "godot"), None)
@@ -473,11 +568,61 @@ def _runtime_ready_verified(cfg: Config, runtime: dict, sdir: Path,
             data.get("generation") == runtime.get("generation"))
 
 
+def _verify_success_boundary(cfg: Config, runtime: dict, sdir: Path,
+                             sid: str, mode: str, deadline: float | None, *,
+                             require_watcher: bool = True) -> None:
+    """Recheck liveness/readiness and the deadline at the success boundary."""
+    def _fail(detail: str) -> None:
+        raise PreviewError("runtime_start_failed", detail,
+                           status="failed", blocked_by="runtime_absent")
+
+    def _check_deadline() -> None:
+        if deadline is None:
+            if require_watcher:
+                _fail("watcher registration deadline is missing")
+            return
+        try:
+            dl = float(deadline)
+        except (TypeError, ValueError):
+            _fail("watcher registration deadline is invalid")
+        now = time.monotonic()
+        upper = now + float(cfg.start_wait_sec)
+        if not math.isfinite(dl) or not math.isfinite(upper):
+            _fail("watcher registration deadline is not finite")
+        if now >= min(dl, upper):
+            _fail("watcher registration deadline exceeded before start success")
+
+    _check_deadline()
+    if not _runtime_ready_verified(cfg, runtime, sdir, sid):
+        _check_deadline()
+        _fail("runtime exited before start success")
+    _check_deadline()
+    if require_watcher and not watcher_alive(runtime, cfg, sdir, sid):
+        _check_deadline()
+        _fail("watcher exited before start success")
+    _check_deadline()
+    if mode == "windowed":
+        procs = runtime.get("processes") or []
+        xvfb = next((p for p in procs
+                     if isinstance(p, dict) and p.get("role") == "xvfb"), None)
+        if xvfb is None or verify_process_record(
+                xvfb, cfg, sdir, sid,
+                display=runtime.get("display"))["status"] != "live":
+            _check_deadline()
+            _fail("display helper exited before start success")
+        _check_deadline()
+    if not _runtime_ready_verified(cfg, runtime, sdir, sid):
+        _check_deadline()
+        _fail("runtime exited before start success")
+    _check_deadline()
+
+
 def _launch_runtime(cfg: Config, sdir: Path, session_id: str, generation: int,
                     mode: str) -> dict:
     """Start runtime + registered resident watcher; verify all live identities."""
     runtime = start_runtime(cfg, sdir, session_id, generation, mode)
     registration_fd = None
+    watcher = None
     try:
         watcher_launch_started = time.monotonic()
         watcher = start_watcher(cfg, sdir, session_id)
@@ -491,55 +636,73 @@ def _launch_runtime(cfg: Config, sdir: Path, session_id: str, generation: int,
                                         configured_upper)
         if not math.isfinite(float(registration_deadline)):
             registration_deadline = None
-    except BaseException as exc:
-        _close_registration_fd(registration_fd)
-        stop_res = stop_runtime(cfg, runtime, "runtime_start_failed",
-                                session_dir=sdir, session_id=session_id,
-                                display=runtime.get("display"))
-        if isinstance(exc, PreviewError):
-            if not stop_res.get("stopped"):
-                exc.extra["residual_processes"] = stop_res.get("residual_processes") or []
-                exc.extra["residual_records"] = stop_res.get("residual_records") or []
-                exc.needs_reconciliation = True
-            raise
-        wrapped = PreviewError("runtime_start_failed",
-                               f"watcher start failed: {exc}",
+        procs = list(runtime.get("processes") or [])
+        procs.append(watcher)
+        runtime["processes"] = procs
+        godot_live = runtime_alive(runtime, cfg, sdir, session_id)
+        watch_live = watcher_alive(runtime, cfg, sdir, session_id)
+        xvfb_live = True
+        if mode == "windowed":
+            xvfb = next((p for p in procs if p.get("role") == "xvfb"), None)
+            xvfb_live = xvfb is not None and verify_process_record(
+                xvfb, cfg, sdir, session_id,
+                display=runtime.get("display"))["status"] == "live"
+        if not (godot_live and watch_live and xvfb_live):
+            raise PreviewError("runtime_start_failed",
+                               "runtime/watcher readiness verification failed",
                                status="failed", blocked_by="runtime_absent")
-        if not stop_res.get("stopped"):
-            wrapped.extra["residual_processes"] = stop_res.get("residual_processes") or []
-            wrapped.extra["residual_records"] = stop_res.get("residual_records") or []
-            wrapped.needs_reconciliation = True
-        raise wrapped from exc
-    procs = list(runtime.get("processes") or [])
-    procs.append(watcher)
-    runtime["processes"] = procs
-    godot_live = runtime_alive(runtime, cfg, sdir, session_id)
-    watch_live = watcher_alive(runtime, cfg, sdir, session_id)
-    xvfb_live = True
-    if mode == "windowed":
-        xvfb = next((p for p in procs if p.get("role") == "xvfb"), None)
-        xvfb_live = xvfb is not None and verify_process_record(
-            xvfb, cfg, sdir, session_id,
-            display=runtime.get("display"))["status"] == "live"
-    if not (godot_live and watch_live and xvfb_live):
-        _close_registration_fd(registration_fd)
-        stop_res = stop_runtime(cfg, runtime, "runtime_start_failed",
-                                session_dir=sdir, session_id=session_id,
-                                display=runtime.get("display"))
-        err = PreviewError("runtime_start_failed",
-                           "runtime/watcher readiness verification failed",
-                           status="failed", blocked_by="runtime_absent")
-        if not stop_res.get("stopped"):
-            err.extra["residual_processes"] = stop_res.get("residual_processes") or []
-            err.extra["residual_records"] = stop_res.get("residual_records") or []
-            err.needs_reconciliation = True
-        raise err
-    if registration_deadline is not None:
-        runtime["_registration_deadline"] = registration_deadline
-    if registration_fd is not None:
-        runtime["_registration_fd"] = registration_fd
-    return runtime
-
+        if registration_deadline is not None:
+            runtime["_registration_deadline"] = registration_deadline
+        if registration_fd is not None:
+            runtime["_registration_fd"] = registration_fd
+            registration_fd = None
+        return runtime
+    except BaseException as exc:
+        fds: list[int] = []
+        if isinstance(registration_fd, int) and registration_fd >= 0:
+            fds.append(registration_fd)
+            registration_fd = None
+        if watcher is not None:
+            try:
+                watcher.pop("_registration_deadline", None)
+                wfd = watcher.pop("_registration_fd", None)
+            except Exception:
+                wfd = None
+            if isinstance(wfd, int) and not isinstance(wfd, bool) and wfd >= 0:
+                if wfd not in fds:
+                    fds.append(wfd)
+            procs = runtime.get("processes") if isinstance(runtime, dict) else None
+            if isinstance(procs, list) and not any(p is watcher for p in procs):
+                procs.append(watcher)
+                runtime["processes"] = procs
+        if isinstance(runtime, dict):
+            rfd = runtime.pop("_registration_fd", None)
+            if isinstance(rfd, int) and not isinstance(rfd, bool) and rfd >= 0:
+                if rfd not in fds:
+                    fds.append(rfd)
+        for fd in fds:
+            _close_registration_fd(fd)
+        try:
+            stop_res = stop_runtime(cfg, runtime, "runtime_start_failed",
+                                    session_dir=sdir, session_id=session_id,
+                                    display=runtime.get("display"))
+        except BaseException:
+            records = [dict(p) for p in (runtime.get("processes") or [])
+                       if isinstance(p, dict)]
+            stop_res = {"stopped": False,
+                        "residual_processes": records,
+                        "residual_records": records}
+        _attach_cleanup_facts(exc, stop_res)
+        if isinstance(exc, PreviewError):
+            raise
+        if isinstance(exc, Exception):
+            wrapped = PreviewError(
+                "runtime_start_failed",
+                f"runtime start failed: {type(exc).__name__}",
+                status="failed", blocked_by="runtime_absent")
+            _attach_cleanup_facts(wrapped, stop_res)
+            raise wrapped from exc
+        raise
 
 def _best_effort_ledger_cleanup(ledger, session_id: str, reason: str
                                 ) -> tuple[int, PreviewError | None]:
@@ -886,11 +1049,13 @@ def cmd_start(ctx: CommandContext, args) -> dict:
             raise _formal_error(formal)
         try:
             runtime = _launch_runtime(cfg, sdir, sid, 1, mode)
-        except PreviewError as exc:
+        except BaseException as exc:
             session["runtime"] = _failed_runtime_from_exc(exc, mode)
             _bump_lifecycle(session)
             save_state(sdir, session)
             ctx.session = session
+            if not isinstance(exc, PreviewError):
+                _attach_reconciliation_from_session(exc, session, persisted=True)
             raise
         registration_deadline = runtime.pop("_registration_deadline", None)
         registration_fd = runtime.pop("_registration_fd", None)
@@ -954,6 +1119,9 @@ def cmd_start(ctx: CommandContext, args) -> dict:
                 _bump_lifecycle(session)
                 save_state(sdir, session)
                 ctx.session = session
+                if not isinstance(reg_exc, PreviewError):
+                    _attach_reconciliation_from_session(reg_exc, session,
+                                                        persisted=True)
                 raise
             finally:
                 _close_registration_fd(registration_fd)
@@ -961,17 +1129,34 @@ def cmd_start(ctx: CommandContext, args) -> dict:
         else:
             _close_registration_fd(registration_fd)
             registration_fd = None
+        try:
+            _verify_success_boundary(
+                cfg, runtime, sdir, sid, mode, registration_deadline,
+                require_watcher=watcher_present)
+            env = base_envelope(cfg, "start", ctx.operation_id, session=session)
+            env["result"] = {
+                "session_path": str(sdir),
+                "worktree": str(worktree),
+                "cache": cache,
+                "runtime_started": True,
+            }
+            if cache.get("identity_mismatch"):
+                env["warnings"] = ["cache_identity_mismatch"]
+            _verify_success_boundary(
+                cfg, runtime, sdir, sid, mode, registration_deadline,
+                require_watcher=watcher_present)
+        except BaseException as boundary_exc:
+            session["runtime"] = _cleanup_failed_registration(
+                cfg, runtime, sdir, sid, mode, boundary_exc)
+            _bump_lifecycle(session)
+            save_state(sdir, session)
+            ctx.session = session
+            if not isinstance(boundary_exc, PreviewError):
+                _attach_reconciliation_from_session(boundary_exc, session,
+                                                    persisted=True)
+            raise
         ctx.session = session
-    env = base_envelope(cfg, "start", ctx.operation_id, session=session)
-    env["result"] = {
-        "session_path": str(sdir),
-        "worktree": str(worktree),
-        "cache": cache,
-        "runtime_started": True,
-    }
-    if cache.get("identity_mismatch"):
-        env["warnings"] = ["cache_identity_mismatch"]
-    return env
+        return env
 
 
 # ── check ───────────────────────────────────────────────────────────────────
@@ -1319,8 +1504,18 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
         residual_records: list = launch_residual_records
         residual_procs: list = launch_residual_procs
         if new_runtime is not None:
-            sr = stop_runtime(cfg, new_runtime, reason_code, session_dir=sdir,
-                              session_id=sid, display=new_runtime.get("display"))
+            try:
+                sr = stop_runtime(cfg, new_runtime, reason_code,
+                                  session_dir=sdir, session_id=sid,
+                                  display=new_runtime.get("display"))
+            except BaseException as stop_exc:
+                records = [dict(p) for p in (new_runtime.get("processes") or [])
+                           if isinstance(p, dict)]
+                sr = {"stopped": False,
+                      "residual_processes": records,
+                      "residual_records": records}
+                errors.append(
+                    f"candidate shutdown interrupted: {type(stop_exc).__name__}")
             if not sr.get("stopped"):
                 residual_records.extend(sr.get("residual_records") or [])
                 residual_procs.extend(sr.get("residual_processes") or [])
@@ -1381,9 +1576,19 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
             park_reason = formal.get("blocked_by") or "formal_demand"
             if old_rt_state in ("running", "parked"):
                 if old_rt_state == "running" and not old_stopped:
-                    sr = stop_runtime(cfg, old_runtime, "formal_demand_parked",
-                                      session_dir=sdir, session_id=sid,
-                                      display=old_runtime.get("display"))
+                    try:
+                        sr = stop_runtime(cfg, old_runtime,
+                                          "formal_demand_parked",
+                                          session_dir=sdir, session_id=sid,
+                                          display=old_runtime.get("display"))
+                    except BaseException as stop_exc:
+                        records = [dict(p) for p in (old_runtime.get("processes") or [])
+                                   if isinstance(p, dict)]
+                        sr = {"stopped": False,
+                              "residual_processes": records,
+                              "residual_records": records}
+                        errors.append(
+                            f"old runtime shutdown interrupted: {type(stop_exc).__name__}")
                     old_stop_attempted = True
                     old_stop_res = sr
                     old_stopped = bool(sr.get("stopped"))
@@ -1561,6 +1766,9 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
             _confirm_watcher_registered(
                 cfg, new_runtime, sdir, sid, new_registration_deadline,
                 new_registration_fd)
+        _verify_success_boundary(
+            cfg, new_runtime, sdir, sid, mode, new_registration_deadline,
+            require_watcher=new_watcher_present)
         ctx.session = session
         return {
             "changed": bool(bump_generation), "restarted": True,
@@ -1574,27 +1782,54 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
     except _ReloadFormal as formal_exc:
         errors, material_ok = rollback("formal_demand",
                                        formal=formal_exc.formal)
+        sess_procs, sess_records = _runtime_residual_lists(
+            session.get("runtime"))
+        res_procs, res_records = _merge_residual_lists(
+            launch_residual_procs, launch_residual_records,
+            sess_procs, sess_records)
+        has_residual = bool(res_procs or res_records)
         if errors:
             material_text = ("rollback material preserved" if material_ok
                              else "rollback material not preserved")
+            extra = {"generation": old_gen,
+                     "previous_generation_preserved": False,
+                     "rollback_errors": errors[:8],
+                     "rollback_material_preserved": material_ok}
+            if has_residual:
+                extra.update({
+                    "residual_processes": res_procs,
+                    "residual_records": res_records,
+                    "cleanup_confirmed": False,
+                    "residuals_persisted": True,
+                })
             err = PreviewError(
                 "reload_rollback_failed",
                 "reload formal rollback had errors; " + material_text,
                 status="failed", blocked_by="owner_lost_requires_reconciliation",
-                needs_reconciliation=True,
-                extra={"generation": old_gen,
-                       "previous_generation_preserved": False,
-                       "rollback_errors": errors[:8],
-                       "rollback_material_preserved": material_ok})
+                needs_reconciliation=True, extra=extra)
             setattr(err, "_keep_stage", True)
             raise err from formal_exc
         err = _formal_error(formal_exc.formal)
         err.extra.setdefault("generation", old_gen)
-        err.extra.setdefault("previous_generation_preserved", True)
+        if has_residual:
+            err.extra["residual_processes"] = res_procs
+            err.extra["residual_records"] = res_records
+            err.extra["cleanup_confirmed"] = False
+            err.extra["residuals_persisted"] = True
+            err.extra["previous_generation_preserved"] = False
+            err.needs_reconciliation = True
+        else:
+            err.extra.setdefault("previous_generation_preserved", True)
         raise err from formal_exc
     except BaseException as exc:
         reason_code = getattr(exc, "code", "reload_failed")
         errors, material_ok = rollback(reason_code)
+        sess_procs, sess_records = _runtime_residual_lists(
+            session.get("runtime"))
+        res_procs, res_records = _merge_residual_lists(
+            launch_residual_procs, launch_residual_records,
+            sess_procs, sess_records)
+        has_residual = bool(res_procs or res_records)
         if errors:
             if isinstance(exc, PreviewError):
                 exc.extra.setdefault("apply_rollback_errors",
@@ -1611,33 +1846,40 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
                         exc.detail = new_detail
                         exc.error = new_detail
                         exc.args = (new_detail,)
-                if launch_residual_records or launch_residual_procs:
-                    exc.extra["residual_records"] = launch_residual_records
-                    exc.extra["residual_processes"] = launch_residual_procs
+                if has_residual:
+                    exc.extra["residual_records"] = res_records
+                    exc.extra["residual_processes"] = res_procs
+                    exc.extra["cleanup_confirmed"] = False
+                    exc.extra["residuals_persisted"] = True
                 exc.needs_reconciliation = True
                 exc.blocked_by = "owner_lost_requires_reconciliation"
                 setattr(exc, "_keep_stage", True)
                 raise
             material_text = ("rollback material preserved" if material_ok
                              else "rollback material not preserved")
+            extra = {"generation": old_gen,
+                     "previous_generation_preserved": False,
+                     "rollback_errors": errors[:8],
+                     "rollback_material_preserved": material_ok,
+                     "residual_processes": res_procs,
+                     "residual_records": res_records}
+            if has_residual:
+                extra["cleanup_confirmed"] = False
+                extra["residuals_persisted"] = True
             wrapped = PreviewError(
                 "reload_rollback_failed",
                 "reload rollback had errors; " + material_text,
                 status="failed", blocked_by="owner_lost_requires_reconciliation",
-                needs_reconciliation=True,
-                extra={"generation": old_gen,
-                       "previous_generation_preserved": False,
-                       "rollback_errors": errors[:8],
-                       "rollback_material_preserved": material_ok,
-                       "residual_processes": launch_residual_procs,
-                       "residual_records": launch_residual_records})
+                needs_reconciliation=True, extra=extra)
             setattr(wrapped, "_keep_stage", True)
             raise wrapped from exc
         if isinstance(exc, PreviewError):
             exc.extra.setdefault("generation", old_gen)
-            if launch_residual_records or launch_residual_procs:
-                exc.extra["residual_processes"] = launch_residual_procs
-                exc.extra["residual_records"] = launch_residual_records
+            if has_residual:
+                exc.extra["residual_processes"] = res_procs
+                exc.extra["residual_records"] = res_records
+                exc.extra["cleanup_confirmed"] = False
+                exc.extra["residuals_persisted"] = True
                 exc.extra["previous_generation_preserved"] = False
                 exc.needs_reconciliation = True
                 raise
@@ -1653,6 +1895,15 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
                 raise
             exc.extra.setdefault("previous_generation_preserved", True)
             raise
+        if has_residual:
+            _attach_reconciliation_from_session(exc, session, persisted=True)
+            extra = getattr(exc, "extra", None)
+            if isinstance(extra, dict):
+                extra["residual_processes"] = res_procs
+                extra["residual_records"] = res_records
+                extra["cleanup_confirmed"] = False
+                extra["residuals_persisted"] = True
+                extra["previous_generation_preserved"] = False
         raise
     finally:
         _close_registration_fd(new_registration_fd)
@@ -1948,11 +2199,14 @@ def _ensure_runtime_for_observation(ctx: CommandContext, session: dict,
                         restored_registration_deadline is None:
                     restored_registration_deadline = \
                         time.monotonic() + float(cfg.start_wait_sec)
-            except PreviewError as exc:
+            except BaseException as exc:
                 session["runtime"] = _failed_runtime_from_exc(exc, mode)
                 _bump_lifecycle(session)
                 save_state(sdir, session)
                 ctx.session = session
+                if not isinstance(exc, PreviewError):
+                    _attach_reconciliation_from_session(exc, session,
+                                                        persisted=True)
                 raise
             session["runtime"] = restored
             _bump_lifecycle(session)
@@ -1996,23 +2250,27 @@ def _ensure_runtime_for_observation(ctx: CommandContext, session: dict,
                     status="failed", blocked_by="runtime_absent",
                     extra={"cleanup_confirmed": True,
                            "residuals_persisted": persisted}) from save_exc
-            if restored_watcher_present:
-                try:
+            try:
+                if restored_watcher_present:
                     _confirm_watcher_registered(
                         cfg, restored, sdir, sid,
                         restored_registration_deadline,
                         restored_registration_fd)
-                except BaseException as reg_exc:
-                    session["runtime"] = _cleanup_failed_registration(
-                        cfg, restored, sdir, sid, mode, reg_exc)
-                    _bump_lifecycle(session)
-                    save_state(sdir, session)
-                    ctx.session = session
-                    raise
-                finally:
-                    _close_registration_fd(restored_registration_fd)
-                    restored_registration_fd = None
-            else:
+                _verify_success_boundary(
+                    cfg, restored, sdir, sid, mode,
+                    restored_registration_deadline,
+                    require_watcher=restored_watcher_present)
+            except BaseException as reg_exc:
+                session["runtime"] = _cleanup_failed_registration(
+                    cfg, restored, sdir, sid, mode, reg_exc)
+                _bump_lifecycle(session)
+                save_state(sdir, session)
+                ctx.session = session
+                if not isinstance(reg_exc, PreviewError):
+                    _attach_reconciliation_from_session(reg_exc, session,
+                                                        persisted=True)
+                raise
+            finally:
                 _close_registration_fd(restored_registration_fd)
                 restored_registration_fd = None
             ctx.session = session

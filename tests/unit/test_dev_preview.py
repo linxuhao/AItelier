@@ -9854,3 +9854,432 @@ def test_root_dot_normalization_refused_for_state_and_templates(
         home.mkdir()
         assert rt.prepare_web_templates(cfg_t, home) is None
         assert list(home.iterdir()) == []
+
+
+def test_post_launch_verification_interrupt_and_popen_cleanup(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview import runtime as rt
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "post-launch-interrupt",
+                     {"label.txt": "pli"})
+    watcher_fds = []
+    real_sw = sess.start_watcher
+
+    def sw_spy(cfg_, sdir_, sid_):
+        rec = real_sw(cfg_, sdir_, sid_)
+        watcher_fds.append(rec.get("_registration_fd"))
+        return rec
+
+    real_watcher_alive = sess.watcher_alive
+    interrupted = {"v": False}
+
+    def watcher_alive_ki(*a, **kw):
+        if not interrupted["v"]:
+            interrupted["v"] = True
+            raise KeyboardInterrupt()
+        return real_watcher_alive(*a, **kw)
+
+    stop_calls = []
+    real_stop = sess.stop_runtime
+
+    def stop_spy(cfg_, runtime_, reason_="stopped", **kw):
+        stop_calls.append(reason_)
+        return real_stop(cfg_, runtime_, reason_, **kw)
+
+    monkeypatch.setattr(sess, "start_watcher", sw_spy)
+    monkeypatch.setattr(sess, "watcher_alive", watcher_alive_ki)
+    monkeypatch.setattr(sess, "stop_runtime", stop_spy)
+    before = len(record_lines(harness))
+    fds_before = set(os.listdir("/proc/self/fd"))
+    ctx = sess.CommandContext(cfg, "start")
+    args = SimpleNamespace(project="project-a", attempt="attempt-a",
+                           worktree=str(repo), untracked="include-nonignored",
+                           runtime="windowed", reuse_cache=False)
+    with pytest.raises(KeyboardInterrupt) as ki:
+        sess.cmd_start(ctx, args)
+    assert interrupted["v"] is True
+    assert stop_calls and stop_calls[0] == "runtime_start_failed"
+    assert watcher_fds and watcher_fds[0] is not None
+    with pytest.raises(OSError):
+        os.fstat(watcher_fds[0])
+    assert not (set(os.listdir("/proc/self/fd")) - fds_before)
+    assert getattr(ki.value, "extra", {}).get("cleanup_confirmed") is True
+    sid = ctx.session["session_id"]
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("processes") == []
+    assert not st["runtime"].get("residual_unconfirmed")
+    new_records = record_lines(harness)[before:]
+    assert new_records
+    assert all(not pid_alive(r["pid"]) for r in new_records
+               if r.get("kind") == "resident")
+
+    # Popen interruption before/around spawn closes both pipe ends and stops
+    # any child that was actually started.
+    sdir = harness["root"] / "popen-interrupt-sdir"
+    for sub in (sdir, sdir / "tmp", sdir / "home"):
+        sub.mkdir(parents=True, exist_ok=True)
+    sid2 = "dp_" + "b" * 16
+    real_popen = rt.subprocess.Popen
+
+    with monkeypatch.context() as m:
+        def ki_popen(cmd, *a, **kw):
+            raise KeyboardInterrupt()
+
+        m.setattr(rt.subprocess, "Popen", ki_popen)
+        fds_before = set(os.listdir("/proc/self/fd"))
+        with pytest.raises(KeyboardInterrupt):
+            rt.start_watcher(cfg, sdir, sid2)
+        assert not (set(os.listdir("/proc/self/fd")) - fds_before)
+
+    with monkeypatch.context() as m:
+        spawned = []
+
+        def spawn_then_ki(cmd, *a, **kw):
+            proc = real_popen(cmd, *a, **kw)
+            spawned.append(proc)
+            raise KeyboardInterrupt()
+
+        m.setattr(rt.subprocess, "Popen", spawn_then_ki)
+        fds_before = set(os.listdir("/proc/self/fd"))
+        with pytest.raises(KeyboardInterrupt):
+            rt.start_watcher(cfg, sdir, sid2)
+        assert spawned and not pid_alive(spawned[0].pid)
+        assert not (set(os.listdir("/proc/self/fd")) - fds_before)
+
+    with monkeypatch.context() as m:
+        spawned2 = []
+
+        def spawn_then_record_ki(cmd, *a, **kw):
+            proc = real_popen(cmd, *a, **kw)
+            spawned2.append(proc)
+            return proc
+
+        def record_ki(*a, **kw):
+            raise KeyboardInterrupt()
+
+        m.setattr(rt.subprocess, "Popen", spawn_then_record_ki)
+        m.setattr(rt, "_record_process", record_ki)
+        fds_before = set(os.listdir("/proc/self/fd"))
+        with pytest.raises(KeyboardInterrupt):
+            rt.start_watcher(cfg, sdir, sid2)
+        assert spawned2 and not pid_alive(spawned2[0].pid)
+        assert not (set(os.listdir("/proc/self/fd")) - fds_before)
+
+
+def test_reload_rollback_survives_candidate_shutdown_interruption(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    for idx, kind in enumerate(("KeyboardInterrupt", "OSError")):
+        repo = make_repo(harness["authorized"], f"reload-stop-int-{idx}",
+                         {"label.txt": "old"})
+        sid, _ = start_session(harness, repo)
+        sd = session_dir(harness, sid)
+        manifest0 = (sd / "manifest.json").read_bytes()
+        old_pid = read_state(harness, sid)["runtime"]["pid"]
+        (repo / "label.txt").write_text("new")
+        captured = {"runtime": None}
+        armed = {"v": False}
+        real_launch = sess._launch_runtime
+        real_stop = sess.stop_runtime
+
+        def spy_launch(*a, **kw):
+            res = real_launch(*a, **kw)
+            captured["runtime"] = res
+            armed["v"] = True
+            return res
+
+        def fail_confirm(*a, **kw):
+            raise PreviewError("runtime_start_failed",
+                               "injected registration timeout",
+                               status="failed", blocked_by="runtime_absent")
+
+        def interrupting_stop(cfg_, runtime_, reason_="stopped", **kw):
+            if armed["v"] and reason_ == "runtime_start_failed":
+                if kind == "KeyboardInterrupt":
+                    raise KeyboardInterrupt()
+                raise OSError("injected candidate shutdown failure")
+            return real_stop(cfg_, runtime_, reason_, **kw)
+
+        with monkeypatch.context() as m:
+            m.setattr(sess, "_launch_runtime", spy_launch)
+            m.setattr(sess, "_confirm_watcher_registered", fail_confirm)
+            m.setattr(sess, "stop_runtime", interrupting_stop)
+            ctx = sess.CommandContext(cfg, "reload")
+            with pytest.raises(PreviewError) as ei:
+                sess.cmd_reload(ctx, SimpleNamespace(session_id=sid,
+                                                     reuse_cache=False))
+        new_rt = captured["runtime"]
+        assert new_rt is not None
+        try:
+            err = ei.value
+            assert err.code == "runtime_start_failed"
+            assert err.needs_reconciliation is True
+            assert err.extra.get("previous_generation_preserved") is False
+            assert any("candidate shutdown interrupted" in str(e)
+                       for e in err.extra.get("rollback_errors") or [])
+            assert err.extra.get("residual_records")
+            assert err.extra.get("residual_processes")
+            assert err.extra.get("cleanup_confirmed") is False
+            assert err.extra.get("residuals_persisted") is True
+            st = read_state(harness, sid)
+            assert st["generation"] == 1
+            assert (sd / "source" / "label.txt").read_text() == "old"
+            assert (sd / "manifest.json").read_bytes() == manifest0
+            assert st["runtime"]["state"] == "failed"
+            assert st["runtime"].get("residual_unconfirmed") is True
+            cand_pids = {p.get("pid") for p in new_rt.get("processes") or []}
+            residual_pids = {r.get("pid")
+                             for r in st["runtime"].get("residual_records") or []}
+            assert cand_pids and cand_pids <= residual_pids
+            marker = st.get("rollback_reconciliation")
+            assert marker and marker.get("rollback_material_preserved") is True
+            stages = list((sd / "tmp").glob("reload-*"))
+            assert stages and any(
+                (p / "rollback_material" / "backups.json").is_file()
+                for p in stages)
+            assert not pid_alive(old_pid)
+        finally:
+            real_stop(cfg, new_rt, "test_cleanup", session_dir=sd,
+                      session_id=sid, display=new_rt.get("display"))
+
+
+def test_unconfirmed_cleanup_reported_in_cancelled_and_formal_parked_responses(
+        harness, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview import __main__ as cli_main
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    real_stop = sess.stop_runtime
+
+    def residual_stop(cfg_, runtime_, reason_="stopped", **kw):
+        res = real_stop(cfg_, runtime_, reason_, **kw)
+        if reason_ == "runtime_start_failed":
+            recs = [dict(p) for p in (runtime_.get("processes") or [])
+                    if isinstance(p, dict)]
+            return {"stopped": False, "residual_processes": recs,
+                    "residual_records": recs, "residual_groups": [],
+                    "killed": False}
+        return res
+
+    def raise_ki(*a, **kw):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(sess, "stop_runtime", residual_stop)
+    monkeypatch.setattr(sess, "_confirm_watcher_registered", raise_ki)
+    repo = make_repo(harness["authorized"], "cancel-residual",
+                     {"label.txt": "cr"})
+    rc = cli_main.main(["start", "--project", "project-a", "--attempt",
+                        "attempt-a", "--worktree", str(repo)])
+    out = capsys.readouterr().out
+    env = json.loads(out.strip())
+    assert rc == 130 and env["ok"] is False
+    sid = env["identity"]["session_id"]
+    assert SID_RE.match(sid)
+    assert env["refusal"]["code"] == "cancelled"
+    assert env["refusal"]["needs_reconciliation"] is True
+    assert env["result"].get("cleanup_confirmed") is False
+    assert env["result"].get("residuals_persisted") is True
+    assert env["result"].get("residual_records")
+    assert env["result"].get("residual_processes")
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("residual_unconfirmed") is True
+    assert any(r.get("pid") == p.get("pid")
+               for r in st["runtime"].get("residual_records") or []
+               for p in st["runtime"].get("residual_processes") or [])
+    assert all(not pid_alive(r["pid"]) for r in record_lines(harness)
+               if r.get("kind") == "resident")
+
+    # Reload formal demand after candidate launch plus unconfirmed candidate
+    # shutdown must return parked with reconciliation facts, not drop them.
+    repo2 = make_repo(harness["authorized"], "formal-residual",
+                      {"label.txt": "old"})
+    sid2, _ = start_session(harness, repo2)
+    sd2 = session_dir(harness, sid2)
+    manifest0 = (sd2 / "manifest.json").read_bytes()
+    (repo2 / "label.txt").write_text("new")
+    armed = {"v": False}
+    real_formal = sess.check_formal_demand
+
+    def formal_wrapper(cfg_):
+        if armed["v"]:
+            return {"formal_demand": True,
+                    "blocked_by": "formal_render_owner",
+                    "owner_kind": "active", "owner_id": "formal-res",
+                    "detail": "formal demand after candidate launch"}
+        return real_formal(cfg_)
+
+    real_launch = sess._launch_runtime
+
+    def launch_arm(*a, **kw):
+        res = real_launch(*a, **kw)
+        armed["v"] = True
+        return res
+
+    def residual_formal_stop(cfg_, runtime_, reason_="stopped", **kw):
+        res = real_stop(cfg_, runtime_, reason_, **kw)
+        if reason_ == "formal_demand":
+            recs = [dict(p) for p in (runtime_.get("processes") or [])
+                    if isinstance(p, dict)]
+            return {"stopped": False, "residual_processes": recs,
+                    "residual_records": recs, "residual_groups": [],
+                    "killed": False}
+        return res
+
+    monkeypatch.setattr(sess, "check_formal_demand", formal_wrapper)
+    monkeypatch.setattr(sess, "_launch_runtime", launch_arm)
+    monkeypatch.setattr(sess, "stop_runtime", residual_formal_stop)
+    ctx = sess.CommandContext(cfg, "reload")
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_reload(ctx, SimpleNamespace(session_id=sid2,
+                                             reuse_cache=False))
+    err = ei.value
+    assert err.code == "formal_demand" and err.status == "parked"
+    assert err.blocked_by == "formal_render_owner"
+    assert err.needs_reconciliation is True
+    assert err.extra.get("previous_generation_preserved") is False
+    assert err.extra.get("cleanup_confirmed") is False
+    assert err.extra.get("residuals_persisted") is True
+    assert err.extra.get("residual_records")
+    assert err.extra.get("residual_processes")
+    st2 = read_state(harness, sid2)
+    assert st2["generation"] == 1
+    assert (sd2 / "source" / "label.txt").read_text() == "old"
+    assert (sd2 / "manifest.json").read_bytes() == manifest0
+    assert st2["runtime"].get("residual_unconfirmed") is True
+    assert st2["runtime"].get("residual_records")
+    assert all(not pid_alive(r["pid"]) for r in record_lines(harness)
+               if r.get("kind") == "resident")
+
+
+def test_start_refuses_godot_exit_during_final_ready_read(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "ready-read-exit",
+                     {"label.txt": "rre"})
+    saved_running = {"v": False}
+    godot_pid = {"v": None}
+    real_save = sess.save_state
+
+    def save_spy(sdir_, session_):
+        real_save(sdir_, session_)
+        rt_ = session_.get("runtime") or {}
+        if rt_.get("state") == "running" and not saved_running["v"]:
+            saved_running["v"] = True
+            godot = next((p for p in (rt_.get("processes") or [])
+                          if isinstance(p, dict) and
+                          p.get("role") == "godot"), None)
+            if godot is not None:
+                godot_pid["v"] = godot.get("pid")
+
+    armed = {"v": False}
+    killed = {"v": False}
+    real_verify = sess.verify_process_record
+
+    def verify_spy(rec, cfg_, sdir_, sid_, **kw):
+        res = real_verify(rec, cfg_, sdir_, sid_, **kw)
+        if saved_running["v"] and isinstance(rec, dict) and \
+                rec.get("role") == "xvfb" and res.get("status") == "live":
+            armed["v"] = True
+        return res
+
+    real_validate = sess.validate_no_symlink_ancestors
+
+    def validate_spy(path, **kw):
+        res = real_validate(path, **kw)
+        if armed["v"] and not killed["v"] and Path(path).name == "ready.json":
+            killed["v"] = True
+            try:
+                os.kill(godot_pid["v"], signal.SIGKILL)
+            except OSError:
+                pass
+            wait_until(lambda: not pid_alive(godot_pid["v"]), timeout=2)
+        return res
+
+    stop_calls = []
+    real_stop = sess.stop_runtime
+
+    def stop_spy(cfg_, runtime_, reason_="stopped", **kw):
+        stop_calls.append(reason_)
+        return real_stop(cfg_, runtime_, reason_, **kw)
+
+    monkeypatch.setattr(sess, "save_state", save_spy)
+    monkeypatch.setattr(sess, "verify_process_record", verify_spy)
+    monkeypatch.setattr(sess, "validate_no_symlink_ancestors", validate_spy)
+    monkeypatch.setattr(sess, "stop_runtime", stop_spy)
+    before = len(record_lines(harness))
+    ctx = sess.CommandContext(cfg, "start")
+    args = SimpleNamespace(project="project-a", attempt="attempt-a",
+                           worktree=str(repo), untracked="include-nonignored",
+                           runtime="windowed", reuse_cache=False)
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_start(ctx, args)
+    assert ei.value.code == "runtime_start_failed"
+    assert armed["v"] is True and killed["v"] is True
+    assert stop_calls and stop_calls[0] == "runtime_start_failed"
+    sid = ctx.session["session_id"]
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("processes") == []
+    assert not st["runtime"].get("residual_unconfirmed")
+    new_records = record_lines(harness)[before:]
+    assert new_records
+    assert all(not pid_alive(r["pid"]) for r in new_records
+               if r.get("kind") == "resident")
+
+
+def test_start_rechecks_envelope_liveness_before_deadline_success(
+        harness, monkeypatch, capsys):
+    from aitelier.dev_preview import runtime as rt
+    from aitelier.dev_preview import __main__ as cli_main
+
+    cfg = _inproc_cfg(monkeypatch, harness,
+                      AITELIER_DEV_PREVIEW_START_WAIT_SEC="3.0")
+    repo = make_repo(harness["authorized"], "envelope-delay",
+                     {"label.txt": "ed"})
+    real_ra = rt.runtime_alive
+    delayed = {"v": False}
+
+    def delayed_runtime_alive(*a, **kw):
+        res = real_ra(*a, **kw)
+        if not delayed["v"]:
+            delayed["v"] = True
+            time.sleep(3.3)
+            return True
+        return res
+
+    monkeypatch.setattr(rt, "runtime_alive", delayed_runtime_alive)
+    before = len(record_lines(harness))
+    rc = cli_main.main(["start", "--project", "project-a", "--attempt",
+                        "attempt-a", "--worktree", str(repo)])
+    out = capsys.readouterr().out
+    env = json.loads(out.strip())
+    assert delayed["v"] is True
+    assert rc != 0 and env["ok"] is False
+    assert env["refusal"]["code"] == "runtime_start_failed"
+    assert env["result"].get("runtime_started") is not True
+    assert env["runtime"]["state"] == "failed"
+    assert env["runtime"]["verified"] is False
+    sid = env["identity"]["session_id"]
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("processes") == []
+    assert not st["runtime"].get("residual_unconfirmed")
+    new_records = record_lines(harness)[before:]
+    assert new_records
+    assert all(not pid_alive(r["pid"]) for r in new_records
+               if r.get("kind") == "resident")

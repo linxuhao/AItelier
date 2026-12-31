@@ -31,6 +31,7 @@ from .source import (Manifest, inject_probe_bytes, stage_manifest,
                      strip_probe_bytes)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_SUBPROCESS_POPEN = subprocess.Popen
 
 _GL_DEVICE_RE = re.compile(r"Using Device:\s*(.+)")
 _SCRIPT_ERR = re.compile(r"^SCRIPT ERROR:\s*(.*)")
@@ -1712,11 +1713,72 @@ def _watcher_command(cfg: Config, session_id: str) -> list[str]:
 
 
 def _attach_residual(exc: BaseException, stop_res: dict) -> None:
-    if isinstance(exc, PreviewError):
-        if not stop_res.get("stopped"):
-            exc.extra["residual_processes"] = stop_res.get("residual_processes") or []
-            exc.extra["residual_records"] = stop_res.get("residual_records") or []
-            exc.needs_reconciliation = True
+    if stop_res.get("stopped"):
+        return
+    extra = getattr(exc, "extra", None)
+    if not isinstance(extra, dict):
+        extra = {}
+        try:
+            setattr(exc, "extra", extra)
+        except Exception:
+            return
+    extra["residual_processes"] = stop_res.get("residual_processes") or []
+    extra["residual_records"] = stop_res.get("residual_records") or []
+    extra["cleanup_confirmed"] = False
+    try:
+        setattr(exc, "needs_reconciliation", True)
+    except Exception:
+        pass
+
+
+def _terminate_popen_child(proc) -> None:
+    """Best-effort stop of a Popen child discovered after an interruption."""
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        pass
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=0.5)
+        return
+    except Exception:
+        pass
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
+def _cleanup_interrupted_popen(exc: BaseException) -> None:
+    """Stop any Popen object created in the interrupted launch call chain."""
+    seen: set[int] = set()
+    tb = getattr(exc, "__traceback__", None)
+    while tb is not None:
+        frame = tb.tb_frame
+        for value in list(frame.f_locals.values()):
+            if isinstance(value, _SUBPROCESS_POPEN) and id(value) not in seen:
+                seen.add(id(value))
+                _terminate_popen_child(value)
+        tb = tb.tb_next
 
 
 def start_runtime(cfg: Config, session_dir: Path, session_id: str,
@@ -1751,6 +1813,7 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
     procs: list[dict] = []
     display = None
     xvfb = None
+    godot = None
     stderr_offset = 0
     try:
         if mode == "windowed":
@@ -1898,6 +1961,10 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
                                "Xvfb process exited during engine startup",
                                status="failed", blocked_by="runtime_absent")
     except BaseException as exc:
+        try:
+            _cleanup_interrupted_popen(exc)
+        except BaseException:
+            pass
         cleanup = _cleanup_spawned(cfg, procs, session_dir, session_id,
                                    display=display)
         _attach_residual(exc, cleanup)
@@ -1982,79 +2049,105 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
             "runtime_start_failed",
             "watcher registration deadline is not finite",
             status="failed", blocked_by="runtime_absent")
-    try:
-        reg_rfd, reg_wfd = os.pipe()
-        os.set_inheritable(reg_wfd, True)
-    except OSError as exc:
-        raise PreviewError(
-            "runtime_start_failed",
-            f"watcher registration channel unavailable: {exc}",
-            status="failed", blocked_by="runtime_absent") from exc
-    wenv = minimal_base_env()
-    wenv.update({
-        "AITELIER_DEV_PREVIEW_OWNER": cfg.owner,
-        "AITELIER_DEV_PREVIEW_WORKER_ID": cfg.worker_id,
-        "AITELIER_DEV_PREVIEW_PROJECT": cfg.project_id,
-        "AITELIER_DEV_PREVIEW_ATTEMPT": cfg.attempt_id,
-        "AITELIER_DEV_PREVIEW_WATCH_TOKEN": token,
-        "AITELIER_DEV_PREVIEW_STATE_ROOT": state_abs,
-        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": owners_abs,
-        "GODOT_LIFECYCLE_DB": owners_abs,
-        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": deploy_abs,
-        "GODOT_DEPLOYMENT_LOCK": deploy_abs,
-        "AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC": str(cfg.formal_poll_sec),
-        "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC": str(cfg.stop_wait_sec),
-        "AITELIER_DEV_PREVIEW_START_WAIT_SEC": str(cfg.start_wait_sec),
-        "AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE": str(registration_deadline),
-        "AITELIER_DEV_PREVIEW_REGISTRATION_FD": str(reg_wfd),
-        "AITELIER_PREVIEW_SLOTS": str(cfg.slots),
-        "AITELIER_PREVIEW_LEASE_SEC": str(cfg.lease_sec),
-        "AITELIER_PREVIEW_HEARTBEAT_SEC": str(cfg.heartbeat_sec),
-        "GODOT_BIN": godot_bin,
-        "AITELIER_DEV_PREVIEW_XVFB_BIN": xvfb_bin,
-        "PYTHONPATH": str(REPO_ROOT),
-        "HOME": home_abs,
-        "TMPDIR": tmp_abs,
-        "PYTHONDONTWRITEBYTECODE": "1",
-    })
-    if render_abs is not None:
-        wenv["GODOT_RENDER_EFFECT_LOCK"] = render_abs
-    if getattr(cfg, "export_templates_dir", None):
-        wenv["AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR"] = _abs_str(
-            cfg.export_templates_dir)
-    if getattr(cfg, "authorized_roots", None):
-        wenv["AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS"] = "\n".join(
-            _canon_str(root) for root in cfg.authorized_roots)
-    try:
-        wlog = os.fdopen(_open_log_append(session_dir, "watcher.log"),
-                         "ab", buffering=0)
-    except OSError as exc:
-        os.close(reg_rfd)
-        os.close(reg_wfd)
-        raise PreviewError("runtime_start_failed",
-                           f"watcher log unavailable: {exc}",
-                           status="failed", blocked_by="runtime_absent") from exc
+    reg_rfd = None
+    reg_wfd = None
+    wlog = None
+    watcher = None
     try:
         try:
-            watcher = subprocess.Popen(
-                _watcher_command(cfg, session_id), stdin=subprocess.DEVNULL,
-                stdout=wlog, stderr=subprocess.STDOUT, process_group=0,
-                close_fds=True, pass_fds=(reg_wfd,), env=wenv, cwd=tmp_abs)
+            reg_rfd, reg_wfd = os.pipe()
+            os.set_inheritable(reg_wfd, True)
         except OSError as exc:
-            os.close(reg_rfd)
-            os.close(reg_wfd)
+            raise PreviewError(
+                "runtime_start_failed",
+                f"watcher registration channel unavailable: {exc}",
+                status="failed", blocked_by="runtime_absent") from exc
+        wenv = minimal_base_env()
+        wenv.update({
+            "AITELIER_DEV_PREVIEW_OWNER": cfg.owner,
+            "AITELIER_DEV_PREVIEW_WORKER_ID": cfg.worker_id,
+            "AITELIER_DEV_PREVIEW_PROJECT": cfg.project_id,
+            "AITELIER_DEV_PREVIEW_ATTEMPT": cfg.attempt_id,
+            "AITELIER_DEV_PREVIEW_WATCH_TOKEN": token,
+            "AITELIER_DEV_PREVIEW_STATE_ROOT": state_abs,
+            "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": owners_abs,
+            "GODOT_LIFECYCLE_DB": owners_abs,
+            "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": deploy_abs,
+            "GODOT_DEPLOYMENT_LOCK": deploy_abs,
+            "AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC": str(cfg.formal_poll_sec),
+            "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC": str(cfg.stop_wait_sec),
+            "AITELIER_DEV_PREVIEW_START_WAIT_SEC": str(cfg.start_wait_sec),
+            "AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE": str(registration_deadline),
+            "AITELIER_DEV_PREVIEW_REGISTRATION_FD": str(reg_wfd),
+            "AITELIER_PREVIEW_SLOTS": str(cfg.slots),
+            "AITELIER_PREVIEW_LEASE_SEC": str(cfg.lease_sec),
+            "AITELIER_PREVIEW_HEARTBEAT_SEC": str(cfg.heartbeat_sec),
+            "GODOT_BIN": godot_bin,
+            "AITELIER_DEV_PREVIEW_XVFB_BIN": xvfb_bin,
+            "PYTHONPATH": str(REPO_ROOT),
+            "HOME": home_abs,
+            "TMPDIR": tmp_abs,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
+        if render_abs is not None:
+            wenv["GODOT_RENDER_EFFECT_LOCK"] = render_abs
+        if getattr(cfg, "export_templates_dir", None):
+            wenv["AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR"] = _abs_str(
+                cfg.export_templates_dir)
+        if getattr(cfg, "authorized_roots", None):
+            wenv["AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS"] = "\n".join(
+                _canon_str(root) for root in cfg.authorized_roots)
+        try:
+            wlog = os.fdopen(_open_log_append(session_dir, "watcher.log"),
+                             "ab", buffering=0)
+        except OSError as exc:
             raise PreviewError("runtime_start_failed",
-                               f"watcher could not start: {exc}",
+                               f"watcher log unavailable: {exc}",
                                status="failed", blocked_by="runtime_absent") from exc
+        try:
+            try:
+                watcher = subprocess.Popen(
+                    _watcher_command(cfg, session_id), stdin=subprocess.DEVNULL,
+                    stdout=wlog, stderr=subprocess.STDOUT, process_group=0,
+                    close_fds=True, pass_fds=(reg_wfd,), env=wenv, cwd=tmp_abs)
+            except OSError as exc:
+                raise PreviewError("runtime_start_failed",
+                                   f"watcher could not start: {exc}",
+                                   status="failed", blocked_by="runtime_absent") from exc
+        finally:
+            if wlog is not None:
+                wlog.close()
+                wlog = None
+        os.close(reg_wfd)
+        reg_wfd = None
+        rec = _record_process("watcher", watcher, watcher.pid)
+        rec["watcher_token"] = token
+        rec["_registration_deadline"] = registration_deadline
+        rec["_registration_fd"] = reg_rfd
+        reg_rfd = None
+        return rec
+    except BaseException as exc:
+        try:
+            _cleanup_interrupted_popen(exc)
+        except BaseException:
+            pass
+        raise
     finally:
-        wlog.close()
-    os.close(reg_wfd)
-    rec = _record_process("watcher", watcher, watcher.pid)
-    rec["watcher_token"] = token
-    rec["_registration_deadline"] = registration_deadline
-    rec["_registration_fd"] = reg_rfd
-    return rec
-
+        if wlog is not None:
+            try:
+                wlog.close()
+            except OSError:
+                pass
+        if reg_wfd is not None:
+            try:
+                os.close(reg_wfd)
+            except OSError:
+                pass
+        if reg_rfd is not None:
+            try:
+                os.close(reg_rfd)
+            except OSError:
+                pass
 
 def runtime_alive(runtime: dict | None, cfg=None, session_dir: Path | None = None,
                   session_id: str | None = None) -> bool:

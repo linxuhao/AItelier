@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import uuid
@@ -11,7 +12,7 @@ from .config import PreviewError, load_config
 from .envelope import base_envelope, render_envelope
 from .session import (CommandContext, _public_slot, cmd_check, cmd_health,
                       cmd_logs, cmd_look, cmd_play, cmd_reload, cmd_start,
-                      cmd_stop)
+                      cmd_stop, watch_main)
 from .slots import CancelToken
 
 
@@ -22,6 +23,16 @@ class CliUsage(Exception):
 class _Parser(argparse.ArgumentParser):
     def error(self, message):  # noqa: D401 - argparse hook
         raise CliUsage(message)
+
+
+def _finite_timeout(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("timeout must be a finite number") from exc
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError("timeout must be a finite number")
+    return value
 
 
 def build_parser() -> _Parser:
@@ -40,7 +51,7 @@ def build_parser() -> _Parser:
     p = sub.add_parser("check", add_help=False)
     p.add_argument("session_id")
     p.add_argument("--web", action="store_true")
-    p.add_argument("--timeout", type=float, default=None)
+    p.add_argument("--timeout", type=_finite_timeout, default=None)
 
     p = sub.add_parser("reload", add_help=False)
     p.add_argument("session_id")
@@ -48,12 +59,12 @@ def build_parser() -> _Parser:
 
     p = sub.add_parser("look", add_help=False)
     p.add_argument("session_id")
-    p.add_argument("--timeout", type=float, default=None)
+    p.add_argument("--timeout", type=_finite_timeout, default=None)
 
     p = sub.add_parser("play", add_help=False)
     p.add_argument("session_id")
     p.add_argument("--actions", required=True)
-    p.add_argument("--timeout", type=float, default=None)
+    p.add_argument("--timeout", type=_finite_timeout, default=None)
 
     p = sub.add_parser("logs", add_help=False)
     p.add_argument("session_id")
@@ -70,8 +81,8 @@ def build_parser() -> _Parser:
 
 def _minimal_cfg():
     return SimpleNamespace(
-        worker_id=os.environ.get("AITELIER_DEV_PREVIEW_WORKER_ID") or "worker-local",
-        owner=os.environ.get("AITELIER_DEV_PREVIEW_OWNER") or "local-owner",
+        worker_id=os.environ.get("AITELIER_DEV_PREVIEW_WORKER_ID") or None,
+        owner=os.environ.get("AITELIER_DEV_PREVIEW_OWNER") or None,
         attempt_id=os.environ.get("AITELIER_DEV_PREVIEW_ATTEMPT") or None,
         project_id=os.environ.get("AITELIER_DEV_PREVIEW_PROJECT") or None,
         log_tail_bytes=4096,
@@ -96,7 +107,9 @@ def _error_envelope(ctx_or_cfg, command: str, operation_id: str,
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    hint = argv[0] if argv and not argv[0].startswith("-") else "unknown"
+    if argv and argv[0] == "_watch":
+        return watch_main(argv[1:])
+    hint = (argv[0] if argv and not argv[0].startswith("-") else "unknown")[:64]
     op_id = "preview-op-" + uuid.uuid4().hex[:16]
     try:
         args = build_parser().parse_args(argv)
@@ -107,8 +120,8 @@ def main(argv: list[str] | None = None) -> int:
                            "invalid command line or unsupported caller argument",
                            blocked_by="not_authorized", status="refused", exit_code=2)
         env = _error_envelope(_minimal_cfg(), hint, op_id, err,
-                              requested_session=argv[1] if len(argv) > 1 and
-                              not argv[1].startswith("-") else None)
+                              requested_session=(argv[1][:64] if len(argv) > 1 and
+                               not argv[1].startswith("-") else None))
         sys.stdout.write(render_envelope(env) + "\n")
         print(f"dev-preview diagnostic: {str(exc)[:300]}", file=sys.stderr)
         return 2
@@ -123,7 +136,8 @@ def main(argv: list[str] | None = None) -> int:
         ctx.requested_session = args.session_id
     if args.command == "health" and getattr(args, "session", None):
         ctx.requested_session = args.session
-    if args.command in ("look", "play"):
+    if args.command in ("look", "play") or (
+            args.command == "check" and getattr(args, "web", False)):
         ctx.cancel = CancelToken()
         ctx.cancel.install()
     handlers = {

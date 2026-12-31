@@ -377,8 +377,13 @@ def _apply_write(path: Path, data: bytes, mode: int) -> None:
 
 
 def apply_sync(source_root: Path, old_entries: list[dict], new_entries: list[dict],
-               staged_root: Path) -> dict:
-    """Apply add/update/delete with rollback; old files kept until commit."""
+               staged_root: Path, *, backups_out: list | None = None) -> dict:
+    """Apply add/update/delete with rollback; old files kept until commit.
+
+    When `backups_out` is supplied, every previous file/deletion snapshot is
+    appended there and retained after success so a caller can roll the whole
+    applied generation back if a later step (e.g. runtime restart) fails.
+    """
     if os.path.islink(source_root) or not source_root.is_dir():
         raise _refuse("source_boundary", "session source root is not a real directory")
     old = {e["path"]: e for e in old_entries}
@@ -410,7 +415,9 @@ def apply_sync(source_root: Path, old_entries: list[dict], new_entries: list[dic
                           f"destination is not a regular file: {rel}",
                           blocked_by="source_boundary")
 
-    backups: list[tuple[Path, bytes | None, int]] = []
+    backups: list[tuple[Path, bytes | None, int]] = (
+        backups_out if backups_out is not None else [])
+    applied_backups = backups
     try:
         for rel in updates:
             dest = dests[rel]
@@ -429,7 +436,7 @@ def apply_sync(source_root: Path, old_entries: list[dict], new_entries: list[dic
             dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             write_mode = 0o700 if (entry["mode"] & 0o111) else 0o600
             _apply_write(dest, data, write_mode)
-            backups.append((dest, prev_bytes, prev_mode))
+            applied_backups.append((dest, prev_bytes, prev_mode))
         for rel in deletes:
             dest = dests[rel]
             if not os.path.lexists(dest):
@@ -439,10 +446,10 @@ def apply_sync(source_root: Path, old_entries: list[dict], new_entries: list[dic
             prev_bytes = dest.read_bytes()
             prev_mode = stat.S_IMODE(os.lstat(dest).st_mode)
             dest.unlink()
-            backups.append((dest, prev_bytes, prev_mode))
+            applied_backups.append((dest, prev_bytes, prev_mode))
     except BaseException as exc:
         rollback_errors = []
-        for dest, prev_bytes, prev_mode in reversed(backups):
+        for dest, prev_bytes, prev_mode in reversed(applied_backups):
             try:
                 if prev_bytes is None:
                     if os.path.lexists(dest) and not dest.is_dir():
@@ -457,10 +464,33 @@ def apply_sync(source_root: Path, old_entries: list[dict], new_entries: list[dic
         detail = f"sync apply failed and was rolled back: {exc}"
         if rollback_errors:
             detail += f"; rollback errors: {len(rollback_errors)}"
+        if backups_out is not None:
+            backups_out.clear()
         if isinstance(exc, PreviewError):
             raise
         raise _refuse("sync_apply_failed", detail, blocked_by="source_boundary") from exc
     return {"updated": updates, "deleted": deletes}
+
+
+def restore_snapshot(backups: list) -> list[str]:
+    """Restore previous bytes/deletions from an apply_sync snapshot (reverse order)."""
+    errors: list[str] = []
+    for dest, prev_bytes, prev_mode in reversed(backups):
+        try:
+            if prev_bytes is None:
+                if os.path.lexists(dest):
+                    if dest.is_dir():
+                        shutil.rmtree(dest)
+                    else:
+                        dest.unlink()
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if os.path.lexists(dest) and dest.is_dir():
+                    shutil.rmtree(dest)
+                _apply_write(dest, prev_bytes, prev_mode)
+        except OSError as exc:
+            errors.append(f"{dest.name}: {exc}")
+    return errors
 
 
 def save_manifest_entries(session_dir: Path, entries: list[dict]) -> None:

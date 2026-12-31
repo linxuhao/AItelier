@@ -39,22 +39,21 @@ class PreviewError(Exception):
         self.extra = dict(extra or {})
 
     def refusal(self) -> dict:
-        out = {
-            "error": self.error,
+        # `extra` is the bounded result payload, never duplicated into refusal.
+        return {
+            "error": str(self.error)[:256],
             "code": self.code,
             "owner_kind": self.owner_kind,
             "owner_id": self.owner_id,
-            "blocking_owner_ids": self.blocking_owner_ids,
+            "blocking_owner_ids": self.blocking_owner_ids[:16],
             "queue_allowed": self.queue_allowed,
-            "queued_for_owner_ids": self.queued_for_owner_ids,
+            "queued_for_owner_ids": self.queued_for_owner_ids[:16],
             "waited_sec": round(self.waited_sec, 3),
             "wait_timeout_sec": round(self.wait_timeout_sec, 3),
             "needs_reconciliation": self.needs_reconciliation,
             "blocked_by": self.blocked_by,
-            "detail": self.detail[:1024],
+            "detail": str(self.detail)[:512],
         }
-        out.update(self.extra)
-        return out
 
 
 def _env_float(name: str, default: float) -> float:
@@ -102,8 +101,8 @@ class Config:
     authorized_roots: list[Path]
     worker_id: str
     owner: str
-    attempt_id: str | None
-    project_id: str | None
+    attempt_id: str
+    project_id: str
     formal_owners_db: Path
     deployment_lock: Path
     godot_bin: str
@@ -125,6 +124,7 @@ class Config:
     render_backend: str
     log_tail_bytes: int
     action_max: int
+    export_templates_dir: str | None
 
     @property
     def sessions_dir(self) -> Path:
@@ -144,6 +144,23 @@ class Config:
 
 
 def load_config() -> Config:
+    # Verified caller identity is mandatory for every command: absent values
+    # never mean "skip the check".  All four come from configuration, not from
+    # request flags/body.
+    worker_id = (os.environ.get("AITELIER_DEV_PREVIEW_WORKER_ID") or "").strip()
+    owner = (os.environ.get("AITELIER_DEV_PREVIEW_OWNER") or "").strip()
+    attempt_id = (os.environ.get("AITELIER_DEV_PREVIEW_ATTEMPT") or "").strip()
+    project_id = (os.environ.get("AITELIER_DEV_PREVIEW_PROJECT") or "").strip()
+    missing = [name for name, value in (
+        ("AITELIER_DEV_PREVIEW_OWNER", owner),
+        ("AITELIER_DEV_PREVIEW_WORKER_ID", worker_id),
+        ("AITELIER_DEV_PREVIEW_PROJECT", project_id),
+        ("AITELIER_DEV_PREVIEW_ATTEMPT", attempt_id)) if not value]
+    if missing:
+        raise PreviewError(
+            "not_authorized",
+            "missing verified caller identity configuration: " + ", ".join(missing),
+            blocked_by="not_authorized")
     state_raw = os.environ.get("AITELIER_DEV_PREVIEW_STATE_ROOT")
     state_root = Path(state_raw) if state_raw else data_home() / "dev-preview"
     roots = [Path(os.path.realpath(p)) for p in
@@ -190,10 +207,10 @@ def load_config() -> Config:
     return Config(
         state_root=state_root,
         authorized_roots=roots,
-        worker_id=os.environ.get("AITELIER_DEV_PREVIEW_WORKER_ID") or "worker-local",
-        owner=os.environ.get("AITELIER_DEV_PREVIEW_OWNER") or "local-owner",
-        attempt_id=(os.environ.get("AITELIER_DEV_PREVIEW_ATTEMPT") or None),
-        project_id=(os.environ.get("AITELIER_DEV_PREVIEW_PROJECT") or None),
+        worker_id=worker_id,
+        owner=owner,
+        attempt_id=attempt_id,
+        project_id=project_id,
         formal_owners_db=Path(owners_db),
         deployment_lock=Path(lock),
         godot_bin=os.environ.get("GODOT_BIN") or "godot",
@@ -215,4 +232,7 @@ def load_config() -> Config:
         render_backend=backend,
         log_tail_bytes=log_tail,
         action_max=max(1, _env_int("AITELIER_DEV_PREVIEW_ACTION_MAX", DEFAULT_ACTION_MAX)),
+        export_templates_dir=(
+            os.environ.get("AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR")
+            or "/tmp/godot-home/.local/share/godot/export_templates"),
     )

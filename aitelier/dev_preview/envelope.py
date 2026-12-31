@@ -113,7 +113,7 @@ def base_envelope(cfg, command: str, operation_id: str, *, session: dict | None 
                   ok: bool = True) -> dict:
     return {
         "schema": SCHEMA,
-        "command": command,
+        "command": str(command)[:64],
         "ok": ok,
         "status": status,
         "timestamp_utc": utc_now(),
@@ -156,49 +156,169 @@ def _shrink(env: dict) -> bool:
         if len(str(ref.get("error") or "")) > 128:
             ref["error"] = str(ref["error"])[:128]
             return True
+        if isinstance(ref.get("blocking_owner_ids"), list) and len(ref["blocking_owner_ids"]) > 4:
+            ref["blocking_owner_ids"] = ref["blocking_owner_ids"][:4]
+            return True
     res = env.setdefault("result", {})
+    errors = res.get("errors")
+    if isinstance(errors, list):
+        compact = []
+        changed = False
+        for e in errors[:8]:
+            if isinstance(e, dict):
+                msg = str(e.get("msg") or "")
+                if len(msg) > 200:
+                    e = {**e, "msg": msg[:200] + "…[truncated]"}
+                    changed = True
+                compact.append({k: e.get(k) for k in ("kind", "file", "line", "msg")})
+        if len(errors) > 8:
+            changed = True
+        if changed:
+            res["errors"] = compact
+            res["errors_truncated"] = True
+            return True
     snap = ev.get("state_snapshot")
     if isinstance(snap, dict) and snap and not snap.get("_preview_dropped"):
         ev["state_snapshot"] = {"truncated": True, "reason": "response byte bound"}
         return True
-    errors = res.get("errors")
-    if isinstance(errors, list) and len(errors) > 3:
-        res["errors"] = errors[:3]
+    if isinstance(res.get("state"), dict) and res["state"] and not res["state"].get("_preview_dropped"):
+        res["state"] = {"truncated": True}
         return True
     web_files = res.get("web", {}).get("files") if isinstance(res.get("web"), dict) else None
     if isinstance(web_files, list) and len(web_files) > 4:
         res["web"]["files"] = web_files[:4]
         res["web"]["truncated"] = True
         return True
-    for key in ("compile_stdout", "compile_stderr", "raw_stdout", "raw_stderr"):
+    for key in ("compile_stdout", "compile_stderr", "raw_stdout", "raw_stderr",
+                "stderr_tail", "stdout_tail"):
         if key in res and res[key]:
             res[key] = bounded_text(str(res[key]), 128)
             return True
+    shots = ev.get("screenshots") or []
+    if len(shots) > 4:
+        ev["screenshots"] = shots[:4]
+        ev["screenshots_truncated"] = True
+        return True
+    if ev.get("logs"):
+        ev["logs"] = []
+        return True
+    if shots:
+        ev["screenshots"] = [
+            {k: s.get(k) for k in ("path", "sha256", "bytes", "width", "height",
+                                   "generation", "fresh")}
+            for s in shots[:1]
+        ]
+        return True
+    if res:
+        res.clear()
+        res["truncated"] = True
+        return True
     return False
 
 
+def _hard_minimal(env: dict, limit: int) -> str:
+    """Last-resort bounded envelope: identity/evidence refs preserved, bounded."""
+    def _short(v, n=128):
+        s = str(v) if v is not None else None
+        return s[:n] if isinstance(s, str) else s
+    ident = env.get("identity") if isinstance(env.get("identity"), dict) else {}
+    src = env.get("source") if isinstance(env.get("source"), dict) else None
+    slot = env.get("slot") if isinstance(env.get("slot"), dict) else None
+    rt = env.get("runtime") if isinstance(env.get("runtime"), dict) else None
+    shots = env.get("evidence", {}).get("screenshots") or []
+    minimal = {
+        "schema": SCHEMA,
+        "command": _short(env.get("command") or "unknown", 64),
+        "ok": bool(env.get("ok")),
+        "status": _short(env.get("status") or "failed", 32),
+        "timestamp_utc": _short(env.get("timestamp_utc"), 32),
+        "identity": {
+            "session_id": _short(ident.get("session_id"), 64),
+            "worker_id": _short(ident.get("worker_id"), 128),
+            "attempt_id": _short(ident.get("attempt_id"), 128),
+            "project_id": _short(ident.get("project_id"), 128),
+            "owner": _short(ident.get("owner"), 128),
+            "operation_id": _short(ident.get("operation_id"), 64),
+        },
+        "source": ({k: src.get(k) for k in (
+            "commit", "tree", "dirty", "untracked_policy",
+            "sync_manifest_sha256", "path_count", "generation")} if src else None),
+        "slot": slot,
+        "runtime": ({k: rt.get(k) for k in (
+            "state", "verified", "pid", "render_backend", "render_gl_device",
+            "mode")} if rt else None),
+        "result": {"truncated": True},
+        "evidence": {
+            "screenshots": [
+                {k: s.get(k) for k in ("path", "sha256", "bytes", "width", "height",
+                                       "generation", "fresh")}
+                for s in shots[:1] if isinstance(s, dict)
+            ],
+            "logs": [],
+            "state_snapshot": {"truncated": True},
+        },
+        "refusal": None,
+        "limits": {
+            "response_bytes": RESPONSE_BYTES_LIMIT,
+            "log_tail_bytes": int(env.get("limits", {}).get("log_tail_bytes") or 0),
+            "screenshot_base64": False,
+            "truncated": True,
+        },
+    }
+    ref = env.get("refusal")
+    if isinstance(ref, dict):
+        minimal["refusal"] = {
+            "error": _short(ref.get("error"), 96),
+            "code": _short(ref.get("code"), 64),
+            "blocked_by": _short(ref.get("blocked_by"), 64),
+            "detail": _short(ref.get("detail"), 160),
+            "needs_reconciliation": bool(ref.get("needs_reconciliation")),
+            "queue_allowed": bool(ref.get("queue_allowed")),
+        }
+    payload = json.dumps(minimal, separators=(",", ":"), ensure_ascii=False)
+    while len(payload.encode("utf-8")) > limit:
+        # Shrink the few variable strings further; still valid JSON.
+        ident = minimal["identity"]
+        changed = False
+        for key in ("worker_id", "attempt_id", "project_id", "owner"):
+            if isinstance(ident.get(key), str) and len(ident[key]) > 32:
+                ident[key] = ident[key][:32]
+                changed = True
+        if minimal.get("refusal") and isinstance(minimal["refusal"].get("detail"), str)                 and len(minimal["refusal"]["detail"]) > 32:
+            minimal["refusal"]["detail"] = minimal["refusal"]["detail"][:32]
+            changed = True
+        if minimal["evidence"]["screenshots"]:
+            shot = minimal["evidence"]["screenshots"][0]
+            if isinstance(shot.get("path"), str) and len(shot["path"]) > 64:
+                shot["path"] = shot["path"][:64]
+                changed = True
+        if minimal.get("source"):
+            minimal["source"] = None
+            changed = True
+        if minimal["evidence"]["screenshots"]:
+            minimal["evidence"]["screenshots"] = []
+            changed = True
+        if minimal.get("slot") or minimal.get("runtime"):
+            minimal["slot"] = None
+            minimal["runtime"] = None
+            changed = True
+        if not changed:
+            break
+        payload = json.dumps(minimal, separators=(",", ":"), ensure_ascii=False)
+    return payload
+
+
 def render_envelope(env: dict, limit: int = RESPONSE_BYTES_LIMIT) -> str:
-    """Serialize one bounded JSON object; disk evidence paths/hashes stay exact."""
+    """Serialize one bounded JSON object <= limit in every path."""
     payload = json.dumps(env, separators=(",", ":"), ensure_ascii=False)
-    for _ in range(64):
+    for _ in range(128):
         if len(payload.encode("utf-8")) <= limit:
             return payload
         if not _shrink(env):
             break
         payload = json.dumps(env, separators=(",", ":"), ensure_ascii=False)
     if len(payload.encode("utf-8")) > limit:
-        # Last resort: keep identity/source/evidence refs, drop result internals.
-        env["result"] = {"truncated": True}
-        env["limits"]["truncated"] = True
-        env["evidence"]["logs"] = []
-        env["evidence"]["state_snapshot"] = {"truncated": True}
-        payload = json.dumps(env, separators=(",", ":"), ensure_ascii=False)
-        if len(payload.encode("utf-8")) > limit:
-            env["evidence"]["screenshots"] = [
-                {k: v for k, v in s.items() if k in ("path", "sha256", "bytes", "fresh", "generation")}
-                for s in env["evidence"]["screenshots"]
-            ]
-            payload = json.dumps(env, separators=(",", ":"), ensure_ascii=False)
+        return _hard_minimal(env, limit)
     return payload
 
 
@@ -216,3 +336,14 @@ def write_private_file(path: Path, data: bytes, mode: int = 0o600) -> None:
         fh.write(data)
     os.chmod(tmp, mode)
     os.replace(tmp, path)
+
+
+def write_exclusive_file(path: Path, data: bytes, mode: int = 0o600) -> bool:
+    """Create `path` with O_EXCL; never overwrite an existing evidence file."""
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, mode)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    return True

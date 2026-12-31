@@ -8,6 +8,7 @@ formal demand is observed read-only and fail-closed.
 from __future__ import annotations
 
 import fcntl
+import math
 import os
 import select
 import signal
@@ -79,10 +80,11 @@ class CancelToken:
 
 # ── own-process identity ────────────────────────────────────────────────────
 def boot_id() -> str:
+    """Kernel boot id, or '' when unreadable (never a shared 'unknown' value)."""
     try:
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     except OSError:
-        return "unknown"
+        return ""
 
 
 def proc_identity(pid: int) -> dict | None:
@@ -114,10 +116,17 @@ def live_process_identity() -> dict:
 
 def recorded_process_status(pid: int | None, start_ticks: str | None,
                             row_boot: str | None) -> str:
-    """Classify a recorded process: 'live' (same identity), 'gone', 'unknown'."""
-    if row_boot != boot_id():
+    """Classify a recorded process: 'live' (same identity), 'gone', 'unknown'.
+
+    'gone' (the only status that permits lease reclamation) requires the SAME
+    non-empty kernel boot id plus the recorded pid/start identity being absent.
+    Two unavailable boot ids are both unprovable, never equal evidence.
+    """
+    current = boot_id()
+    if not row_boot or not current or row_boot != current or row_boot == "unknown":
         return "unknown"
-    if not isinstance(pid, int) or pid <= 0 or not start_ticks:
+    if not isinstance(pid, int) or pid <= 0 or pid == 1 or pid == os.getpid() or \
+            not isinstance(start_ticks, str) or not start_ticks:
         return "unknown"
     try:
         exists = os.path.exists(f"/proc/{pid}")
@@ -127,7 +136,6 @@ def recorded_process_status(pid: int | None, start_ticks: str | None,
         return "gone"
     info = proc_identity(pid)
     if info is None:
-        # /proc entry existed but vanished or is unreadable: verify absence.
         if not os.path.exists(f"/proc/{pid}"):
             return "gone"
         return "unknown"
@@ -370,9 +378,10 @@ class SlotLedger:
             needs_reconciliation=True)
 
     def _prune_queue_locked(self, conn: sqlite3.Connection, now: float) -> int:
-        """Reap queue rows whose bounded wait has expired (dead/crashed waiters)."""
+        """Reap expired, NULL or non-finite/out-of-range queue rows."""
         cur = conn.execute(
-            "DELETE FROM queue WHERE expires_at IS NOT NULL AND expires_at <= ?",
+            "DELETE FROM queue WHERE expires_at IS NULL OR expires_at <= ? "
+            "OR expires_at > 1e15 OR expires_at != expires_at",
             (now,))
         if cur.rowcount:
             conn.commit()
@@ -397,9 +406,14 @@ class SlotLedger:
                 operation_id: str | None = None) -> dict:
         cfg = self.cfg
         timeout = cfg.queue_wait_sec if timeout is None else float(timeout)
+        if not isinstance(timeout, float) or not math.isfinite(timeout):
+            raise PreviewError(
+                "invalid_argument", "timeout must be finite",
+                blocked_by="not_authorized", status="refused", exit_code=2)
         operation_id = operation_id or ("preview-op-" + uuid.uuid4().hex[:16])
         owner_id = f"dp-slot-{uuid.uuid4().hex[:16]}"
         waiter_id = f"dp-wait-{uuid.uuid4().hex[:16]}"
+        my_expires_at: float | None = None
         start = time.monotonic()
 
         # Immediate admission attempt / enqueue under the fence.  A queued
@@ -446,11 +460,17 @@ class SlotLedger:
                         owner_kind="active", owner_id=first_owner,
                         blocking_owner_ids=blocking, queue_allowed=False,
                         waited_sec=0.0, wait_timeout_sec=timeout)
+                expires_at = now + timeout
+                if not math.isfinite(expires_at) or expires_at > 1e15:
+                    raise PreviewError(
+                        "invalid_argument", "queue expiry must be finite",
+                        blocked_by="not_authorized", status="refused", exit_code=2)
+                my_expires_at = expires_at
                 conn.execute(
                     "INSERT INTO queue (waiter_id,session_id,owner_id,worker_id,action,"
                     "created_at,expires_at) VALUES (?,?,?,?,?,?,?)",
                     (waiter_id, session_id, owner_id, cfg.worker_id, action,
-                     now, now + timeout))
+                     now, expires_at))
                 conn.commit()
             finally:
                 conn.close()
@@ -475,6 +495,7 @@ class SlotLedger:
                 try:
                     self._init_locked(conn)
                     now = time.time()
+                    elapsed = time.monotonic() - start
                     # Expired rows (including a crashed/SIGKILLed waiter's) are
                     # reaped here so they can never consume queue capacity or
                     # block later waiters through MIN(id) forever.
@@ -485,7 +506,9 @@ class SlotLedger:
                         active = conn.execute(
                             "SELECT * FROM slots WHERE status='active' "
                             "ORDER BY slot_id").fetchall()
-                        if elapsed >= timeout:
+                        expired_self = (my_expires_at is not None and
+                                        now >= my_expires_at)
+                        if elapsed >= timeout or expired_self:
                             raise self._queue_timeout_refusal(active, timeout, elapsed)
                         raise PreviewError(
                             "cancelled",

@@ -2871,6 +2871,7 @@ def test_watcher_idle_park_web_export_formal_yield_and_templates(harness):
         "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC",
         "AITELIER_DEV_PREVIEW_START_WAIT_SEC",
         "AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE",
+        "AITELIER_DEV_PREVIEW_REGISTRATION_FD",
         "AITELIER_PREVIEW_SLOTS", "AITELIER_PREVIEW_LEASE_SEC",
         "AITELIER_PREVIEW_HEARTBEAT_SEC", "GODOT_BIN",
         "AITELIER_DEV_PREVIEW_XVFB_BIN")
@@ -8451,6 +8452,8 @@ def test_watcher_formal_park_enospc_save_still_attempts_ledger_cleanup(
     monkeypatch.setenv("AITELIER_DEV_PREVIEW_WATCH_TOKEN", token)
     monkeypatch.setenv("AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE",
                        str(time.monotonic() + 5.0))
+    ack_rfd, ack_wfd = os.pipe()
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_REGISTRATION_FD", str(ack_wfd))
     calls = {"release": 0, "clear": 0}
     orig_rel = slots_mod.SlotLedger.release_session_slots
     orig_clr = slots_mod.SlotLedger.clear_session_queue
@@ -8490,9 +8493,12 @@ def test_watcher_formal_park_enospc_save_still_attempts_ledger_cleanup(
         return real_sleep(_sec)
 
     monkeypatch.setattr(sess.time, "sleep", stop_sleep)
-    with pytest.raises(StopWatchLoop):
-        sess.watch_main([sid])
-    monkeypatch.setattr(sess.time, "sleep", real_sleep)
+    try:
+        with pytest.raises(StopWatchLoop):
+            sess.watch_main([sid])
+    finally:
+        monkeypatch.setattr(sess.time, "sleep", real_sleep)
+        os.close(ack_rfd)
     assert save_attempts
     assert calls == {"release": 1, "clear": 1}
     assert all(not pid_alive(p) for p in pids if p != watcher_pid)
@@ -9156,12 +9162,14 @@ def test_watcher_env_forwards_start_wait_and_short_registration_deadline(
     sid = "dp_" + "a" * 16
     t0 = time.monotonic()
     rec = rt.start_watcher(cfg, sdir, sid)
+    reg_fd = rec.pop("_registration_fd", None)
     try:
         assert captured["env"]["AITELIER_DEV_PREVIEW_START_WAIT_SEC"] == "0.25"
         forwarded_deadline = float(
             captured["env"]["AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE"])
         assert math.isfinite(forwarded_deadline)
         assert forwarded_deadline >= t0 and forwarded_deadline <= t0 + 1.0
+        assert captured["env"]["AITELIER_DEV_PREVIEW_REGISTRATION_FD"].isdigit()
         assert captured["cwd"] == str(sdir / "tmp")
         deadline = time.monotonic() + 5.0
         while pid_alive(rec["pid"]) and time.monotonic() < deadline:
@@ -9176,6 +9184,8 @@ def test_watcher_env_forwards_start_wait_and_short_registration_deadline(
                 os.kill(rec["pid"], signal.SIGKILL)
             except OSError:
                 pass
+        if reg_fd is not None:
+            os.close(reg_fd)
     nonfinite = replace(cfg, start_wait_sec=float("nan"))
     with pytest.raises(PreviewError):
         rt.start_watcher(nonfinite, sdir, sid)
@@ -9420,6 +9430,7 @@ def test_start_cleans_up_when_watcher_registration_is_late(
     repo = make_repo(harness["authorized"], "late-watch-registration",
                      {"label.txt": "lw"})
     spawned = []
+    reg_rfd, reg_wfd = os.pipe()
 
     def late_start(cfg_, sdir_, sid_):
         proc = subprocess.Popen(
@@ -9429,6 +9440,7 @@ def test_start_cleans_up_when_watcher_registration_is_late(
             stderr=subprocess.DEVNULL, process_group=0)
         rec = rt._record_process("watcher", proc, proc.pid)
         rec["watcher_token"] = secrets.token_hex(16)
+        rec["_registration_fd"] = reg_rfd
         spawned.append(proc.pid)
         return rec
 
@@ -9446,8 +9458,11 @@ def test_start_cleans_up_when_watcher_registration_is_late(
     args = SimpleNamespace(project="project-a", attempt="attempt-a",
                            worktree=str(repo), untracked="include-nonignored",
                            runtime="windowed", reuse_cache=False)
-    with pytest.raises(PreviewError) as ei:
-        sess.cmd_start(ctx, args)
+    try:
+        with pytest.raises(PreviewError) as ei:
+            sess.cmd_start(ctx, args)
+    finally:
+        os.close(reg_wfd)
     assert ei.value.code == "runtime_start_failed"
     assert stop_calls and stop_calls[0][0] == "runtime_start_failed"
     assert spawned and not pid_alive(spawned[0])
@@ -9456,3 +9471,381 @@ def test_start_cleans_up_when_watcher_registration_is_late(
     assert st["runtime"]["state"] == "failed"
     assert st["runtime"].get("processes") == []
     assert not st["runtime"].get("residual_unconfirmed")
+
+
+def test_registration_ack_from_saved_state_cannot_satisfy_pipe(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    import secrets
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview import runtime as rt
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness,
+                      AITELIER_DEV_PREVIEW_START_WAIT_SEC="0.3")
+    repo = make_repo(harness["authorized"], "forge-registration-ack",
+                     {"label.txt": "forge"})
+    reg_rfd, reg_wfd = os.pipe()
+    spawned = []
+
+    def fake_start(cfg_, sdir_, sid_):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(2)",
+             sys.executable, "aitelier.dev_preview", "_watch", sid_],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, process_group=0)
+        rec = rt._record_process("watcher", proc, proc.pid)
+        rec["watcher_token"] = secrets.token_hex(16)
+        rec["_registration_fd"] = reg_rfd
+        spawned.append(proc.pid)
+        return rec
+
+    forged = []
+    real_save = sess.save_state
+
+    def forge_ack_file(sdir_, session_):
+        real_save(sdir_, session_)
+        rt_ = session_.get("runtime") or {}
+        watcher = next((p for p in (rt_.get("processes") or [])
+                        if isinstance(p, dict) and p.get("role") == "watcher"),
+                       None)
+        if rt_.get("state") == "running" and watcher and not forged:
+            # Simulate another writer deriving the old file ack solely from
+            # persisted state (session id, watcher pid/token).
+            path = Path(sdir_) / "tmp" / "watcher-registration.json"
+            path.write_text(json.dumps({
+                "registered": True,
+                "session_id": session_["session_id"],
+                "pid": watcher.get("pid"),
+                "token": watcher.get("watcher_token"),
+            }))
+            forged.append(path)
+
+    stop_calls = []
+    real_stop = sess.stop_runtime
+
+    def spy_stop(cfg_, runtime_, reason_="stopped", **kw):
+        stop_calls.append(reason_)
+        return real_stop(cfg_, runtime_, reason_, **kw)
+
+    monkeypatch.setattr(sess, "start_watcher", fake_start)
+    monkeypatch.setattr(sess, "save_state", forge_ack_file)
+    monkeypatch.setattr(sess, "stop_runtime", spy_stop)
+    ctx = sess.CommandContext(cfg, "start")
+    args = SimpleNamespace(project="project-a", attempt="attempt-a",
+                           worktree=str(repo), untracked="include-nonignored",
+                           runtime="windowed", reuse_cache=False)
+    try:
+        with pytest.raises(PreviewError) as ei:
+            sess.cmd_start(ctx, args)
+    finally:
+        os.close(reg_wfd)
+    assert ei.value.code == "runtime_start_failed"
+    assert forged and forged[0].is_file()
+    assert spawned and not pid_alive(spawned[0])
+    assert stop_calls and stop_calls[0] == "runtime_start_failed"
+    sid = ctx.session["session_id"]
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("processes") == []
+    assert not st["runtime"].get("residual_unconfirmed")
+
+
+def test_registration_deadline_upper_bounds_and_delayed_liveness_checks(
+        harness, monkeypatch, capsys, tmp_path):
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    _inproc_cfg(monkeypatch, harness,
+                AITELIER_DEV_PREVIEW_WATCH_TOKEN="w" * 32,
+                AITELIER_DEV_PREVIEW_START_WAIT_SEC="0.25")
+    sid = "dp_" + "e" * 16
+
+    class Clock:
+        def __init__(self, start=100.0):
+            self.t = start
+
+        def monotonic(self):
+            return self.t
+
+        def sleep(self, dt):
+            self.t += dt
+
+    # Child start 100.0 + configured 0.25 caps a future forwarded deadline.
+    clock = Clock(100.0)
+    monkeypatch.setattr(sess.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(sess.time, "sleep", clock.sleep)
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE", "105.0")
+    formal_calls = []
+
+    def late_registration(*a, **kw):
+        clock.t = 100.5
+        return {"session_id": sid}
+
+    monkeypatch.setattr(sess, "_watch_load_registered", late_registration)
+    monkeypatch.setattr(
+        sess, "check_formal_demand",
+        lambda *a, **kw: formal_calls.append(1) or {"formal_demand": False})
+    rc = sess.watch_main([sid])
+    out = capsys.readouterr().out
+    assert rc != 0
+    assert json.loads(out.strip().splitlines()[-1])["refusal"]["code"] == \
+        "not_authorized"
+    assert formal_calls == []
+
+    cfg = _inproc_cfg(monkeypatch, harness,
+                      AITELIER_DEV_PREVIEW_START_WAIT_SEC="0.25")
+
+    def ack_pipe(sid_, pid_, token_):
+        rfd, wfd = os.pipe()
+        os.write(wfd, json.dumps({
+            "registered": True, "session_id": sid_, "pid": pid_,
+            "token": token_}).encode())
+        os.close(wfd)
+        return rfd
+
+    # Matching ack followed by a delayed watcher_alive past the deadline fails.
+    token = "t" * 32
+    watcher = {"role": "watcher", "pid": 43210, "pgid": 43210,
+               "watcher_token": token}
+    runtime = {"state": "running", "mode": "headless", "generation": 1,
+               "display": None, "processes": [watcher]}
+    clock = Clock(100.0)
+    monkeypatch.setattr(sess.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(sess.time, "sleep", clock.sleep)
+    rfd = ack_pipe(sid, 43210, token)
+    try:
+        def delayed_watcher_alive(*a, **kw):
+            clock.t = 100.4
+            return True
+
+        monkeypatch.setattr(sess, "watcher_alive", delayed_watcher_alive)
+        monkeypatch.setattr(sess, "runtime_alive", lambda *a, **kw: True)
+        with pytest.raises(PreviewError) as ei:
+            sess._confirm_watcher_registered(cfg, runtime, tmp_path, sid,
+                                             105.0, rfd)
+        assert ei.value.code == "runtime_start_failed"
+    finally:
+        os.close(rfd)
+
+    # A delayed runtime_alive check past the deadline also fails.
+    clock = Clock(100.0)
+    monkeypatch.setattr(sess.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(sess.time, "sleep", clock.sleep)
+    rfd = ack_pipe(sid, 43210, token)
+    try:
+        def delayed_runtime_alive(*a, **kw):
+            clock.t = 100.4
+            return True
+
+        monkeypatch.setattr(sess, "watcher_alive", lambda *a, **kw: True)
+        monkeypatch.setattr(sess, "runtime_alive", delayed_runtime_alive)
+        with pytest.raises(PreviewError) as ei2:
+            sess._confirm_watcher_registered(cfg, runtime, tmp_path, sid,
+                                             105.0, rfd)
+        assert ei2.value.code == "runtime_start_failed"
+    finally:
+        os.close(rfd)
+
+
+def test_start_refuses_when_runtime_dies_before_watcher_confirmation(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "runtime-dies-confirm",
+                     {"label.txt": "rdc"})
+    real_save = sess.save_state
+    killed = {"v": False}
+
+    def kill_godot_after_running_save(sdir_, session_):
+        real_save(sdir_, session_)
+        rt_ = session_.get("runtime") or {}
+        if not killed["v"] and rt_.get("state") == "running":
+            godot = next((p for p in (rt_.get("processes") or [])
+                          if isinstance(p, dict) and
+                          p.get("role") == "godot"), None)
+            if godot is not None:
+                killed["v"] = True
+                try:
+                    os.kill(godot["pid"], signal.SIGKILL)
+                except OSError:
+                    pass
+
+    stop_calls = []
+    real_stop = sess.stop_runtime
+
+    def spy_stop(cfg_, runtime_, reason_="stopped", **kw):
+        stop_calls.append(reason_)
+        return real_stop(cfg_, runtime_, reason_, **kw)
+
+    monkeypatch.setattr(sess, "save_state", kill_godot_after_running_save)
+    monkeypatch.setattr(sess, "stop_runtime", spy_stop)
+    ctx = sess.CommandContext(cfg, "start")
+    args = SimpleNamespace(project="project-a", attempt="attempt-a",
+                           worktree=str(repo), untracked="include-nonignored",
+                           runtime="windowed", reuse_cache=False)
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_start(ctx, args)
+    assert ei.value.code == "runtime_start_failed"
+    assert killed["v"] is True
+    assert stop_calls and stop_calls[0] == "runtime_start_failed"
+    sid = ctx.session["session_id"]
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("processes") == []
+    assert not st["runtime"].get("residual_unconfirmed")
+
+
+def test_keyboardinterrupt_during_ack_cleans_up_start_and_restore(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+
+    def interrupt_confirm(*a, **kw):
+        raise KeyboardInterrupt()
+
+    stop_calls = []
+    real_stop = sess.stop_runtime
+
+    def spy_stop(cfg_, runtime_, reason_="stopped", **kw):
+        stop_calls.append(reason_)
+        return real_stop(cfg_, runtime_, reason_, **kw)
+
+    monkeypatch.setattr(sess, "_confirm_watcher_registered", interrupt_confirm)
+    monkeypatch.setattr(sess, "stop_runtime", spy_stop)
+    repo = make_repo(harness["authorized"], "interrupt-ack",
+                     {"label.txt": "ia"})
+    before = len(record_lines(harness))
+    ctx = sess.CommandContext(cfg, "start")
+    args = SimpleNamespace(project="project-a", attempt="attempt-a",
+                           worktree=str(repo), untracked="include-nonignored",
+                           runtime="windowed", reuse_cache=False)
+    with pytest.raises(KeyboardInterrupt):
+        sess.cmd_start(ctx, args)
+    assert stop_calls and stop_calls[0] == "runtime_start_failed"
+    sid = ctx.session["session_id"]
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("processes") == []
+    assert not st["runtime"].get("residual_unconfirmed")
+    new_records = record_lines(harness)[before:]
+    assert all(not pid_alive(r["pid"]) for r in new_records
+               if r.get("kind") == "resident")
+
+    # Parked restoration acknowledgement interrupt also cleans up/terminates.
+    repo2 = make_repo(harness["authorized"], "interrupt-ack-restore",
+                      {"label.txt": "iar"})
+    sid2, _ = start_session(harness, repo2)
+    formal_insert(harness["owners_db"], "active")
+    wait_until(lambda: read_state(harness, sid2)["runtime"]["state"] ==
+               "parked", timeout=8)
+    formal_clear(harness["owners_db"])
+    stop_calls.clear()
+    before2 = len(record_lines(harness))
+    ctx2 = sess.CommandContext(cfg, "look")
+    with pytest.raises(KeyboardInterrupt):
+        sess.cmd_look(ctx2, SimpleNamespace(session_id=sid2, timeout=None))
+    assert stop_calls and stop_calls[0] == "runtime_start_failed"
+    st2 = read_state(harness, sid2)
+    assert st2["runtime"]["state"] == "failed"
+    assert st2["runtime"].get("processes") == []
+    assert not st2["runtime"].get("residual_unconfirmed")
+    new_records2 = record_lines(harness)[before2:]
+    assert all(not pid_alive(r["pid"]) for r in new_records2
+               if r.get("kind") == "resident")
+
+
+def test_reload_registration_timeout_propagates_unconfirmed_residuals(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "reload-residual-confirm",
+                     {"label.txt": "old"})
+    sid, _ = start_session(harness, repo)
+    (repo / "label.txt").write_text("new")
+    real_stop = sess.stop_runtime
+
+    def fake_stop(cfg_, runtime_, reason_="stopped", **kw):
+        res = real_stop(cfg_, runtime_, reason_, **kw)
+        if reason_ == "runtime_start_failed":
+            rec = {"role": "watcher", "pid": 999994, "pgid": 999994,
+                   "boot_id": boot_id(), "process_start_ticks": "1",
+                   "status": "unknown",
+                   "reason": "injected unconfirmed candidate cleanup"}
+            return {"stopped": False, "residual_processes": [rec],
+                    "residual_records": [rec], "residual_groups": [],
+                    "killed": False}
+        return res
+
+    def fail_confirm(*a, **kw):
+        raise PreviewError("runtime_start_failed",
+                           "injected registration timeout",
+                           status="failed", blocked_by="runtime_absent")
+
+    monkeypatch.setattr(sess, "_confirm_watcher_registered", fail_confirm)
+    monkeypatch.setattr(sess, "stop_runtime", fake_stop)
+    ctx = sess.CommandContext(cfg, "reload")
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_reload(ctx, SimpleNamespace(session_id=sid, reuse_cache=False))
+    err = ei.value
+    assert err.code == "runtime_start_failed"
+    assert err.needs_reconciliation is True
+    assert err.extra.get("residual_records")
+    assert any(r.get("pid") == 999994
+               for r in err.extra.get("residual_records") or [])
+    st = read_state(harness, sid)
+    assert st["runtime"].get("residual_unconfirmed") is True
+    assert any(r.get("pid") == 999994
+               for r in st["runtime"].get("residual_records") or [])
+
+
+def test_root_dot_normalization_refused_for_state_and_templates(
+        harness, monkeypatch, tmp_path):
+    from aitelier.dev_preview import runtime as rt
+    from aitelier.dev_preview.envelope import write_private_dir
+
+    cfg = _inproc_cfg(monkeypatch, harness,
+                      AITELIER_DEV_PREVIEW_STATE_ROOT="/.")
+    assert cfg.state_root == Path("/")
+    assert cfg.fence_path == Path("/preview-slots.lock")
+    assert cfg.ledger_path == Path("/preview-slots.sqlite3")
+    with pytest.raises(OSError) as wroot:
+        write_private_dir(cfg.state_root)
+    assert "filesystem root" in str(wroot.value)
+
+    # CLI start must refuse and must not redirect state into the cwd.
+    workdir = tmp_path / "rootdot-cwd"
+    workdir.mkdir()
+    repo = make_repo(harness["authorized"], "rootdot-state",
+                     {"label.txt": "rds"})
+    run_env = {**harness["env"], "AITELIER_DEV_PREVIEW_STATE_ROOT": "/."}
+    cp = subprocess.run(
+        [sys.executable, "-m", "aitelier.dev_preview", "start",
+         "--project", "project-a", "--attempt", "attempt-a",
+         "--worktree", str(repo)],
+        cwd=str(workdir), env=run_env, capture_output=True, text=True,
+        timeout=30, stdin=subprocess.DEVNULL)
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["ok"] is False
+    assert env["refusal"]["code"] == "session_layout_invalid"
+    assert list(workdir.iterdir()) == []
+
+    # Export templates with root-dot variants resolve to "/" and are refused
+    # without attempting a recursive copy.
+    for idx, raw in enumerate(("/.", "/./", "/./.", "//.")):
+        cfg_t = _inproc_cfg(
+            monkeypatch, harness,
+            AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR=raw)
+        assert cfg_t.export_templates_dir == "/"
+        home = tmp_path / f"rootdot-tpl-home-{idx}"
+        home.mkdir()
+        assert rt.prepare_web_templates(cfg_t, home) is None
+        assert list(home.iterdir()) == []

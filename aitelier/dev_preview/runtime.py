@@ -1118,6 +1118,8 @@ def prepare_web_templates(cfg: Config, home: Path) -> str | None:
     if not raw:
         return None
     source = Path(raw)
+    if source == Path(source.anchor or "/"):
+        return None
     try:
         src_st = os.lstat(source)
     except OSError:
@@ -1980,6 +1982,14 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
             "runtime_start_failed",
             "watcher registration deadline is not finite",
             status="failed", blocked_by="runtime_absent")
+    try:
+        reg_rfd, reg_wfd = os.pipe()
+        os.set_inheritable(reg_wfd, True)
+    except OSError as exc:
+        raise PreviewError(
+            "runtime_start_failed",
+            f"watcher registration channel unavailable: {exc}",
+            status="failed", blocked_by="runtime_absent") from exc
     wenv = minimal_base_env()
     wenv.update({
         "AITELIER_DEV_PREVIEW_OWNER": cfg.owner,
@@ -1996,6 +2006,7 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
         "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC": str(cfg.stop_wait_sec),
         "AITELIER_DEV_PREVIEW_START_WAIT_SEC": str(cfg.start_wait_sec),
         "AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE": str(registration_deadline),
+        "AITELIER_DEV_PREVIEW_REGISTRATION_FD": str(reg_wfd),
         "AITELIER_PREVIEW_SLOTS": str(cfg.slots),
         "AITELIER_PREVIEW_LEASE_SEC": str(cfg.lease_sec),
         "AITELIER_PREVIEW_HEARTBEAT_SEC": str(cfg.heartbeat_sec),
@@ -2018,23 +2029,30 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
         wlog = os.fdopen(_open_log_append(session_dir, "watcher.log"),
                          "ab", buffering=0)
     except OSError as exc:
+        os.close(reg_rfd)
+        os.close(reg_wfd)
         raise PreviewError("runtime_start_failed",
                            f"watcher log unavailable: {exc}",
                            status="failed", blocked_by="runtime_absent") from exc
     try:
-        watcher = subprocess.Popen(
-            _watcher_command(cfg, session_id), stdin=subprocess.DEVNULL,
-            stdout=wlog, stderr=subprocess.STDOUT, process_group=0,
-            close_fds=True, env=wenv, cwd=tmp_abs)
-    except OSError as exc:
-        raise PreviewError("runtime_start_failed",
-                           f"watcher could not start: {exc}",
-                           status="failed", blocked_by="runtime_absent") from exc
+        try:
+            watcher = subprocess.Popen(
+                _watcher_command(cfg, session_id), stdin=subprocess.DEVNULL,
+                stdout=wlog, stderr=subprocess.STDOUT, process_group=0,
+                close_fds=True, pass_fds=(reg_wfd,), env=wenv, cwd=tmp_abs)
+        except OSError as exc:
+            os.close(reg_rfd)
+            os.close(reg_wfd)
+            raise PreviewError("runtime_start_failed",
+                               f"watcher could not start: {exc}",
+                               status="failed", blocked_by="runtime_absent") from exc
     finally:
         wlog.close()
+    os.close(reg_wfd)
     rec = _record_process("watcher", watcher, watcher.pid)
     rec["watcher_token"] = token
     rec["_registration_deadline"] = registration_deadline
+    rec["_registration_fd"] = reg_rfd
     return rec
 
 

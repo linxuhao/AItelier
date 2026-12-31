@@ -132,7 +132,8 @@ def _strip_trailing_dot_components(text: str) -> str:
         if stripped == ".":
             return "."
         if stripped.endswith("/."):
-            current = stripped[:-2]
+            parent_part = stripped[:-2]
+            current = parent_part if parent_part else "/"
             continue
         return stripped
 

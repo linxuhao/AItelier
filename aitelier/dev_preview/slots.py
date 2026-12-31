@@ -369,6 +369,29 @@ class SlotLedger:
             queue_allowed=False, wait_timeout_sec=timeout,
             needs_reconciliation=True)
 
+    def _prune_queue_locked(self, conn: sqlite3.Connection, now: float) -> int:
+        """Reap queue rows whose bounded wait has expired (dead/crashed waiters)."""
+        cur = conn.execute(
+            "DELETE FROM queue WHERE expires_at IS NOT NULL AND expires_at <= ?",
+            (now,))
+        if cur.rowcount:
+            conn.commit()
+        return cur.rowcount
+
+    def _queue_timeout_refusal(self, active: list, timeout: float,
+                               elapsed: float) -> PreviewError:
+        active_owners = [r["owner_id"] for r in active]
+        return PreviewError(
+            "queue_timeout",
+            "preview slot wait timed out before a slot freed",
+            blocked_by="preview_queue_timeout",
+            error="preview slot wait timed out",
+            owner_kind="active",
+            owner_id=active[0]["owner_id"] if active else None,
+            blocking_owner_ids=active_owners,
+            queue_allowed=True, waited_sec=elapsed,
+            wait_timeout_sec=timeout)
+
     def acquire(self, *, session_id: str, generation: int, action: str,
                 timeout: float | None, cancel_check, formal_check,
                 operation_id: str | None = None) -> dict:
@@ -378,15 +401,16 @@ class SlotLedger:
         owner_id = f"dp-slot-{uuid.uuid4().hex[:16]}"
         waiter_id = f"dp-wait-{uuid.uuid4().hex[:16]}"
         start = time.monotonic()
-        queued_at: float | None = None
-        deadline = start + max(timeout, 0.0)
 
-        # Immediate admission attempt / enqueue under the fence.
+        # Immediate admission attempt / enqueue under the fence.  A queued
+        # (unexpired) waiter always has priority over a new arrival, even when
+        # a slot is free right now: new arrivals enqueue behind it FIFO.
         with self._fence():
             conn = self._connect()
             try:
                 self._init_locked(conn)
                 now = time.time()
+                self._prune_queue_locked(conn, now)
                 self._reap_locked(conn, now)
                 lost = conn.execute(
                     "SELECT * FROM slots WHERE status='owner_lost'").fetchall()
@@ -394,28 +418,33 @@ class SlotLedger:
                     raise self._owner_lost_refusal(lost, timeout)
                 active = conn.execute(
                     "SELECT * FROM slots WHERE status='active' ORDER BY slot_id").fetchall()
+                queued = conn.execute(
+                    "SELECT * FROM queue ORDER BY id").fetchall()
                 used = {r["slot_id"] for r in active}
                 free = [sid for sid in range(1, cfg.slots + 1) if sid not in used]
-                if free:
+                if free and not queued:
                     return self._claim_locked(conn, free[0], cfg, session_id, generation,
                                               owner_id, operation_id, action, now)
                 active_owners = [r["owner_id"] for r in active]
-                first_owner = active[0]["owner_id"] if active else None
+                queued_owners = [r["owner_id"] for r in queued]
+                blocking = active_owners + queued_owners
+                first_owner = blocking[0] if blocking else None
                 if timeout <= 0:
+                    detail = ("queued preview waiters are ahead and queuing is disabled"
+                              if free else
+                              "all preview slots are active and queuing is disabled")
                     raise PreviewError(
-                        "slot_busy",
-                        "all preview slots are active and queuing is disabled",
+                        "slot_busy", detail,
                         blocked_by="preview_render_slot", error="preview slot exists",
                         owner_kind="active", owner_id=first_owner,
-                        blocking_owner_ids=active_owners, queue_allowed=False,
+                        blocking_owner_ids=blocking, queue_allowed=False,
                         waited_sec=0.0, wait_timeout_sec=timeout)
-                qcount = conn.execute("SELECT COUNT(*) FROM queue").fetchone()[0]
-                if qcount >= cfg.queue_max:
+                if len(queued) >= cfg.queue_max:
                     raise PreviewError(
                         "preview_queue_full", "bounded preview queue is full",
                         blocked_by="preview_queue_full", error="preview queue full",
                         owner_kind="active", owner_id=first_owner,
-                        blocking_owner_ids=active_owners, queue_allowed=False,
+                        blocking_owner_ids=blocking, queue_allowed=False,
                         waited_sec=0.0, wait_timeout_sec=timeout)
                 conn.execute(
                     "INSERT INTO queue (waiter_id,session_id,owner_id,worker_id,action,"
@@ -423,7 +452,6 @@ class SlotLedger:
                     (waiter_id, session_id, owner_id, cfg.worker_id, action,
                      now, now + timeout))
                 conn.commit()
-                queued_at = now
             finally:
                 conn.close()
 
@@ -447,15 +475,31 @@ class SlotLedger:
                 try:
                     self._init_locked(conn)
                     now = time.time()
+                    # Expired rows (including a crashed/SIGKILLed waiter's) are
+                    # reaped here so they can never consume queue capacity or
+                    # block later waiters through MIN(id) forever.
+                    self._prune_queue_locked(conn, now)
                     own = conn.execute("SELECT * FROM queue WHERE waiter_id=?",
                                        (waiter_id,)).fetchone()
                     if own is None:
+                        active = conn.execute(
+                            "SELECT * FROM slots WHERE status='active' "
+                            "ORDER BY slot_id").fetchall()
+                        if elapsed >= timeout:
+                            raise self._queue_timeout_refusal(active, timeout, elapsed)
                         raise PreviewError(
                             "cancelled",
                             "cancelled/not rendered; queued request left no slot row",
                             blocked_by="cancelled", status="refused",
                             error="preview request cancelled", waited_sec=elapsed,
                             wait_timeout_sec=timeout, exit_code=130)
+                    if elapsed >= timeout:
+                        conn.execute("DELETE FROM queue WHERE waiter_id=?", (waiter_id,))
+                        conn.commit()
+                        active = conn.execute(
+                            "SELECT * FROM slots WHERE status='active' "
+                            "ORDER BY slot_id").fetchall()
+                        raise self._queue_timeout_refusal(active, timeout, elapsed)
                     self._reap_locked(conn, now)
                     lost = conn.execute(
                         "SELECT * FROM slots WHERE status='owner_lost'").fetchall()
@@ -476,20 +520,6 @@ class SlotLedger:
                                                    action, now)
                         lease["queue_position"] = 1
                         return lease
-                    if elapsed >= timeout:
-                        conn.execute("DELETE FROM queue WHERE waiter_id=?", (waiter_id,))
-                        conn.commit()
-                        active_owners = [r["owner_id"] for r in active]
-                        raise PreviewError(
-                            "queue_timeout",
-                            "preview slot wait timed out before a slot freed",
-                            blocked_by="preview_queue_timeout",
-                            error="preview slot wait timed out",
-                            owner_kind="active",
-                            owner_id=active[0]["owner_id"] if active else None,
-                            blocking_owner_ids=active_owners,
-                            queue_allowed=True, waited_sec=elapsed,
-                            wait_timeout_sec=timeout)
                     conn.commit()
                 finally:
                     conn.close()

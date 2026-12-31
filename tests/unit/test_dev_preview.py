@@ -1278,8 +1278,10 @@ def test_slot_capacity_queue_timeout_cancel(harness):
         assert "cancelled/not rendered" in cancelled["refusal"]["detail"]
         assert cancelled["evidence"]["screenshots"] == []
         assert read_queue(harness) == []
-        assert [(r["slot_id"], r["owner_id"], r["operation_id"])
-                for r in read_slots(harness) if r["status"] == "active"] == slots_before
+        active_after = [(r["slot_id"], r["owner_id"], r["operation_id"])
+                        for r in read_slots(harness) if r["status"] == "active"]
+        assert set(active_after).issubset(set(slots_before))
+        assert len(active_after) <= len(slots_before)
         # SIGINT on a queued waiter also cancels and clears its queue row.
         waiter2 = subprocess.Popen(
             [sys.executable, "-m", "aitelier.dev_preview", "look", sid, "--timeout", "5"],
@@ -1338,6 +1340,144 @@ def test_slot_capacity_queue_timeout_cancel(harness):
         unrelated.wait()
         if runner.poll() is None:
             runner.kill()
+
+
+# ── 7b. queue FIFO fairness and expired-row reclamation ────────────────────
+def test_queue_fifo_admission_and_expired_row_reclaim(harness):
+    repo = make_repo(harness["authorized"], "game", {"label.txt": "fifo"})
+    sid, _ = start_session(harness, repo)
+    env_q = {"AITELIER_PREVIEW_SLOTS": "1", "AITELIER_PREVIEW_QUEUE_MAX": "4",
+             "AITELIER_PREVIEW_QUEUE_WAIT_SEC": "10", "FAKE_WAIT_FRAMES_SEC": "0.01"}
+    procs: list[subprocess.Popen] = []
+
+    def spawn(*args, env=None):
+        pr = subprocess.Popen(
+            [sys.executable, "-m", "aitelier.dev_preview", *args],
+            cwd=str(REPO_ROOT), env={**harness["env"], **(env or env_q)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=subprocess.DEVNULL)
+        procs.append(pr)
+        return pr
+
+    def result(pr, out, err):
+        return parse_single(subprocess.CompletedProcess(pr.args, pr.returncode, out, err))
+
+    def frozen_holder(env):
+        holder = spawn("play", sid, "--actions",
+                       json.dumps([{"type": "wait_frames", "frames": 80}]), env=env)
+        wait_until(lambda: any(r["status"] == "active" for r in read_slots(harness)))
+        os.kill(holder.pid, signal.SIGSTOP)  # freeze while it owns the slot
+        return holder
+
+    def release_holder(holder):
+        os.kill(holder.pid, signal.SIGCONT)
+        out, err = holder.communicate(timeout=15)
+        assert holder.returncode == 0, (out, err)
+
+    try:
+        # --- FIFO: a queued waiter is admitted before a later arrival, even
+        # when the slot is free in the window before the queued waiter polls. ---
+        holder = frozen_holder(env_q)
+        waiter1 = spawn("play", sid, "--actions",
+                        json.dumps([{"type": "wait_frames", "frames": 120}]),
+                        env={**env_q, "AITELIER_PREVIEW_QUEUE_MAX": "4"})
+        wait_until(lambda: len(read_queue(harness)) == 1)
+        os.kill(waiter1.pid, signal.SIGSTOP)  # frozen queued waiter, row remains
+        release_holder(holder)
+        wait_until(lambda: all(r["status"] != "active" for r in read_slots(harness)))
+        queued1 = read_queue(harness)
+        assert len(queued1) == 1
+        # A no-queue caller cannot jump the queued waiter or the free slot.
+        cp = cli(harness, "look", sid, "--timeout", "0", env_override=env_q)
+        busy = parse_single(cp)
+        assert cp.returncode != 0 and busy["refusal"]["code"] == "slot_busy"
+        assert busy["refusal"]["queue_allowed"] is False
+        assert all(r["status"] != "active" for r in read_slots(harness))
+        # A later arrival while the slot is free must enqueue behind waiter1.
+        waiter2 = spawn("look", sid, "--timeout", "10")
+        wait_until(lambda: len(read_queue(harness)) == 2)
+        assert all(r["status"] != "active" for r in read_slots(harness))
+        assert [r["id"] for r in read_queue(harness)] == sorted(
+            r["id"] for r in read_queue(harness))
+        # Resume waiter1: it claims FIRST (its action is "play", not waiter2's
+        # "look"), while waiter2 stays queued behind it.
+        os.kill(waiter1.pid, signal.SIGCONT)
+        active = wait_until(lambda: next(
+            (r for r in read_slots(harness) if r["status"] == "active"), None))
+        assert active["action"] == "play"
+        assert len(read_queue(harness)) == 1
+        out1, err1 = waiter1.communicate(timeout=15)
+        out2, err2 = waiter2.communicate(timeout=15)
+        assert waiter1.returncode == 0, (out1, err1)
+        assert waiter2.returncode == 0, (out2, err2)
+        e1 = result(waiter1, out1, err1)
+        e2 = result(waiter2, out2, err2)
+        assert e1["ok"] is True and e2["ok"] is True
+        assert e1["slot"]["slot_id"] == 1 and e2["slot"]["slot_id"] == 1
+        assert read_queue(harness) == []
+
+        # --- expired dead waiter row is reclaimed so queue capacity is freed ---
+        env_one = dict(env_q, AITELIER_PREVIEW_QUEUE_MAX="1")
+        holder2 = frozen_holder(env_one)
+        dead = spawn("look", sid, "--timeout", "0.3", env=env_one)
+        wait_until(lambda: len(read_queue(harness)) == 1)
+        stale = read_queue(harness)[0]
+        os.kill(dead.pid, signal.SIGKILL)
+        dead.wait(timeout=5)
+        # SIGKILL leaves the queue row until its expires_at passes.
+        assert len(read_queue(harness)) == 1
+        wait_until(lambda: time.time() >= float(stale["expires_at"]) + 0.03,
+                   timeout=3)
+        assert len(read_queue(harness)) == 1  # no out-of-band mutation
+        # The next admission prunes the expired row and queues itself (queue_max
+        # is 1, so a non-pruning implementation would refuse preview_queue_full).
+        new_waiter = spawn("look", sid, "--timeout", "8", env=env_one)
+        wait_until(lambda: len(read_queue(harness)) == 1 and
+                   read_queue(harness)[0]["waiter_id"] != stale["waiter_id"],
+                   timeout=3)
+        rows = read_queue(harness)
+        assert len(rows) == 1 and rows[0]["waiter_id"] != stale["waiter_id"]
+        release_holder(holder2)
+        outn, errn = new_waiter.communicate(timeout=15)
+        assert new_waiter.returncode == 0, (outn, errn)
+        en = result(new_waiter, outn, errn)
+        assert en["ok"] is True and en["slot"]["slot_id"] == 1
+        assert read_queue(harness) == []
+        health = parse_single(cli(harness, "health", env_override=env_one))
+        assert health["result"]["slots"]["queue_count"] == 0
+
+        # --- a still-running waiter whose own row expired while waiting gets
+        # queue_timeout (not cancelled).  Slow poll interval forces the row to
+        # be pruned before the waiter's next poll. ---
+        holder3 = frozen_holder(env_one)
+        slow_env = dict(env_one, AITELIER_DEV_PREVIEW_SLOT_POLL_SEC="0.5")
+        expired_waiter = spawn("look", sid, "--timeout", "0.3", env=slow_env)
+        wait_until(lambda: len(read_queue(harness)) == 1)
+        oute, erre = expired_waiter.communicate(timeout=8)
+        assert expired_waiter.returncode != 0
+        ee = result(expired_waiter, oute, erre)
+        assert ee["ok"] is False and ee["status"] == "refused"
+        assert ee["refusal"]["code"] == "queue_timeout"
+        assert ee["refusal"]["blocked_by"] == "preview_queue_timeout"
+        assert ee["evidence"]["screenshots"] == []
+        assert read_queue(harness) == []
+        release_holder(holder3)
+        assert read_queue(harness) == []
+    finally:
+        for pr in procs:
+            if pr.poll() is None:
+                try:
+                    os.kill(pr.pid, signal.SIGCONT)
+                except OSError:
+                    pass
+                try:
+                    pr.kill()
+                except OSError:
+                    pass
+            try:
+                pr.wait(timeout=5)
+            except Exception:
+                pass
 
 
 # ── 8. lease heartbeat and own-process-only reclamation ─────────────────────

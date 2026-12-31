@@ -247,6 +247,19 @@ def _open_log_append(session_dir: Path, name: str) -> int:
         os.close(dirfd)
 
 
+def _open_log_file(session_dir: Path, name: str):
+    """Wrap _open_log_append so an interruption cannot leak the raw fd."""
+    fd = _open_log_append(session_dir, name)
+    try:
+        return os.fdopen(fd, "ab", buffering=0)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def _clean_control_dir(control_dir: Path) -> None:
     """Remove regular/symlink control entries via a validated directory fd."""
     if not _real_dir_strict(control_dir):
@@ -1428,8 +1441,12 @@ def verify_process_record(record, cfg=None, session_dir=None, session_id=None, *
                 "members": members[:16]}
     if role not in ("godot", "xvfb", "watcher"):
         return {"status": "unknown", "reason": "unknown recorded role"}
-    if role == "xvfb" and display is None and isinstance(runtime, dict):
-        display = runtime.get("display")
+    if role == "xvfb":
+        rec_display = record.get("display")
+        if isinstance(rec_display, str) and re.match(r"^:\d+$", rec_display):
+            display = rec_display
+        elif display is None and isinstance(runtime, dict):
+            display = runtime.get("display")
     pid = record.get("pid")
     pgid = record.get("pgid")
     ticks = record.get("process_start_ticks")
@@ -1704,17 +1721,31 @@ def _stop_records(cfg, procs, session_dir, session_id, reason, *,
 
 def _cleanup_spawned(cfg, procs: list[dict], session_dir: Path,
                      session_id: str, *, display=None) -> dict:
-    return _stop_records(cfg, procs, session_dir, session_id, "startup_cleanup",
-                         display=display)
+    return stop_runtime(
+        cfg, {"state": "running", "display": display, "processes": procs},
+        "startup_cleanup", session_dir=session_dir, session_id=session_id,
+        display=display)
 
 
 def _watcher_command(cfg: Config, session_id: str) -> list[str]:
     return [sys.executable, "-m", "aitelier.dev_preview", "_watch", session_id]
 
 
+def _merge_record_lists(first, second) -> list[dict]:
+    out: list[dict] = []
+    seen: set = set()
+    for item in list(first or []) + list(second or []):
+        if not isinstance(item, dict):
+            continue
+        key = (item.get("role"), item.get("pid"), item.get("pgid"))
+        if key in seen:
+            continue
+        out.append(dict(item))
+        seen.add(key)
+    return out
+
+
 def _attach_residual(exc: BaseException, stop_res: dict) -> None:
-    if stop_res.get("stopped"):
-        return
     extra = getattr(exc, "extra", None)
     if not isinstance(extra, dict):
         extra = {}
@@ -1722,8 +1753,29 @@ def _attach_residual(exc: BaseException, stop_res: dict) -> None:
             setattr(exc, "extra", extra)
         except Exception:
             return
-    extra["residual_processes"] = stop_res.get("residual_processes") or []
-    extra["residual_records"] = stop_res.get("residual_records") or []
+    display = stop_res.get("display") if isinstance(stop_res, dict) else None
+    if display is not None and not extra.get("display"):
+        extra["display"] = display
+    if stop_res.get("stopped"):
+        if not (extra.get("residual_records") or extra.get("residual_processes")):
+            extra.setdefault("cleanup_confirmed", True)
+            return
+        extra["cleanup_confirmed"] = False
+        try:
+            setattr(exc, "needs_reconciliation", True)
+        except Exception:
+            pass
+        return
+    records = _merge_record_lists(extra.get("residual_records"),
+                                  stop_res.get("residual_records"))
+    procs = _merge_record_lists(extra.get("residual_processes"),
+                                stop_res.get("residual_processes"))
+    if not records:
+        records = [dict(p) for p in procs]
+    if not procs:
+        procs = [dict(r) for r in records]
+    extra["residual_processes"] = procs
+    extra["residual_records"] = records
     extra["cleanup_confirmed"] = False
     try:
         setattr(exc, "needs_reconciliation", True)
@@ -1731,55 +1783,151 @@ def _attach_residual(exc: BaseException, stop_res: dict) -> None:
         pass
 
 
-def _terminate_popen_child(proc) -> None:
-    """Best-effort stop of a Popen child discovered after an interruption."""
+def _begin_process_record(role: str, proc, pgid: int, tracked: list,
+                          *, extra: dict | None = None) -> dict:
+    rec = {"role": role, "pid": getattr(proc, "pid", None), "pgid": pgid,
+           "boot_id": None, "process_start_ticks": None}
+    if extra:
+        rec.update(extra)
+    tracked.append((proc, rec))
+    return rec
+
+
+def _fill_process_identity(rec: dict) -> None:
+    rec["boot_id"] = boot_id()
+    info = proc_identity(rec.get("pid"))
+    rec["process_start_ticks"] = info["start_ticks"] if info else None
+
+
+def _residual_record_from_proc(proc, rec: dict | None = None, *,
+                               role: str = "process") -> dict:
+    out = dict(rec or {})
+    if not out.get("role"):
+        out["role"] = role
+    pid = out.get("pid")
+    if pid is None:
+        pid = getattr(proc, "pid", None)
+        out["pid"] = pid
+    if out.get("pgid") is None:
+        pgid = None
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+            try:
+                pgid = os.getpgid(pid)
+            except Exception:
+                pgid = None
+        out["pgid"] = pgid if pgid is not None else pid
+    if not out.get("boot_id"):
+        try:
+            out["boot_id"] = boot_id()
+        except BaseException:
+            out["boot_id"] = None
+    if not out.get("process_start_ticks") and \
+            isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+        try:
+            info = proc_identity(pid)
+            out["process_start_ticks"] = info["start_ticks"] if info else None
+        except BaseException:
+            out["process_start_ticks"] = None
+    out["status"] = "unknown"
+    out["reason"] = "unconfirmed cleanup"
+    return out
+
+
+def _terminate_popen_child(proc) -> bool:
+    """Best-effort stop of an interrupted child; True only if confirmed dead."""
     try:
         if proc.poll() is not None:
-            return
-    except Exception:
+            return True
+    except BaseException:
         pass
     pid = getattr(proc, "pid", None)
     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
         try:
             os.killpg(pid, signal.SIGTERM)
-        except OSError:
+        except BaseException:
             pass
     try:
         proc.terminate()
-    except OSError:
+    except BaseException:
         pass
     try:
         proc.wait(timeout=0.5)
-        return
-    except Exception:
+        return True
+    except BaseException:
         pass
     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
         try:
             os.killpg(pid, signal.SIGKILL)
-        except OSError:
+        except BaseException:
             pass
     try:
         proc.kill()
-    except OSError:
+    except BaseException:
         pass
     try:
         proc.wait(timeout=2.0)
-    except Exception:
+        return True
+    except BaseException:
         pass
+    try:
+        return proc.poll() is not None
+    except BaseException:
+        return False
 
 
-def _cleanup_interrupted_popen(exc: BaseException) -> None:
-    """Stop any Popen object created in the interrupted launch call chain."""
-    seen: set[int] = set()
+def _cleanup_interrupted_popen(exc: BaseException, *, tracked: list | None = None,
+                               default_role: str = "process") -> list[dict]:
+    """Stop interrupted Popen children and return unconfirmed residual records."""
+    tracked_map: dict[int, tuple[object, dict]] = {}
+    tracked_order: list[int] = []
+    for item in tracked or []:
+        if not (isinstance(item, (tuple, list)) and len(item) == 2):
+            continue
+        proc, rec = item
+        if id(proc) not in tracked_map:
+            tracked_map[id(proc)] = (proc, rec if isinstance(rec, dict) else {})
+            tracked_order.append(id(proc))
+    role_hints: dict[int, str] = {}
+    seen: list[int] = []
     tb = getattr(exc, "__traceback__", None)
     while tb is not None:
         frame = tb.tb_frame
-        for value in list(frame.f_locals.values()):
-            if isinstance(value, _SUBPROCESS_POPEN) and id(value) not in seen:
-                seen.add(id(value))
-                _terminate_popen_child(value)
+        for name, value in list(frame.f_locals.items()):
+            if id(value) in tracked_map or isinstance(value, _SUBPROCESS_POPEN) or (
+                    hasattr(value, "poll") and hasattr(value, "wait") and
+                    hasattr(value, "pid") and hasattr(value, "kill")):
+                if id(value) in tracked_map or isinstance(value, _SUBPROCESS_POPEN) or \
+                        type(value).__name__.lower().endswith("popen"):
+                    if name in ("watcher", "xvfb", "godot"):
+                        role_hints.setdefault(id(value), name)
+                    if id(value) not in tracked_map and id(value) not in seen:
+                        seen.append(id(value))
         tb = tb.tb_next
-
+    residuals: list[dict] = []
+    ordered = tracked_order + [pid for pid in seen if pid not in tracked_map]
+    for obj_id in ordered:
+        if obj_id in tracked_map:
+            proc, rec = tracked_map[obj_id]
+        else:
+            # Recover the Popen object itself from the scanned traceback frames.
+            proc = None
+            tb = getattr(exc, "__traceback__", None)
+            while tb is not None and proc is None:
+                for value in list(tb.tb_frame.f_locals.values()):
+                    if id(value) == obj_id:
+                        proc = value
+                        break
+                tb = tb.tb_next
+            if proc is None:
+                continue
+            rec = {"role": role_hints.get(obj_id, default_role),
+                   "pid": getattr(proc, "pid", None),
+                   "pgid": getattr(proc, "pid", None)}
+        if _terminate_popen_child(proc):
+            continue
+        role = rec.get("role") or role_hints.get(obj_id, default_role)
+        residuals.append(_residual_record_from_proc(proc, rec, role=role))
+    return residuals
 
 def start_runtime(cfg: Config, session_dir: Path, session_id: str,
                   generation: int, mode: str) -> dict:
@@ -1811,21 +1959,18 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
             f"session logs directory is not safe: {exc}",
             status="failed", blocked_by="runtime_absent") from exc
     procs: list[dict] = []
+    tracked: list = []
     display = None
     xvfb = None
     godot = None
     stderr_offset = 0
+    gl_device = None
     try:
         if mode == "windowed":
             display = _choose_display(session_id)
+            disp_log = None
             try:
-                disp_log = os.fdopen(_open_log_append(session_dir, "display.log"),
-                                     "ab", buffering=0)
-            except OSError as exc:
-                raise PreviewError("runtime_start_failed",
-                                   f"display log unavailable: {exc}",
-                                   status="failed", blocked_by="runtime_absent") from exc
-            try:
+                disp_log = _open_log_file(session_dir, "display.log")
                 xvfb = subprocess.Popen(
                     [cfg.xvfb_bin, display, "-screen", "0", f"{cfg.resolution}x24",
                      "-nolisten", "tcp"],
@@ -1837,9 +1982,20 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
                                    "Xvfb display helper is not available",
                                    status="failed", blocked_by="runtime_absent") from exc
             finally:
-                disp_log.close()
-            xvfb_rec = _record_process("xvfb", xvfb, xvfb.pid)
+                if disp_log is not None:
+                    try:
+                        disp_log.close()
+                    except OSError:
+                        pass
+            xvfb_rec = _begin_process_record(
+                "xvfb", xvfb, xvfb.pid, tracked, extra={"display": display})
             procs.append(xvfb_rec)
+            _fill_process_identity(xvfb_rec)
+            recorded = _record_process("xvfb", xvfb, xvfb.pid)
+            xvfb_rec.update({k: recorded.get(k) for k in
+                             ("role", "pid", "pgid", "boot_id",
+                              "process_start_ticks")})
+            xvfb_rec["display"] = display
             n = display.lstrip(":")
             deadline = time.monotonic() + cfg.display_ready_sec
             ready_display = False
@@ -1881,33 +2037,38 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
         out_log = None
         err_log = None
         try:
-            out_log = os.fdopen(_open_log_append(session_dir, "stdout.log"),
-                                "ab", buffering=0)
-            err_log = os.fdopen(_open_log_append(session_dir, "stderr.log"),
-                                "ab", buffering=0)
+            out_log = _open_log_file(session_dir, "stdout.log")
+            err_log = _open_log_file(session_dir, "stderr.log")
+            try:
+                godot = subprocess.Popen(
+                    cmd, stdin=subprocess.DEVNULL, stdout=out_log, stderr=err_log,
+                    process_group=pgid if pgid else 0, close_fds=True, env=env)
+            except OSError as exc:
+                raise PreviewError("runtime_start_failed", "GODOT_BIN is not available",
+                                   status="failed", blocked_by="runtime_absent") from exc
         except OSError as exc:
-            if out_log is not None:
-                out_log.close()
-            if err_log is not None:
-                err_log.close()
             raise PreviewError("runtime_start_failed",
                                f"runtime log unavailable: {exc}",
                                status="failed", blocked_by="runtime_absent") from exc
-        try:
-            godot = subprocess.Popen(
-                cmd, stdin=subprocess.DEVNULL, stdout=out_log, stderr=err_log,
-                process_group=pgid if pgid else 0, close_fds=True, env=env)
-        except OSError as exc:
-            raise PreviewError("runtime_start_failed", "GODOT_BIN is not available",
-                               status="failed", blocked_by="runtime_absent") from exc
         finally:
             if out_log is not None:
-                out_log.close()
+                try:
+                    out_log.close()
+                except OSError:
+                    pass
             if err_log is not None:
-                err_log.close()
+                try:
+                    err_log.close()
+                except OSError:
+                    pass
         actual_pgid = pgid if pgid else godot.pid
-        godot_rec = _record_process("godot", godot, actual_pgid)
+        godot_rec = _begin_process_record("godot", godot, actual_pgid, tracked)
         procs.append(godot_rec)
+        _fill_process_identity(godot_rec)
+        recorded = _record_process("godot", godot, actual_pgid)
+        godot_rec.update({k: recorded.get(k) for k in
+                          ("role", "pid", "pgid", "boot_id",
+                           "process_start_ticks")})
         ready_path = control_dir / "ready.json"
         deadline = time.monotonic() + cfg.start_wait_sec
         ready = False
@@ -1960,13 +2121,53 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
             raise PreviewError("runtime_start_failed",
                                "Xvfb process exited during engine startup",
                                status="failed", blocked_by="runtime_absent")
-    except BaseException as exc:
         try:
-            _cleanup_interrupted_popen(exc)
+            st_stderr = os.lstat(stderr_path)
+            if stat.S_ISREG(st_stderr.st_mode):
+                with stderr_path.open("rb") as fh:
+                    if stderr_offset > st_stderr.st_size:
+                        stderr_offset = 0
+                    fh.seek(stderr_offset)
+                    current_stderr = fh.read().decode("utf-8", "replace")
+                matches = _GL_DEVICE_RE.findall(current_stderr)
+                if matches:
+                    gl_device = matches[-1].strip()[:80]
+        except OSError:
+            pass
+        godot_proc = next(p for p in procs if p["role"] == "godot")
+        return {
+            "state": "running",
+            "pid": godot_proc["pid"],
+            "pgid": godot_proc["pgid"],
+            "started_utc": utc_iso(None),
+            "generation": generation,
+            "mode": mode,
+            "display": display,
+            "render_backend": render["render_backend"],
+            "render_gl_device": gl_device,
+            "processes": procs,
+            "control_dir": str(control_dir),
+        }
+    except BaseException as exc:
+        interrupted_residuals: list[dict] = []
+        try:
+            interrupted_residuals = _cleanup_interrupted_popen(
+                exc, tracked=tracked, default_role="godot")
         except BaseException:
             pass
         cleanup = _cleanup_spawned(cfg, procs, session_dir, session_id,
                                    display=display)
+        if interrupted_residuals:
+            merged_records = _merge_record_lists(
+                cleanup.get("residual_records"), interrupted_residuals)
+            merged_procs = _merge_record_lists(
+                cleanup.get("residual_processes"), interrupted_residuals)
+            cleanup.update({
+                "stopped": False,
+                "residual_records": merged_records,
+                "residual_processes": merged_procs,
+            })
+        cleanup["display"] = display
         _attach_residual(exc, cleanup)
         if isinstance(exc, PreviewError):
             raise
@@ -1977,35 +2178,6 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
             _attach_residual(wrapped, cleanup)
             raise wrapped from exc
         raise
-    gl_device = None
-    try:
-        st_stderr = os.lstat(stderr_path)
-        if stat.S_ISREG(st_stderr.st_mode):
-            with stderr_path.open("rb") as fh:
-                if stderr_offset > st_stderr.st_size:
-                    stderr_offset = 0
-                fh.seek(stderr_offset)
-                current_stderr = fh.read().decode("utf-8", "replace")
-            matches = _GL_DEVICE_RE.findall(current_stderr)
-            if matches:
-                gl_device = matches[-1].strip()[:80]
-    except OSError:
-        pass
-    godot_proc = next(p for p in procs if p["role"] == "godot")
-    return {
-        "state": "running",
-        "pid": godot_proc["pid"],
-        "pgid": godot_proc["pgid"],
-        "started_utc": utc_iso(None),
-        "generation": generation,
-        "mode": mode,
-        "display": display,
-        "render_backend": render["render_backend"],
-        "render_gl_device": gl_device,
-        "processes": procs,
-        "control_dir": str(control_dir),
-    }
-
 
 def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
     """Start the per-session resident formal-demand watcher (own process group).
@@ -2053,6 +2225,8 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
     reg_wfd = None
     wlog = None
     watcher = None
+    watcher_rec = None
+    tracked: list = []
     try:
         try:
             reg_rfd, reg_wfd = os.pipe()
@@ -2098,8 +2272,7 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
             wenv["AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS"] = "\n".join(
                 _canon_str(root) for root in cfg.authorized_roots)
         try:
-            wlog = os.fdopen(_open_log_append(session_dir, "watcher.log"),
-                             "ab", buffering=0)
+            wlog = _open_log_file(session_dir, "watcher.log")
         except OSError as exc:
             raise PreviewError("runtime_start_failed",
                                f"watcher log unavailable: {exc}",
@@ -2110,6 +2283,9 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
                     _watcher_command(cfg, session_id), stdin=subprocess.DEVNULL,
                     stdout=wlog, stderr=subprocess.STDOUT, process_group=0,
                     close_fds=True, pass_fds=(reg_wfd,), env=wenv, cwd=tmp_abs)
+                watcher_rec = _begin_process_record(
+                    "watcher", watcher, watcher.pid, tracked)
+                _fill_process_identity(watcher_rec)
             except OSError as exc:
                 raise PreviewError("runtime_start_failed",
                                    f"watcher could not start: {exc}",
@@ -2120,17 +2296,28 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
                 wlog = None
         os.close(reg_wfd)
         reg_wfd = None
-        rec = _record_process("watcher", watcher, watcher.pid)
-        rec["watcher_token"] = token
-        rec["_registration_deadline"] = registration_deadline
-        rec["_registration_fd"] = reg_rfd
+        recorded = _record_process("watcher", watcher, watcher.pid)
+        watcher_rec.update({k: recorded.get(k) for k in
+                            ("role", "pid", "pgid", "boot_id",
+                             "process_start_ticks")})
+        watcher_rec["watcher_token"] = token
+        watcher_rec["_registration_deadline"] = registration_deadline
+        watcher_rec["_registration_fd"] = reg_rfd
         reg_rfd = None
-        return rec
+        return watcher_rec
     except BaseException as exc:
+        residual_records: list[dict] = []
         try:
-            _cleanup_interrupted_popen(exc)
+            residual_records = _cleanup_interrupted_popen(
+                exc, tracked=tracked, default_role="watcher")
         except BaseException:
             pass
+        if residual_records:
+            _attach_residual(exc, {
+                "stopped": False,
+                "residual_processes": residual_records,
+                "residual_records": residual_records,
+            })
         raise
     finally:
         if wlog is not None:

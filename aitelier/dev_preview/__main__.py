@@ -167,11 +167,22 @@ def main(argv: list[str] | None = None) -> int:
                               requested_session=ctx.requested_session,
                               slot=ctx.slot)
         code = exc.exit_code
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as ki:
         exc = PreviewError("cancelled", "cancelled/not rendered",
                            blocked_by="cancelled", status="refused",
                            error="preview request cancelled", exit_code=130)
-        _attach_reconciliation_from_session(exc, ctx.session, persisted=True)
+        orig_extra = getattr(ki, "extra", None)
+        if isinstance(orig_extra, dict):
+            exc.extra.update(orig_extra)
+        persisted = exc.extra.get("state_persisted") is not False
+        _attach_reconciliation_from_session(exc, ctx.session,
+                                            persisted=persisted)
+        if (getattr(ki, "needs_reconciliation", False) or
+                exc.extra.get("state_persisted") is False or
+                exc.extra.get("residuals_persisted") is False):
+            exc.needs_reconciliation = True
+            if exc.extra.get("state_persisted") is False:
+                exc.blocked_by = "owner_lost_requires_reconciliation"
         env = _error_envelope(cfg, args.command, ctx.operation_id, exc,
                               session=ctx.session,
                               requested_session=ctx.requested_session,

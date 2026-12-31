@@ -136,6 +136,14 @@ def main(argv: list[str] | None = None) -> int:
         env = _error_envelope(_minimal_cfg(), args.command, op_id, exc)
         emit_envelope(env)
         return exc.exit_code
+    except Exception as exc:
+        print("dev-preview diagnostic: " + sanitize_text(
+            f"{type(exc).__name__}: {exc}", 400), file=sys.stderr)
+        err = PreviewError("config_invalid", "preview configuration is invalid",
+                           blocked_by="not_authorized", status="refused")
+        env = _error_envelope(_minimal_cfg(), args.command, op_id, err)
+        emit_envelope(env)
+        return 1
     ctx = CommandContext(cfg, args.command)
     if getattr(args, "session_id", None):
         ctx.requested_session = args.session_id

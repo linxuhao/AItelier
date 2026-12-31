@@ -23,7 +23,8 @@ from pathlib import Path
 from . import (CACHE_FORMAT_VERSION, PROBE_AUTOLOAD_LINE, PROBE_FILENAME)
 from .config import MAX_TIMEOUT_SEC, Config, PreviewError
 from .envelope import (bounded_text, json_bytes, sha256_bytes, sha256_file, utc_iso,
-                       write_private_dir, write_private_file)
+                       validate_no_symlink_ancestors, write_private_dir,
+                       write_private_file)
 from .slots import FormalPark, boot_id, proc_identity, recorded_process_status
 from .source import Manifest, stage_manifest
 
@@ -777,8 +778,48 @@ def import_tree(cfg: Config, tree_root: Path, stage_dir: Path, home_dir: Path,
     return {"returncode": cp.returncode}
 
 
+def _require_safe_path(path: Path, *, include_self: bool = False) -> None:
+    try:
+        validate_no_symlink_ancestors(path, include_self=include_self)
+    except OSError as exc:
+        raise PreviewError(
+            "path_boundary_refused",
+            f"unsafe path refused before effect: {exc}",
+            status="failed", blocked_by="source_boundary") from exc
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        validate_no_symlink_ancestors(path, include_self=False)
+    except OSError:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _open_exclusive_temp(directory: Path, prefix: str):
+    """Create an unpredictable O_EXCL|O_NOFOLLOW temp file in a safe dir."""
+    _require_safe_path(directory, include_self=True)
+    last_exc = None
+    for _ in range(100):
+        path = directory / f"{prefix}-{secrets.token_hex(16)}"
+        try:
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                         os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            os.fchmod(fd, 0o600)
+            return path, os.fdopen(fd, "wb")
+        except FileExistsError as exc:
+            last_exc = exc
+            continue
+    raise OSError(f"could not allocate unique temp file: {last_exc}")
+
+
 def _unseal_and_remove(root: Path) -> None:
     """Remove a private tree without following symlinks or chmod'ing targets."""
+    _require_safe_path(root, include_self=False)
+
     def _rec(p: Path) -> None:
         try:
             st = os.lstat(p)
@@ -830,6 +871,7 @@ def _unseal_and_remove(root: Path) -> None:
 
 def _seal_cache_tree(root: Path) -> None:
     """Make a cache tree read-only; never chmod a symlink target."""
+    _require_safe_path(root, include_self=False)
     if not root.exists() or root.is_symlink():
         return
     for dirpath, _dirnames, filenames in os.walk(root, topdown=False,
@@ -857,9 +899,10 @@ def _cache_invalid(detail: str) -> PreviewError:
 
 def _validate_tree_no_symlinks(root: Path, *, ignore_tmp: bool = False) -> None:
     try:
+        validate_no_symlink_ancestors(root, include_self=True)
         root_st = os.lstat(root)
     except OSError as exc:
-        raise _cache_invalid("cache tree is unreadable") from exc
+        raise _cache_invalid("cache tree is unreadable or unsafe") from exc
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         raise _cache_invalid("cache tree must be a real directory")
 
@@ -1160,6 +1203,7 @@ def run_web_export(cfg: Config, session_dir: Path, proj_root: Path,
     if lease_check is not None and not lease_check():
         raise _slot_lost_error()
     out_dir = session_dir / "evidence" / "web"
+    _require_safe_path(out_dir, include_self=False)
     if lease_check is not None and not lease_check():
         raise _slot_lost_error()
     _unseal_and_remove(out_dir)
@@ -1171,8 +1215,9 @@ def run_web_export(cfg: Config, session_dir: Path, proj_root: Path,
     out_file = out_dir / "index.html"
     tmp = session_dir / "tmp"
     write_private_dir(tmp)
-    out_path = tmp / f"web-export-{uuid.uuid4().hex[:10]}.out"
-    err_path = tmp / f"web-export-{uuid.uuid4().hex[:10]}.err"
+    _require_safe_path(tmp, include_self=True)
+    out_path = err_path = None
+    out_handle = err_handle = None
     cmd = [cfg.godot_bin, "--headless", "--path", str(proj_root),
            "--export-release", "Web", str(out_file)]
     started = time.monotonic()
@@ -1180,15 +1225,30 @@ def run_web_export(cfg: Config, session_dir: Path, proj_root: Path,
     if lease_check is not None and not lease_check():
         _unseal_and_remove(out_dir)
         raise _slot_lost_error()
-    with out_path.open("wb") as fout, err_path.open("wb") as ferr:
+    try:
         try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=fout,
-                                    stderr=ferr, process_group=0, close_fds=True,
-                                    env=env)
+            out_path, out_handle = _open_exclusive_temp(tmp, "web-export-out")
+            err_path, err_handle = _open_exclusive_temp(tmp, "web-export-err")
+        except BaseException:
+            for p in (out_path, err_path):
+                if p is not None:
+                    _safe_unlink(p)
+            raise
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                    stdout=out_handle, stderr=err_handle,
+                                    process_group=0, close_fds=True, env=env)
         except FileNotFoundError as exc:
             _unseal_and_remove(out_dir)
             raise PreviewError("runtime_absent", "GODOT_BIN is not available",
                                status="failed", blocked_by="runtime_absent") from exc
+    finally:
+        for handle in (out_handle, err_handle):
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
     try:
         while proc.poll() is None:
             now = time.monotonic()
@@ -1250,10 +1310,8 @@ def run_web_export(cfg: Config, session_dir: Path, proj_root: Path,
     if not exported:
         result["stderr_tail"] = bounded_text(err, 512)
     for p in (out_path, err_path):
-        try:
-            p.unlink()
-        except OSError:
-            pass
+        if p is not None:
+            _safe_unlink(p)
     return result
 
 
@@ -1364,6 +1422,9 @@ def verify_process_record(record, cfg=None, session_dir=None, session_id=None, *
                 pgid == os.getpgrp():
             return {"status": "unknown", "reason": "invalid recorded process group"}
         members = _proc_group_members(pgid)
+        if members is None:
+            return {"status": "unknown",
+                    "reason": "process group scan unreadable"}
         if not members:
             return {"status": "gone", "reason": ""}
         return {"status": "unknown",
@@ -1435,8 +1496,8 @@ def _record_process(role: str, proc: subprocess.Popen, pgid: int) -> dict:
             "process_start_ticks": info["start_ticks"] if info else None}
 
 
-def _proc_group_members(pgid: int) -> list[int]:
-    """Non-zombie pids currently in process group `pgid` (read-only scan)."""
+def _proc_group_members(pgid: int) -> list[int] | None:
+    """Non-zombie pids in group `pgid`; None when the scan is unreadable."""
     if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1 or \
             pgid == os.getpgrp():
         return []
@@ -1444,15 +1505,26 @@ def _proc_group_members(pgid: int) -> list[int]:
     try:
         entries = list(os.scandir("/proc"))
     except OSError:
-        return []
+        return None
     for entry in entries:
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
         if pid <= 1 or pid == os.getpid():
             continue
-        info = _proc_stat(pid)
-        if info and info["state"] != "Z" and info["pgrp"] == pgid:
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return None
+        try:
+            tail = raw[raw.rindex(")") + 2:].split()
+            state = tail[0]
+            pgrp = int(tail[2])
+        except (ValueError, IndexError):
+            return None
+        if state != "Z" and pgrp == pgid:
             members.append(pid)
     return sorted(members)
 
@@ -1563,7 +1635,11 @@ def _stop_records(cfg, procs, session_dir, session_id, reason, *,
     def any_group_members() -> bool:
         if not authorized_groups:
             return False
-        return any(_proc_group_members(g) for g in authorized_groups)
+        for g in authorized_groups:
+            members = _proc_group_members(g)
+            if members is None or members:
+                return True
+        return False
 
     killed = _signal_authorized(cfg, procs, initial, authorized_groups,
                                 signal.SIGTERM, session_dir, session_id, display)
@@ -1600,7 +1676,19 @@ def _stop_records(cfg, procs, session_dir, session_id, reason, *,
     # disappeared; otherwise a hidden child could outlive a reported success.
     for pgid in sorted(recorded_pgids):
         members = _proc_group_members(pgid)
-        if members:
+        if members is None:
+            residual_groups.append({"pgid": pgid, "members": None,
+                                    "unreadable": True})
+            if pgid not in residual_pgids:
+                rec = {"role": "process_group", "pid": pgid, "pgid": pgid,
+                       "boot_id": boot_id(), "process_start_ticks": None,
+                       "status": "unknown",
+                       "reason": "process group scan unreadable"}
+                residual_records.append(rec)
+                residual.append({"pid": pgid, "role": "process_group",
+                                 "status": "unknown",
+                                 "reason": "process group scan unreadable"})
+        elif members:
             residual_groups.append({"pgid": pgid, "members": members[:16]})
             if pgid not in residual_pgids:
                 rec = {"role": "process_group", "pid": pgid, "pgid": pgid,
@@ -1949,14 +2037,27 @@ def stop_runtime(cfg: Config, runtime: dict | None, reason: str = "stopped", *,
                   "pgid": runtime.get("pgid"),
                   "boot_id": runtime.get("boot_id"),
                   "process_start_ticks": runtime.get("process_start_ticks")}]
+    if not procs:
+        procs = [p for p in (runtime.get("residual_records") or [])
+                 if isinstance(p, dict)]
     if display is None:
         display = runtime.get("display")
     extra_pgids = []
     if not procs and isinstance(runtime.get("pgid"), int):
         extra_pgids.append(runtime.get("pgid"))
     if not procs and not extra_pgids:
-        return {"stopped": True, "residual_processes": [], "residual_records": [],
-                "residual_groups": [], "killed": False}
+        if runtime.get("residual_unconfirmed") or runtime.get("residual_processes"):
+            recs = [p for p in (runtime.get("residual_records") or [])
+                    if isinstance(p, dict)]
+            procs = recs
+            if not procs:
+                return {"stopped": False,
+                        "residual_processes": runtime.get("residual_processes") or [],
+                        "residual_records": [],
+                        "residual_groups": [], "killed": False}
+        else:
+            return {"stopped": True, "residual_processes": [],
+                    "residual_records": [], "residual_groups": [], "killed": False}
     return _stop_records(cfg, procs, session_dir, session_id, reason,
                          display=display, extra_pgids=extra_pgids)
 
@@ -2029,8 +2130,10 @@ def parse_png_size_bytes(data: bytes) -> tuple[int, int] | None:
     width = height = None
     bit_depth = color_type = interlace = None
     idat = bytearray()
-    seen_ihdr = seen_idat = seen_iend = False
+    seen_ihdr = seen_idat = seen_iend = seen_plte = False
     channels_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    allowed_bits = {0: (1, 2, 4, 8, 16), 2: (8, 16),
+                    3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
     total = len(data)
     while pos + 8 <= total:
         length = struct.unpack(">I", data[pos:pos + 4])[0]
@@ -2052,11 +2155,22 @@ def parse_png_size_bytes(data: bytes) -> tuple[int, int] | None:
                 return None
             if comp != 0 or flt != 0 or interlace != 0:
                 return None
-            if bit_depth not in (8, 16) or color_type not in channels_map:
+            if color_type not in allowed_bits or \
+                    bit_depth not in allowed_bits[color_type]:
                 return None
             seen_ihdr = True
         elif typ == b"IHDR":
             return None
+        elif typ == b"PLTE":
+            if not seen_ihdr or seen_idat or seen_plte:
+                return None
+            if color_type not in (2, 3, 6):
+                return None
+            if length == 0 or length % 3 != 0 or length > 768:
+                return None
+            if color_type == 3 and (length // 3) > (1 << bit_depth):
+                return None
+            seen_plte = True
         elif typ == b"IDAT":
             if not seen_ihdr:
                 return None
@@ -2071,6 +2185,8 @@ def parse_png_size_bytes(data: bytes) -> tuple[int, int] | None:
             break
         pos_after = pos
     if not (seen_ihdr and seen_idat and seen_iend and idat):
+        return None
+    if color_type == 3 and not seen_plte:
         return None
     channels = channels_map[color_type]
     bits_per_pixel = channels * bit_depth
@@ -2117,12 +2233,16 @@ def make_request(cfg: Config, session_dir: Path, session_id: str,
                  runtime: dict, generation: int,
                  runtime_actions: list[dict], cancel, formal_check) -> tuple[dict, str]:
     """Send one declarative action batch to the session's own runtime."""
+    if cancel is not None and cancel.is_set():
+        raise RequestCancelled()
     control = session_dir / "tmp" / "control"
     write_private_dir(control)
     req_id = uuid.uuid4().hex[:16]
     request = {"id": req_id, "generation": generation,
                "pid": runtime.get("pid"), "actions": runtime_actions}
     req_path = control / f"{req_id}.request.json"
+    if cancel is not None and cancel.is_set():
+        raise RequestCancelled()
     write_private_file(req_path, json_bytes(request))
     reply_path = control / f"{req_id}.reply.json"
     started = time.monotonic()
@@ -2161,8 +2281,4 @@ def make_request(cfg: Config, session_dir: Path, session_id: str,
             time.sleep(0.02)
     finally:
         for p in (req_path, reply_path):
-            try:
-                if p.exists():
-                    p.unlink()
-            except OSError:
-                pass
+            _safe_unlink(p)

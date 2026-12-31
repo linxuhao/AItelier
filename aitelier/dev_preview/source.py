@@ -5,14 +5,17 @@ import fnmatch
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import PROBE_AUTOLOAD_LINE, PROBE_FILENAME
 from .config import Config, PreviewError
-from .envelope import json_bytes, sha256_bytes
+from .envelope import (json_bytes, sha256_bytes,
+                       validate_no_symlink_ancestors)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 
@@ -387,11 +390,47 @@ def stage_manifest(manifest: Manifest, staging_dir: Path) -> Path:
 
 def _apply_write(path: Path, data: bytes, mode: int) -> None:
     """Hookable private file write used by apply_sync (tests may fail it)."""
-    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
-    with tmp.open("wb") as fh:
-        fh.write(data)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    path = Path(path)
+    validate_no_symlink_ancestors(path, include_self=False)
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        lst = None
+    if lst is not None and (stat.S_ISLNK(lst.st_mode) or
+                            not stat.S_ISREG(lst.st_mode)):
+        raise OSError(f"refusing non-regular write target: {path}")
+    tmp_fd = -1
+    tmp = None
+    try:
+        for _ in range(100):
+            tmp = path.with_name(
+                f".{path.name}.tmp.{secrets.token_hex(12)}")
+            try:
+                tmp_fd = os.open(
+                    str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                    os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+                break
+            except FileExistsError:
+                continue
+        if tmp_fd < 0:
+            raise OSError(f"could not allocate private temp file for {path.name}")
+        os.fchmod(tmp_fd, mode)
+        with os.fdopen(tmp_fd, "wb") as fh:
+            tmp_fd = -1
+            fh.write(data)
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp_fd >= 0:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def apply_sync(source_root: Path, old_entries: list[dict], new_entries: list[dict],
@@ -532,13 +571,163 @@ def save_manifest_entries(session_dir: Path, entries: list[dict]) -> None:
     write_private_file(session_dir / "manifest.json", json_bytes(entries))
 
 
+def _manifest_invalid(detail: str) -> PreviewError:
+    return PreviewError(
+        "manifest_invalid",
+        f"committed manifest is missing or corrupt: {detail}",
+        status="failed", blocked_by="owner_lost_requires_reconciliation",
+        error="committed preview manifest requires reconciliation",
+        owner_kind="owner_lost", needs_reconciliation=True)
+
+
 def load_manifest_entries(session_dir: Path) -> list[dict]:
     path = session_dir / "manifest.json"
     try:
+        validate_no_symlink_ancestors(path, include_self=False)
+        lst = os.lstat(path)
+    except OSError as exc:
+        raise _manifest_invalid("unreadable or unsafe path") from exc
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or \
+            lst.st_nlink != 1:
+        raise _manifest_invalid("not a private regular file")
+    try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    return data if isinstance(data, list) else []
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _manifest_invalid("invalid JSON") from exc
+    if not isinstance(data, list) or not data:
+        raise _manifest_invalid("not a non-empty list")
+    seen_paths: set[str] = set()
+    has_project = False
+    for entry in data:
+        if not isinstance(entry, dict):
+            raise _manifest_invalid("malformed entry")
+        if not isinstance(entry.get("path"), str) or not entry["path"]:
+            raise _manifest_invalid("entry missing path")
+        rel = validate_relpath(entry["path"])
+        if rel != entry["path"]:
+            raise _manifest_invalid("entry path is not canonical")
+        if rel in seen_paths:
+            raise _manifest_invalid("duplicate entry path")
+        seen_paths.add(rel)
+        kind = entry.get("kind")
+        if kind not in ("file", "deleted"):
+            raise _manifest_invalid("entry has invalid kind")
+        if kind == "file":
+            if not isinstance(entry.get("sha256"), str) or \
+                    not re.match(r"^[0-9a-f]{64}$", entry["sha256"]):
+                raise _manifest_invalid("file entry has invalid sha256")
+            if rel == "project.godot":
+                has_project = True
+    if not has_project:
+        raise _manifest_invalid("manifest missing project.godot")
+    return data
+
+
+def source_mismatches(source_root: Path, entries: list[dict], *,
+                      allow_unexpected: bool = False) -> list[str]:
+    """Compare actual session source files against committed manifest entries.
+
+    ``allow_unexpected`` preserves the documented policy that an unmanifested
+    stray file in the session source is ignored during ordinary reloads; failed
+    rollback reconciliation always requires an exact manifest match.
+    """
+    mismatches: list[str] = []
+    try:
+        validate_no_symlink_ancestors(source_root, include_self=True)
+    except OSError as exc:
+        return [f"unsafe source path: {exc}"]
+    if not source_root.is_dir():
+        return ["session source root is missing or not a directory"]
+    expected = {e["path"]: e for e in entries
+                if isinstance(e, dict) and e.get("kind") == "file"}
+    seen: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(source_root, topdown=True,
+                                                 followlinks=False):
+        here = Path(dirpath)
+        if here == source_root:
+            dirnames[:] = [d for d in dirnames if d != ".godot"]
+        for d in list(dirnames):
+            dp = here / d
+            rel = dp.relative_to(source_root).as_posix()
+            try:
+                st = os.lstat(dp)
+            except OSError:
+                mismatches.append(f"unreadable source directory: {rel}")
+                dirnames.remove(d)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                mismatches.append(f"symlink source directory: {rel}")
+                dirnames.remove(d)
+        for name in filenames:
+            p = here / name
+            rel = p.relative_to(source_root).as_posix()
+            if rel == PROBE_FILENAME:
+                continue
+            try:
+                st = os.lstat(p)
+            except OSError:
+                mismatches.append(f"unreadable source file: {rel}")
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or \
+                    st.st_nlink != 1:
+                mismatches.append(f"non-private source file: {rel}")
+                seen.add(rel)
+                continue
+            if rel not in expected:
+                if not allow_unexpected:
+                    mismatches.append(f"unexpected source file: {rel}")
+                seen.add(rel)
+                continue
+            seen.add(rel)
+            try:
+                fd = os.open(str(p), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    with os.fdopen(fd, "rb") as fh:
+                        data = fh.read()
+                except BaseException:
+                    raise
+                expected_sha = expected[rel].get("sha256")
+                if rel == "project.godot":
+                    text = data.decode("utf-8", errors="replace")
+                    if PROBE_AUTOLOAD_LINE not in text:
+                        mismatches.append(
+                            "project.godot missing preview probe autoload")
+                    else:
+                        candidates = set()
+                        lines = text.splitlines()
+                        stripped = "\n".join(
+                            ln for ln in lines
+                            if ln.strip() != PROBE_AUTOLOAD_LINE)
+                        if text.endswith("\n"):
+                            stripped += "\n"
+                        candidates.add(stripped)
+                        if stripped.endswith("\n"):
+                            candidates.add(stripped[:-1])
+                        suffix = ("\n[autoload]\n" +
+                                  PROBE_AUTOLOAD_LINE + "\n")
+                        if text.endswith(suffix):
+                            base = text[:-len(suffix)]
+                            candidates.add(base)
+                            if base.endswith("\n"):
+                                candidates.add(base[:-1])
+                        if not any(sha256_bytes(c.encode("utf-8")) ==
+                                   expected_sha for c in candidates):
+                            mismatches.append(f"content mismatch: {rel}")
+                elif sha256_bytes(data) != expected_sha:
+                    mismatches.append(f"content mismatch: {rel}")
+            except OSError:
+                mismatches.append(f"unreadable source file: {rel}")
+    for rel in sorted(expected):
+        if rel not in seen:
+            mismatches.append(f"missing source file: {rel}")
+    probe_path = source_root / PROBE_FILENAME
+    try:
+        pst = os.lstat(probe_path)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISREG(pst.st_mode):
+            mismatches.append("preview probe is not a private regular file")
+    except OSError:
+        mismatches.append("preview probe missing")
+    return sorted(set(mismatches))
 
 
 def check_manifest_change(old_session: dict, manifest: Manifest) -> bool:

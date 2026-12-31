@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
+import stat as _stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -407,20 +409,100 @@ def write_private_dir(path: Path) -> None:
                 os.close(fd)
 
 
+def validate_no_symlink_ancestors(path: Path, *, include_self: bool = True) -> None:
+    """Fail closed if any existing component (or self) is a symlink.
+
+    Checks every path component from the filesystem root with lstat before any
+    unlink/rmdir/chmod/write.  Missing components are treated as "does not
+    exist" (nothing beneath them can exist without a race).
+    """
+    p = Path(path)
+    if not p.is_absolute():
+        p = Path(os.path.abspath(str(p)))
+    cur = Path(p.anchor or "/")
+    parts = p.parts[1:]
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        is_self = idx == len(parts) - 1
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return
+        if _stat.S_ISLNK(st.st_mode):
+            raise OSError(f"symlink path component refused: {cur}")
+        if is_self:
+            if include_self and not (_stat.S_ISDIR(st.st_mode) or
+                                     _stat.S_ISREG(st.st_mode)):
+                raise OSError(f"unsupported path type: {cur}")
+        elif not _stat.S_ISDIR(st.st_mode):
+            raise OSError(f"path ancestor is not a directory: {cur}")
+
+
 def write_private_file(path: Path, data: bytes, mode: int = 0o600) -> None:
-    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
-    with tmp.open("wb") as fh:
-        fh.write(data)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    path = Path(path)
+    validate_no_symlink_ancestors(path, include_self=False)
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        lst = None
+    if lst is not None and (_stat.S_ISLNK(lst.st_mode) or
+                            not _stat.S_ISREG(lst.st_mode)):
+        raise OSError(f"refusing non-regular target path: {path}")
+    tmp_fd = -1
+    tmp = None
+    try:
+        for _ in range(100):
+            tmp = path.with_name(
+                f".{path.name}.tmp.{secrets.token_hex(12)}")
+            try:
+                tmp_fd = os.open(
+                    str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                    os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+                break
+            except FileExistsError:
+                continue
+        if tmp_fd < 0:
+            raise OSError(f"could not allocate private temp file for {path.name}")
+        os.fchmod(tmp_fd, mode)
+        with os.fdopen(tmp_fd, "wb") as fh:
+            tmp_fd = -1
+            fh.write(data)
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp_fd >= 0:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def write_exclusive_file(path: Path, data: bytes, mode: int = 0o600) -> bool:
     """Create `path` with O_EXCL; never overwrite an existing evidence file."""
+    path = Path(path)
     try:
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, mode)
+        validate_no_symlink_ancestors(path, include_self=False)
+    except OSError:
+        raise
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                     os.O_NOFOLLOW | os.O_CLOEXEC, mode)
     except FileExistsError:
         return False
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     return True

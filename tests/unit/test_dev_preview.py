@@ -4830,7 +4830,53 @@ def test_apply_sync_partial_rollback_and_reload_never_claim_preserved(harness, m
     assert cp.returncode != 0
     assert refused["refusal"]["blocked_by"] == "owner_lost_requires_reconciliation"
     cp = cli(harness, "stop", sid)
-    parse_single(cp)
+    stop_env = parse_single(cp)
+    assert cp.returncode == 0 and stop_env["ok"] is True
+    st_stopped = read_state(harness, sid)
+    assert st_stopped["runtime"]["state"] == "stopped"
+    assert st_stopped["generation"] == 1
+    marker = st_stopped.get("rollback_reconciliation")
+    assert marker, "stop must not clear the durable rollback marker"
+    mat = Path(marker["rollback_material"]) / "rollback_material"
+    assert (mat / "backups.json").is_file()
+    assert list(mat.glob("backup-*.bin"))
+    residents_after_stop = len([r for r in record_lines(harness)
+                                if r["kind"] == "resident"])
+    # Reviewer probe: stop cleared runtime residual, worktree is reverted old,
+    # yet session source is still mixed.  Reload must refuse; no launch.
+    cp = cli(harness, "reload", sid)
+    blocked = parse_single(cp)
+    assert cp.returncode != 0 and blocked["ok"] is False
+    assert blocked["refusal"]["code"] == "source_reconciliation_required"
+    assert blocked["refusal"]["blocked_by"] == "owner_lost_requires_reconciliation"
+    assert blocked["refusal"]["needs_reconciliation"] is True
+    assert blocked["result"].get("rollback_material_preserved") is True
+    assert blocked["result"].get("source_mismatches")
+    assert read_state(harness, sid)["generation"] == 1
+    assert (sd / "source" / "a.txt").read_text() == "new-a"
+    assert (sd / "source" / "b.txt").read_text() == "old-b"
+    assert not pid_alive(old_pid)
+    assert len([r for r in record_lines(harness) if r["kind"] == "resident"]) == \
+        residents_after_stop
+    assert read_state(harness, sid).get("rollback_reconciliation")
+    # Restoring the exact old source from durable rollback material permits a
+    # fresh reload and clears the marker.
+    meta = json.loads((mat / "backups.json").read_text())
+    restored_any = False
+    for entry in meta["backups"]:
+        if entry.get("had_prev") and entry.get("file"):
+            Path(entry["dest"]).write_bytes((mat / entry["file"]).read_bytes())
+            restored_any = True
+    assert restored_any
+    cp = cli(harness, "reload", sid)
+    restored_env = parse_single(cp)
+    assert cp.returncode == 0 and restored_env["ok"] is True
+    assert restored_env["result"]["restarted"] is True
+    assert (sd / "source" / "a.txt").read_text() == "old-a"
+    assert (sd / "source" / "b.txt").read_text() == "old-b"
+    st_ok = read_state(harness, sid)
+    assert "rollback_reconciliation" not in st_ok
+    assert st_ok["runtime"]["state"] == "running"
 
 
 def test_expired_lease_cannot_renew_complete_and_heartbeat_bound(harness, monkeypatch):
@@ -5248,6 +5294,23 @@ def test_png_rejects_invalid_scanline_filters_and_bounds_inflation():
     t0 = time.monotonic()
     assert parse_png_size_bytes(bomb) is None
     assert time.monotonic() - t0 < 2.0
+    # Indexed/bit-depth validation: 16-bit indexed is never legal; color type 3
+    # requires a valid PLTE palette before IDAT.
+    def indexed_png(bit_depth, palette=None, raw=b"\x00\x00"):
+        ihdr = struct.pack(">IIBBBBB", 1, 1, bit_depth, 3, 0, 0, 0)
+        body = chunk(b"IHDR", ihdr)
+        if palette is not None:
+            body += chunk(b"PLTE", palette)
+        body += chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+        return b"\x89PNG\r\n\x1a\n" + body
+    assert parse_png_size_bytes(indexed_png(16)) is None
+    assert parse_png_size_bytes(indexed_png(16, b"\x00\x00\x00")) is None
+    assert parse_png_size_bytes(indexed_png(8)) is None
+    assert parse_png_size_bytes(indexed_png(8, b"\x00\x00")) is None
+    assert parse_png_size_bytes(indexed_png(8, b"\x00\x00\x00")) == (1, 1)
+    assert parse_png_size_bytes(indexed_png(8, b"\x00" * 771)) is None
+    # A palette entry count beyond 2**bit_depth is invalid for indexed PNG.
+    assert parse_png_size_bytes(indexed_png(1, b"\x00" * 9)) is None
 
 
 def test_formal_path_validation_negative_queue_wait_and_heartbeat_bound(harness, monkeypatch):
@@ -5265,6 +5328,21 @@ def test_formal_path_validation_negative_queue_wait_and_heartbeat_bound(harness,
         assert env["refusal"]["code"] == "config_invalid"
         assert env["refusal"]["blocked_by"] == "not_authorized"
         assert not fresh.exists()
+    # Default-derived lock from '/' formal ledger with NO explicit lock env must
+    # still produce a bounded JSON refusal (never ValueError/empty stdout).
+    fresh = harness["root"] / "formal-path-default-lock"
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(fresh),
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": "/",
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": None,
+        "GODOT_DEPLOYMENT_LOCK": None})
+    assert cp.stdout and cp.stdout.endswith("\n")
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["ok"] is False
+    assert env["refusal"]["code"] == "config_invalid"
+    assert env["refusal"]["blocked_by"] == "not_authorized"
+    assert "ValueError" not in cp.stderr
+    assert not fresh.exists()
     # Negative queue wait normalizes to 0 (no queue), not configuration refusal.
     repo = make_repo(harness["authorized"], "neg-wait", {"label.txt": "nw"})
     sid, _ = start_session(harness, repo)
@@ -5311,3 +5389,679 @@ def test_formal_path_validation_negative_queue_wait_and_heartbeat_bound(harness,
     env = parse_single(cp)
     assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
     assert not fresh.exists()
+
+
+def test_symlink_ancestor_cleanup_and_predictable_temp_links_never_follow(
+        harness, monkeypatch, tmp_path):
+    from aitelier.dev_preview import envelope as envmod
+    from aitelier.dev_preview import runtime as rt
+    from aitelier.dev_preview import source as src
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    sdir = tmp_path / "sess"
+    sdir.mkdir()
+    foreign = tmp_path / "foreign-tree"
+    (foreign / "sub").mkdir(parents=True)
+    (foreign / "keep.txt").write_text("FOREIGN-KEEP")
+    (foreign / "sub" / "nested.txt").write_text("FOREIGN-NESTED")
+    before = tree_snapshot(foreign)
+    os.symlink(str(foreign), str(sdir / "evidence"))
+
+    calls: list[tuple[str, str]] = []
+    real_chmod, real_unlink, real_rmdir = os.chmod, os.unlink, os.rmdir
+    def _record(kind, orig):
+        def wrapped(path, *a, **kw):
+            calls.append((kind, str(path)))
+            return orig(path, *a, **kw)
+        return wrapped
+    monkeypatch.setattr(rt.os, "chmod", _record("chmod", real_chmod))
+    monkeypatch.setattr(rt.os, "unlink", _record("unlink", real_unlink))
+    monkeypatch.setattr(rt.os, "rmdir", _record("rmdir", real_rmdir))
+
+    with pytest.raises(PreviewError) as ei:
+        rt.run_web_export(cfg, sdir, tmp_path / "proj", tmp_path / "stage")
+    assert ei.value.code == "path_boundary_refused"
+    assert ei.value.blocked_by == "source_boundary"
+    assert not [c for c in calls if c[1].startswith(str(foreign))]
+    assert tree_snapshot(foreign) == before
+    assert os.path.islink(sdir / "evidence")
+
+    calls.clear()
+    with pytest.raises(PreviewError) as ei2:
+        rt._unseal_and_remove(sdir / "evidence" / "web")
+    assert ei2.value.code == "path_boundary_refused"
+    assert not [c for c in calls if c[1].startswith(str(foreign))]
+    assert tree_snapshot(foreign) == before
+    # Restore recording wrappers before exercising temp-file helpers.
+    monkeypatch.setattr(rt.os, "chmod", real_chmod)
+    monkeypatch.setattr(rt.os, "unlink", real_unlink)
+    monkeypatch.setattr(rt.os, "rmdir", real_rmdir)
+
+    # Predictable legacy temp filename symlinks are never followed.
+    ext = tmp_path / "external-env-target.txt"
+    ext.write_text("EXTERNAL-ENV")
+    ext.chmod(0o644)
+    ext_mode = stat.S_IMODE(ext.stat().st_mode)
+    target = tmp_path / "private-env.dat"
+    old_pred = target.with_name(target.name + f".tmp.{os.getpid()}")
+    os.symlink(str(ext), str(old_pred))
+    envmod.write_private_file(target, b"PRIVATE-ENV")
+    assert target.read_bytes() == b"PRIVATE-ENV"
+    assert ext.read_text() == "EXTERNAL-ENV"
+    assert stat.S_IMODE(ext.stat().st_mode) == ext_mode
+
+    ext2 = tmp_path / "external-src-target.txt"
+    ext2.write_text("EXTERNAL-SRC")
+    ext2.chmod(0o644)
+    ext2_mode = stat.S_IMODE(ext2.stat().st_mode)
+    target2 = tmp_path / "sync.dat"
+    old_pred2 = target2.with_name(target2.name + f".tmp.{os.getpid()}")
+    os.symlink(str(ext2), str(old_pred2))
+    src._apply_write(target2, b"PRIVATE-SRC", 0o600)
+    assert target2.read_bytes() == b"PRIVATE-SRC"
+    assert ext2.read_text() == "EXTERNAL-SRC"
+    assert stat.S_IMODE(ext2.stat().st_mode) == ext2_mode
+
+    # Even a pre-existing symlink at the exact (fixed) random temp name is
+    # refused via O_EXCL|O_NOFOLLOW rather than written through.
+    real_token = envmod.secrets.token_hex
+    monkeypatch.setattr(envmod.secrets, "token_hex", lambda n: "a" * (2 * n))
+    ext3 = tmp_path / "external-collide.txt"
+    ext3.write_text("EXTERNAL-COLLIDE")
+    collide_target = tmp_path / "collide.dat"
+    collide_tmp = collide_target.with_name(
+        f".{collide_target.name}.tmp." + "a" * 24)
+    os.symlink(str(ext3), str(collide_tmp))
+    with pytest.raises(OSError):
+        envmod.write_private_file(collide_target, b"NOPE")
+    assert not collide_target.exists()
+    assert ext3.read_text() == "EXTERNAL-COLLIDE"
+
+    tmpd = tmp_path / "web-tmp"
+    tmpd.mkdir()
+    monkeypatch.setattr(rt.secrets, "token_hex", lambda n: "b" * (2 * n))
+    ext4 = tmp_path / "external-web.txt"
+    ext4.write_text("EXTERNAL-WEB")
+    web_tmp = tmpd / ("web-export-out-" + "b" * 32)
+    os.symlink(str(ext4), str(web_tmp))
+    with pytest.raises(OSError):
+        rt._open_exclusive_temp(tmpd, "web-export-out")
+    assert ext4.read_text() == "EXTERNAL-WEB"
+    monkeypatch.setattr(envmod.secrets, "token_hex", real_token)
+    path, handle = rt._open_exclusive_temp(tmpd, "web-export-out")
+    try:
+        handle.write(b"ok")
+        handle.flush()
+    finally:
+        handle.close()
+    assert path.parent == tmpd and path.name.startswith("web-export-out-")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    path.unlink()
+
+
+def test_formal_park_stops_live_failed_session_and_watcher_does_not_skip_it(
+        harness, monkeypatch):
+    from aitelier.dev_preview import session as sess
+    cfg = _inproc_cfg(monkeypatch, harness)
+    formal = {"formal_demand": True, "blocked_by": "formal_render_owner",
+              "owner_kind": "active", "owner_id": "formal-owner-1",
+              "detail": "active formal render owner"}
+    repo = make_repo(harness["authorized"], "park-failed", {"label.txt": "pf"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    st = read_state(harness, sid)
+    pids = [p["pid"] for p in st["runtime"]["processes"]]
+    assert pids and all(pid_alive(p) for p in pids)
+    # Simulate a failed rollback state that retained the still-live runtime.
+    st["runtime"]["state"] = "failed"
+    st["runtime"]["reason"] = "reload_rollback_failed"
+    (sd / "state.json").write_text(json.dumps(st))
+    stop_calls = []
+    real_stop = sess.stop_runtime
+    def spy_stop(*a, **kw):
+        stop_calls.append(a[0] if a else kw.get("runtime"))
+        return real_stop(*a, **kw)
+    monkeypatch.setattr(sess, "stop_runtime", spy_stop)
+    ledger = sess.SlotLedger(cfg)
+    session = read_state(harness, sid)
+    sess.park_session(cfg, ledger, session, sd, formal)
+    assert stop_calls, "formal parking must stop live processes of a failed session"
+    assert all(not pid_alive(p) for p in pids)
+    st_after = read_state(harness, sid)
+    assert st_after["runtime"]["state"] == "failed"
+    assert st_after["runtime"]["processes"] == []
+    assert st_after["runtime"]["residual_processes"] == []
+    assert not st_after["runtime"].get("residual_unconfirmed")
+    # Empty failed session is not rewritten and causes no stop call.
+    bytes_before = (sd / "state.json").read_bytes()
+    calls_before = len(stop_calls)
+    res2 = sess.park_session(cfg, ledger,
+                             json.loads(bytes_before.decode()),
+                             sd, formal)
+    assert len(stop_calls) == calls_before
+    assert res2.get("state_unchanged") is True
+    assert (sd / "state.json").read_bytes() == bytes_before
+
+    # Watcher must also stop a failed session's moved processes on formal demand.
+    repo2 = make_repo(harness["authorized"], "watch-failed", {"label.txt": "wf"})
+    sid2, _ = start_session(harness, repo2)
+    sd2 = session_dir(harness, sid2)
+    st2 = read_state(harness, sid2)
+    old_pids = [p["pid"] for p in st2["runtime"]["processes"]]
+    assert old_pids and all(pid_alive(p) for p in old_pids)
+    st2["runtime"]["state"] = "failed"
+    st2["runtime"]["reason"] = "reload_rollback_failed"
+    (sd2 / "state.json").write_text(json.dumps(st2))
+    formal_insert(harness["owners_db"], "active", owner_id="formal-watch-1")
+    try:
+        wait_until(lambda: all(not pid_alive(p) for p in old_pids), timeout=6.0)
+        def _settled():
+            s = read_state(harness, sid2)
+            rt = s.get("runtime") or {}
+            return (rt.get("state") == "failed" and
+                    not rt.get("processes") and
+                    not rt.get("residual_processes") and
+                    not rt.get("residual_records"))
+        wait_until(_settled, timeout=6.0)
+        st2_after = read_state(harness, sid2)
+        assert st2_after["runtime"]["state"] == "failed"
+        assert st2_after["runtime"]["processes"] == []
+        assert st2_after["runtime"]["residual_processes"] == []
+        assert not st2_after["runtime"].get("residual_unconfirmed")
+    finally:
+        formal_clear(harness["owners_db"])
+
+
+def test_lease_time_sampled_inside_fence_and_bulk_expiry_settlement(harness, monkeypatch):
+    from dataclasses import replace
+    from aitelier.dev_preview import slots as slots_mod
+    from aitelier.dev_preview.slots import SlotLedger
+
+    base = _inproc_cfg(monkeypatch, harness)
+    clock = {"t": 100.0}
+    monkeypatch.setattr(slots_mod.time, "time", lambda: clock["t"])
+
+    def new_ledger(name):
+        cfg = replace(base, state_root=harness["root"] / name, lease_sec=10.0,
+                      heartbeat_sec=2.0, slots=1, queue_wait_sec=1.0,
+                      slot_poll_sec=0.02)
+        return cfg, SlotLedger(cfg)
+
+    def rows_of(cfg):
+        conn = sqlite3.connect(cfg.ledger_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in conn.execute("SELECT * FROM slots")]
+        finally:
+            conn.close()
+
+    def acquire(ledger, sid):
+        return ledger.acquire(session_id=sid, generation=1, action="look",
+                              timeout=5, cancel_check=lambda: False,
+                              formal_check=lambda: {"formal_demand": False})
+
+    def advancing(ledger, target):
+        orig = ledger._fence
+        class _Adv:
+            def __enter__(self):
+                clock["t"] = target
+                self.cm = orig()
+                return self.cm.__enter__()
+            def __exit__(self, *exc):
+                return self.cm.__exit__(*exc)
+        return lambda: _Adv()
+
+    # acquire samples now inside the fence too.
+    cfg0, led0 = new_ledger("lease-acq-inside")
+    clock["t"] = 100.0
+    orig_fence0 = led0._fence
+    class _AdvAcq:
+        def __enter__(self):
+            clock["t"] = 105.0
+            self.cm = orig_fence0()
+            return self.cm.__enter__()
+        def __exit__(self, *exc):
+            return self.cm.__exit__(*exc)
+    monkeypatch.setattr(led0, "_fence", lambda: _AdvAcq())
+    lease0 = acquire(led0, "dp_" + "1" * 16)
+    assert lease0["lease_expires_at"] == 115.0
+    row0 = rows_of(cfg0)[0]
+    assert row0["started_at"] == 105.0 and row0["heartbeat_at"] == 105.0
+
+    # heartbeat sampled at 109 before waiting for the fence must not renew at 111.
+    cfg1, led1 = new_ledger("lease-hb-fence")
+    clock["t"] = 100.0
+    lease1 = acquire(led1, "dp_" + "2" * 16)
+    clock["t"] = 109.0
+    monkeypatch.setattr(led1, "_fence", advancing(led1, 111.0))
+    assert led1.heartbeat(lease1) is False
+    row1 = rows_of(cfg1)[0]
+    assert row1["status"] == "owner_lost"
+    assert row1["reason"] in ("lease_expired_owner_live",
+                              "lease_expired_owner_unknown")
+    assert row1["lease_expires_at"] != 121.0
+
+    # release sampled before fence cannot mark completed after expiry at 111.
+    cfg2, led2 = new_ledger("lease-release-fence")
+    clock["t"] = 100.0
+    lease2 = acquire(led2, "dp_" + "3" * 16)
+    clock["t"] = 109.0
+    monkeypatch.setattr(led2, "_fence", advancing(led2, 111.0))
+    led2.release(lease2, "completed")
+    row2 = rows_of(cfg2)[0]
+    assert row2["status"] == "owner_lost"
+    assert row2["reason"] in ("lease_expired_owner_live",
+                              "lease_expired_owner_unknown")
+    assert row2["reason"] != "completed"
+
+    # lease_owned also samples time inside the fence.
+    cfg3, led3 = new_ledger("lease-owned-fence")
+    clock["t"] = 100.0
+    lease3 = acquire(led3, "dp_" + "4" * 16)
+    clock["t"] = 109.0
+    monkeypatch.setattr(led3, "_fence", advancing(led3, 111.0))
+    assert led3.lease_owned(lease3) is False
+    row3 = rows_of(cfg3)[0]
+    assert row3["status"] == "owner_lost"
+
+    # Bulk session release must never turn an expired active row into released.
+    cfg4, led4 = new_ledger("lease-bulk-expired")
+    clock["t"] = 100.0
+    lease4 = acquire(led4, "dp_" + "5" * 16)
+    clock["t"] = 120.0
+    assert led4.release_session_slots(lease4["session_id"], "stop") == 0
+    row4 = rows_of(cfg4)[0]
+    assert row4["status"] == "owner_lost"
+    assert row4["reason"] in ("lease_expired_owner_live",
+                              "lease_expired_owner_unknown")
+
+
+def test_observation_heartbeat_shutdown_time_advance_fails_success(harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview import slots as slots_mod
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "hb-shutdown", {"label.txt": "hbs"})
+    sid, _ = start_session(harness, repo)
+    shots_before = len(evidence_shots(harness, sid))
+    pid = read_state(harness, sid)["runtime"]["pid"]
+    clock = {"t": time.time()}
+    monkeypatch.setattr(slots_mod.time, "time", lambda: clock["t"])
+    orig_stop = sess.HeartbeatThread.stop
+    def stop_then_advance(self):
+        orig_stop(self)
+        clock["t"] += float(cfg.lease_sec) + 100.0
+    monkeypatch.setattr(sess.HeartbeatThread, "stop", stop_then_advance)
+    ctx = sess.CommandContext(cfg, "look")
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_look(ctx, SimpleNamespace(session_id=sid, timeout=None))
+    assert ei.value.code == "slot_lost"
+    assert ei.value.blocked_by == "preview_render_slot"
+    assert len(evidence_shots(harness, sid)) == shots_before
+    rows = read_slots(harness)
+    assert rows and all(r["status"] != "active" for r in rows)
+    assert any(r["status"] == "owner_lost" for r in rows)
+    assert not any(r["status"] == "released" and r["reason"] == "completed"
+                   for r in rows)
+    assert pid_alive(pid)
+
+
+def test_queued_cancel_during_fence_and_make_request_pre_publish(harness, monkeypatch,
+                                                                tmp_path):
+    import threading
+    from dataclasses import replace
+    from aitelier.dev_preview import runtime as rt
+    from aitelier.dev_preview.config import PreviewError
+    from aitelier.dev_preview.runtime import RequestCancelled
+    from aitelier.dev_preview.slots import SlotLedger
+
+    base = _inproc_cfg(monkeypatch, harness)
+    cfg = replace(base, state_root=harness["root"] / "queue-cancel-fence",
+                  lease_sec=60.0, heartbeat_sec=2.0, slots=1,
+                  queue_wait_sec=5.0, queue_max=4, slot_poll_sec=0.02)
+    led = SlotLedger(cfg)
+    holder = led.acquire(session_id="dp_" + "1" * 16, generation=1,
+                         action="look", timeout=5,
+                         cancel_check=lambda: False,
+                         formal_check=lambda: {"formal_demand": False})
+    waiter = SlotLedger(cfg)
+    orig_fence = waiter._fence
+    entered = threading.Event()
+    proceed = threading.Event()
+    count = {"n": 0}
+    def fence_factory():
+        count["n"] += 1
+        if count["n"] == 1:
+            return orig_fence()
+        class _Block:
+            def __enter__(self):
+                entered.set()
+                assert proceed.wait(5.0)
+                self.cm = orig_fence()
+                return self.cm.__enter__()
+            def __exit__(self, *exc):
+                return self.cm.__exit__(*exc)
+        return _Block()
+    monkeypatch.setattr(waiter, "_fence", fence_factory)
+    cancel = threading.Event()
+    result = {}
+    def run_waiter():
+        try:
+            result["lease"] = waiter.acquire(
+                session_id="dp_" + "2" * 16, generation=1, action="look",
+                timeout=5, cancel_check=cancel.is_set,
+                formal_check=lambda: {"formal_demand": False})
+        except BaseException as exc:
+            result["exc"] = exc
+    thread = threading.Thread(target=run_waiter, daemon=True)
+    thread.start()
+    assert entered.wait(5.0)
+    conn = sqlite3.connect(cfg.ledger_path)
+    conn.row_factory = sqlite3.Row
+    queued = [dict(r) for r in conn.execute("SELECT * FROM queue")]
+    conn.close()
+    assert len(queued) == 1, "waiter must be queued before the blocked fence"
+    led.release(holder, "released")
+    cancel.set()
+    proceed.set()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert isinstance(result.get("exc"), PreviewError)
+    assert result["exc"].code == "cancelled"
+    assert "lease" not in result
+    conn = sqlite3.connect(cfg.ledger_path)
+    conn.row_factory = sqlite3.Row
+    slots_now = [dict(r) for r in conn.execute("SELECT * FROM slots")]
+    queue_now = [dict(r) for r in conn.execute("SELECT * FROM queue")]
+    conn.close()
+    assert not [r for r in slots_now if r["status"] == "active"]
+    assert not any(r.get("session_id") == "dp_" + "2" * 16 for r in slots_now)
+    assert queue_now == []
+    assert any(r["slot_id"] == 1 and r["status"] == "released" and
+               r["reason"] == "released" for r in slots_now)
+
+    # Immediate-admission path also checks cancellation after fence acquisition.
+    cfg2 = replace(cfg, state_root=harness["root"] / "queue-cancel-immediate")
+    led2 = SlotLedger(cfg2)
+    orig2 = led2._fence
+    entered2, proceed2 = threading.Event(), threading.Event()
+    class _Block2:
+        def __enter__(self):
+            entered2.set()
+            assert proceed2.wait(5.0)
+            self.cm = orig2()
+            return self.cm.__enter__()
+        def __exit__(self, *exc):
+            return self.cm.__exit__(*exc)
+    monkeypatch.setattr(led2, "_fence", lambda: _Block2())
+    cancel2 = threading.Event()
+    result2 = {}
+    def run_immediate():
+        try:
+            result2["lease"] = led2.acquire(
+                session_id="dp_" + "3" * 16, generation=1, action="look",
+                timeout=5, cancel_check=cancel2.is_set,
+                formal_check=lambda: {"formal_demand": False})
+        except BaseException as exc:
+            result2["exc"] = exc
+    t2 = threading.Thread(target=run_immediate, daemon=True)
+    t2.start()
+    assert entered2.wait(5.0)
+    cancel2.set()
+    proceed2.set()
+    t2.join(timeout=5.0)
+    assert not t2.is_alive()
+    assert isinstance(result2.get("exc"), PreviewError)
+    assert result2["exc"].code == "cancelled" and "lease" not in result2
+    conn = sqlite3.connect(cfg2.ledger_path)
+    conn.row_factory = sqlite3.Row
+    rows2 = [dict(r) for r in conn.execute("SELECT * FROM slots")]
+    conn.close()
+    assert not rows2
+
+    # make_request never publishes a request file after cancellation.
+    class _Flag:
+        def __init__(self):
+            self.v = False
+        def is_set(self):
+            return self.v
+    req_sdir = tmp_path / "req-session"
+    req_sdir.mkdir()
+    runtime = {"pid": 123, "processes": []}
+    flag = _Flag(); flag.v = True
+    with pytest.raises(RequestCancelled):
+        rt.make_request(base, req_sdir, "dp_" + "4" * 16, runtime, 1,
+                        [{"type": "look"}], flag,
+                        lambda: {"formal_demand": False})
+    control = req_sdir / "tmp" / "control"
+    assert not control.exists()
+
+    flag2 = _Flag()
+    real_wpd = rt.write_private_dir
+    def wpd_then_cancel(path):
+        out = real_wpd(path)
+        if Path(path) == control:
+            flag2.v = True
+        return out
+    monkeypatch.setattr(rt, "write_private_dir", wpd_then_cancel)
+    with pytest.raises(RequestCancelled):
+        rt.make_request(base, req_sdir, "dp_" + "4" * 16, runtime, 1,
+                        [{"type": "look"}], flag2,
+                        lambda: {"formal_demand": False})
+    assert control.is_dir()
+    assert not list(control.glob("*.request.json"))
+    assert not list(control.glob("*.reply.json"))
+
+
+def test_final_observation_log_collection_death_and_cancel(harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview import slots as slots_mod
+    from aitelier.dev_preview.config import PreviewError
+    from aitelier.dev_preview.__main__ import _error_envelope
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    real_logs = sess._log_entries
+
+    # 1) Runtime dies during log collection (after capture).
+    repo = make_repo(harness["authorized"], "log-dead", {"label.txt": "ld"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    shots_before = len(evidence_shots(harness, sid))
+    st0 = read_state(harness, sid)
+    godot = next(p for p in st0["runtime"]["processes"] if p["role"] == "godot")
+    def logs_then_die(sdir_, cfg_, *a, **kw):
+        try:
+            os.kill(godot["pid"], signal.SIGKILL)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 2.0
+        while pid_alive(godot["pid"]) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return real_logs(sdir_, cfg_, *a, **kw)
+    monkeypatch.setattr(sess, "_log_entries", logs_then_die)
+    ctx = sess.CommandContext(cfg, "look")
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_look(ctx, SimpleNamespace(session_id=sid, timeout=None))
+    monkeypatch.setattr(sess, "_log_entries", real_logs)
+    assert ei.value.code == "runtime_absent"
+    assert len(evidence_shots(harness, sid)) == shots_before
+    st_after = read_state(harness, sid)
+    assert st_after["runtime"]["state"] in ("stopped", "failed")
+    assert not pid_alive(godot["pid"])
+    env = _error_envelope(cfg, "look", ctx.operation_id, ei.value,
+                          session=st_after)
+    assert env["ok"] is False and env["runtime"]["verified"] is False
+    rows = read_slots(harness)
+    assert all(r["status"] != "active" for r in rows)
+    assert not any(r["status"] == "released" and r["reason"] == "completed"
+                   for r in rows)
+    assert any("not rendered" in (r.get("reason") or "") for r in rows)
+
+    # 2) Cancellation arrives during log collection: stop own runtime, release
+    # cancelled/not rendered, never completed, remove evidence.
+    repo2 = make_repo(harness["authorized"], "log-cancel", {"label.txt": "lc"})
+    sid2, _ = start_session(harness, repo2)
+    shots2_before = len(evidence_shots(harness, sid2))
+    st2_before = read_state(harness, sid2)
+    pids2 = [p["pid"] for p in st2_before["runtime"]["processes"]]
+    assert pids2 and all(pid_alive(p) for p in pids2)
+    token = slots_mod.CancelToken()
+    stop_calls = []
+    real_stop = sess.stop_runtime
+    def spy_stop(*a, **kw):
+        stop_calls.append(a[0] if a else kw.get("runtime"))
+        return real_stop(*a, **kw)
+    def logs_then_cancel(sdir_, cfg_, *a, **kw):
+        token._event.set()
+        return real_logs(sdir_, cfg_, *a, **kw)
+    monkeypatch.setattr(sess, "stop_runtime", spy_stop)
+    monkeypatch.setattr(sess, "_log_entries", logs_then_cancel)
+    ctx2 = sess.CommandContext(cfg, "look")
+    ctx2.cancel = token
+    with pytest.raises(PreviewError) as ei2:
+        sess.cmd_look(ctx2, SimpleNamespace(session_id=sid2, timeout=None))
+    monkeypatch.setattr(sess, "stop_runtime", real_stop)
+    monkeypatch.setattr(sess, "_log_entries", real_logs)
+    assert ei2.value.code == "cancelled" and ei2.value.exit_code == 130
+    assert stop_calls, "cancellation during logs must stop own runtime"
+    assert len(evidence_shots(harness, sid2)) == shots2_before
+    assert all(not pid_alive(p) for p in pids2)
+    assert read_state(harness, sid2)["runtime"]["state"] == "stopped"
+    rows2 = read_slots(harness)
+    assert all(r["status"] != "active" for r in rows2)
+    assert any(r["status"] == "released" and
+               r["reason"] == "cancelled/not rendered" for r in rows2)
+    assert not any(r["status"] == "released" and r["reason"] == "completed"
+                   for r in rows2)
+
+
+def test_second_capture_failure_removes_first_evidence_file(harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "two-captures", {"label.txt": "tc"})
+    sid, _ = start_session(harness, repo)
+    shots_before = len(evidence_shots(harness, sid))
+    pid = read_state(harness, sid)["runtime"]["pid"]
+    real_parse = sess.parse_png_size_bytes
+    calls = {"n": 0}
+    def fail_second(data):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            return None
+        return real_parse(data)
+    monkeypatch.setattr(sess, "parse_png_size_bytes", fail_second)
+    ctx = sess.CommandContext(cfg, "play")
+    args = SimpleNamespace(
+        session_id=sid,
+        actions=json.dumps([{"type": "look"}, {"type": "look"}]),
+        timeout=None)
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_play(ctx, args)
+    assert ei.value.code == "capture_failed"
+    assert calls["n"] == 2
+    assert len(evidence_shots(harness, sid)) == shots_before
+    assert pid_alive(pid)
+    assert all(r["status"] != "active" for r in read_slots(harness))
+
+
+def test_unreadable_process_group_scan_fails_closed_preserves_residuals(
+        harness, monkeypatch, tmp_path):
+    from aitelier.dev_preview import runtime as rt
+    cfg = _inproc_cfg(monkeypatch, harness)
+    sdir = tmp_path / "scan-session"
+    sdir.mkdir()
+    sid = "dp_" + "7" * 16
+    pgid = 424242
+    if pgid == os.getpgrp():
+        pgid += 1
+    rec = {"role": "process_group", "pid": pgid, "pgid": pgid,
+           "boot_id": boot_id(), "process_start_ticks": None,
+           "status": "unknown", "reason": "group descendants remain"}
+    runtime = {
+        "state": "failed", "mode": "windowed", "display": None,
+        "processes": [dict(rec)],
+        "residual_processes": [{"pid": pgid, "role": "process_group",
+                                "status": "unknown"}],
+        "residual_records": [dict(rec)],
+        "residual_unconfirmed": True,
+    }
+    real_scandir = rt.os.scandir
+    def deny_proc(path="."):
+        if str(path) == "/proc":
+            raise PermissionError("mocked unreadable /proc")
+        return real_scandir(path)
+    monkeypatch.setattr(rt.os, "scandir", deny_proc)
+    res = rt.stop_runtime(cfg, runtime, "formal_demand_parked",
+                          session_dir=sdir, session_id=sid, display=None)
+    assert res["stopped"] is False
+    assert res["residual_processes"] and res["residual_records"]
+    assert any(g.get("unreadable") is True and g.get("members") is None
+               for g in res["residual_groups"])
+    assert any(r.get("reason") == "process group scan unreadable"
+               for r in res["residual_records"])
+    assert any(r.get("reason") == "process group scan unreadable"
+               for r in res["residual_processes"])
+    # Residual-records fallback (no live process record) also fails closed.
+    runtime2 = {
+        "state": "failed", "processes": [],
+        "residual_processes": [{"pid": pgid, "role": "process_group",
+                                "status": "unknown"}],
+        "residual_records": [dict(rec)],
+        "residual_unconfirmed": True,
+    }
+    res2 = rt.stop_runtime(cfg, runtime2, "stop",
+                           session_dir=sdir, session_id=sid)
+    assert res2["stopped"] is False
+    assert res2["residual_processes"] and res2["residual_records"]
+    assert any(r.get("reason") == "process group scan unreadable"
+               for r in res2["residual_processes"])
+
+
+def test_missing_or_corrupt_manifest_refused_and_deleted_assets_removed(harness):
+    from aitelier.dev_preview.envelope import write_private_file
+    repo = make_repo(harness["authorized"], "manifest-corrupt",
+                     {"label.txt": "m1", "drop.txt": "stale"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    manifest_orig = (sd / "manifest.json").read_bytes()
+    old_pid = read_state(harness, sid)["runtime"]["pid"]
+    assert pid_alive(old_pid)
+    assert (sd / "source" / "drop.txt").read_text() == "stale"
+    (repo / "drop.txt").unlink()
+    (repo / "label.txt").write_text("m2")
+    for corrupt in (b"{bad", b"[]", b"{}", None):
+        if corrupt is None:
+            os.unlink(sd / "manifest.json")
+        else:
+            write_private_file(sd / "manifest.json", corrupt)
+        cp = cli(harness, "reload", sid)
+        env = parse_single(cp)
+        assert cp.returncode != 0 and env["ok"] is False
+        assert env["refusal"]["code"] == "manifest_invalid"
+        assert env["refusal"]["blocked_by"] == "owner_lost_requires_reconciliation"
+        assert env["refusal"]["needs_reconciliation"] is True
+        assert read_state(harness, sid)["generation"] == 1
+        assert pid_alive(old_pid)
+        assert (sd / "source" / "drop.txt").read_text() == "stale"
+        assert (sd / "source" / "label.txt").read_text() == "m1"
+        if corrupt is None:
+            assert not (sd / "manifest.json").exists()
+        else:
+            assert (sd / "manifest.json").read_bytes() == corrupt
+    # With the committed manifest restored, the deleted asset must be gone from
+    # the new generation's session source.
+    write_private_file(sd / "manifest.json", manifest_orig)
+    cp = cli(harness, "reload", sid)
+    env = parse_single(cp)
+    assert cp.returncode == 0 and env["ok"] is True
+    assert env["source"]["generation"] == 2
+    assert "drop.txt" in env["result"]["deleted"]
+    assert not (sd / "source" / "drop.txt").exists()
+    assert (sd / "source" / "label.txt").read_text() == "m2"

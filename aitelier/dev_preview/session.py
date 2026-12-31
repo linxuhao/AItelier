@@ -37,7 +37,8 @@ from .slots import (FormalPark, HeartbeatThread, SlotLedger, boot_id,
                     check_formal_demand, proc_identity)
 from .source import (Manifest, apply_sync, authorize_worktree, build_manifest,
                      check_manifest_change, load_manifest_entries,
-                     restore_snapshot, save_manifest_entries, stage_manifest)
+                     restore_snapshot, save_manifest_entries, source_mismatches,
+                     stage_manifest)
 
 SID_RE = re.compile(r"^dp_[0-9a-f]{16}$")
 _LOCK_LOCAL = threading.local()
@@ -181,13 +182,74 @@ def _bound_stale_error(detail: str, generation: int | None = None) -> PreviewErr
 
 
 def _remove_shots(shots: list[dict]) -> None:
+    from .envelope import validate_no_symlink_ancestors
     for shot in shots or []:
         try:
             path = shot.get("path") if isinstance(shot, dict) else None
             if isinstance(path, str) and path:
+                validate_no_symlink_ancestors(path, include_self=False)
                 os.unlink(path)
-        except OSError:
+        except (OSError, PreviewError):
             pass
+
+
+def _source_reconciliation_error(session: dict, mismatches: list[str],
+                                 action: str) -> PreviewError:
+    marker = session.get("rollback_reconciliation") or {}
+    return PreviewError(
+        "source_reconciliation_required",
+        f"session source does not match committed manifest; {action} refused",
+        blocked_by="owner_lost_requires_reconciliation", status="refused",
+        error="preview source requires reconciliation", owner_kind="owner_lost",
+        needs_reconciliation=True,
+        extra={
+            "generation": session.get("generation"),
+            "source_mismatches": mismatches[:8],
+            "previous_generation_preserved": False,
+            "rollback_material_preserved": bool(marker),
+            "rollback_material": marker.get("rollback_material"),
+            "rollback_errors": (marker.get("rollback_errors") or [])[:8],
+        })
+
+
+def _verify_committed_source(session: dict, sdir: Path, action: str) -> list[dict]:
+    """Committed manifest must exist and source must match it byte-for-byte."""
+    entries = load_manifest_entries(sdir)
+    strict = bool(session.get("rollback_reconciliation"))
+    mismatches = source_mismatches(sdir / "source", entries,
+                                   allow_unexpected=not strict)
+    if mismatches:
+        raise _source_reconciliation_error(session, mismatches, action)
+    return entries
+
+
+def _persist_rollback_material(stage: Path, backups: list,
+                               old_manifest) -> list[str]:
+    """Persist durable rollback bytes/metadata inside the retained stage."""
+    errs: list[str] = []
+    try:
+        from .envelope import validate_no_symlink_ancestors
+        validate_no_symlink_ancestors(stage, include_self=True)
+        mat_dir = stage / "rollback_material"
+        write_private_dir(mat_dir)
+        meta = {"created_utc": utc_iso(None), "backups": []}
+        for idx, item in enumerate(backups or []):
+            dest, prev_bytes, prev_mode = item
+            entry = {"dest": str(dest), "had_prev": prev_bytes is not None,
+                     "mode": prev_mode}
+            if prev_bytes is not None:
+                rel_name = f"backup-{idx:04d}.bin"
+                write_private_file(mat_dir / rel_name, prev_bytes, 0o600)
+                entry["file"] = rel_name
+            meta["backups"].append(entry)
+        if old_manifest is not None:
+            write_private_file(mat_dir / "manifest.previous.json",
+                               old_manifest[0], 0o600)
+            meta["manifest_previous_sha256"] = sha256_bytes(old_manifest[0])
+        write_private_file(mat_dir / "backups.json", json_bytes(meta), 0o600)
+    except (OSError, PreviewError) as exc:
+        errs.append(f"rollback material persistence failed: {type(exc).__name__}")
+    return errs
 
 
 def _formal_error(formal: dict, waited_sec: float = 0.0,
@@ -343,11 +405,13 @@ def park_session(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
         rt = session.get("runtime") or {}
         state = rt.get("state")
         sid = session["session_id"]
-        # A stopped/failed or already-parked-empty session must not be converted
-        # to parked or rewritten; formal demand is a refusal with no revival.
-        if state in ("stopped", "failed") or (
-                state == "parked" and not rt.get("processes") and
-                not has_residual_records(rt)):
+        has_moved = bool(rt.get("processes")) or bool(rt.get("pid")) or \
+            has_residual_records(rt)
+        # Stopped or empty failed/parked sessions are not converted or
+        # rewritten; a failed session that still records live/residual
+        # processes must have those owned processes stopped under formal demand.
+        if state == "stopped" or (
+                state in ("failed", "parked") and not has_moved):
             ledger.release_session_slots(sid, "formal_demand_parked")
             ledger.clear_session_queue(sid)
             return {"stopped": not has_residual_records(rt),
@@ -361,12 +425,14 @@ def park_session(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
         ledger.release_session_slots(sid, "formal_demand_parked")
         ledger.clear_session_queue(sid)
         park_reason = formal.get("blocked_by") or "formal_demand"
-        new_rt = apply_stop_result(rt, stop_res, park_reason, "parked")
+        desired = "parked" if state in ("running", "parked") else "failed"
+        new_rt = apply_stop_result(rt, stop_res, park_reason, desired)
         new_rt["mode"] = rt.get("mode") or session.get("runtime_mode") or "windowed"
         if not stop_res.get("stopped"):
-            new_rt["parked_reason"] = park_reason
-            new_rt["parked_owner_kind"] = formal.get("owner_kind")
-            new_rt["parked_owner_id"] = formal.get("owner_id")
+            if desired == "parked":
+                new_rt["parked_reason"] = park_reason
+                new_rt["parked_owner_kind"] = formal.get("owner_kind")
+                new_rt["parked_owner_id"] = formal.get("owner_id")
         session["runtime"] = new_rt
         _bump_lifecycle(session)
         save_state(sdir, session)
@@ -995,12 +1061,23 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
         else:
             session["runtime"] = old_state.get("runtime") or {}
         if errors:
+            errors.extend(_persist_rollback_material(stage, backups, old_manifest))
             rt = dict(session.get("runtime") or {})
             rt.update({"state": "failed", "rollback_failed": True,
                        "rollback_errors": errors[:8],
                        "residual_unconfirmed": True,
                        "failed_reason": "reload_rollback_failed"})
             session["runtime"] = rt
+            session["rollback_reconciliation"] = {
+                "reason": reason_code,
+                "generation": old_gen,
+                "rollback_errors": errors[:8],
+                "rollback_material": str(stage),
+                "source_dir": str(source_dir),
+                "manifest_sha256": (old_state.get("source") or {}).get(
+                    "sync_manifest_sha256"),
+                "created_utc": utc_iso(None),
+            }
         if (mutated or formal is not None or errors) and not (
                 not old_stop_attempted and new_runtime is None and
                 manifest_written_holder["v"] is False and formal is None and
@@ -1080,6 +1157,7 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
         session["source"] = manifest.source_identity()
         session["cache"] = cache_report
         session["runtime"] = new_runtime
+        session.pop("rollback_reconciliation", None)
         _bump_lifecycle(session)
         save_state(sdir, session)
         ctx.session = session
@@ -1176,6 +1254,7 @@ def cmd_reload(ctx: CommandContext, args) -> dict:
         _fresh_state(sdir, session)
         ctx.session = session
         _require_residual_clear(session, "reload restart")
+        old_entries = _verify_committed_source(session, sdir, "reload")
         worktree = authorize_worktree(session["worktree"], cfg)
         if str(worktree) != session["worktree"]:
             raise PreviewError("source_boundary", "session source worktree path changed",
@@ -1228,6 +1307,8 @@ def cmd_reload(ctx: CommandContext, args) -> dict:
                 "cache_format": target_cache["cache_format"],
             })
             session["cache"] = cache_report
+            if session.pop("rollback_reconciliation", None) is not None:
+                _bump_lifecycle(session)
             save_state(sdir, session)
             ctx.session = session
             env = base_envelope(cfg, "reload", ctx.operation_id, session=session)
@@ -1238,7 +1319,6 @@ def cmd_reload(ctx: CommandContext, args) -> dict:
         old_gen = int(session.get("generation") or 0)
         old_source_sha = (session.get("source") or {}).get("sync_manifest_sha256")
         old_revision = int(session.get("lifecycle_revision") or 0)
-        old_entries = load_manifest_entries(sdir)
         stage = sdir / "tmp" / ("reload-" + uuid.uuid4().hex[:10])
         write_private_dir(stage)
         write_private_dir(stage / "tmp")
@@ -1392,6 +1472,7 @@ def _ensure_runtime_for_observation(ctx: CommandContext, session: dict,
             raise _bound_stale_error(
                 "session generation/source changed after manifest validation",
                 int(session.get("generation") or 0))
+        _verify_committed_source(session, sdir, "runtime restoration")
         rt = session.get("runtime") or {}
         if runtime_alive(rt, cfg, sdir, sid):
             return copy.deepcopy(rt)
@@ -1503,69 +1584,83 @@ def _collect_captures(session: dict, sdir: Path, expected_paths: list[Path],
     evidence = sdir / "evidence"
     seq = int(session.get("evidence_seq") or 0)
     op_short = re.sub(r"[^0-9a-z]", "", operation_id.lower())[-8:] or uuid.uuid4().hex[:8]
+    try:
+        return _collect_captures_loop(session, sdir, expected_paths, generation,
+                                      reply, operation_id, by_path, shots, tmp_root,
+                                      evidence, seq, op_short)
+    except BaseException:
+        # Any failed capture removes evidence files already written by this
+        # request (e.g. the first file when a later capture fails).
+        _remove_shots(shots)
+        raise
+
+
+def _collect_captures_loop(session, sdir, expected_paths, generation, reply,
+                           operation_id, by_path, shots, tmp_root, evidence,
+                           seq, op_short):
     for tmp_path in expected_paths:
-        cap = by_path.get(str(tmp_path))
-        if cap is None:
-            raise PreviewError("capture_failed", "runtime produced no capture for expected path",
-                               status="failed", blocked_by="runtime_absent")
-        if "error" in cap and cap.get("error"):
-            raise PreviewError("capture_failed", "runtime capture failed",
-                               status="failed", blocked_by="runtime_absent")
-        try:
-            st = os.lstat(tmp_path)
-        except OSError:
-            raise PreviewError("capture_failed", "runtime produced no fresh screenshot",
-                               status="failed", blocked_by="runtime_absent")
-        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or \
-                st.st_nlink != 1 or st.st_size > 64 * 1024 * 1024:
-            raise PreviewError("capture_failed", "capture path is not a regular file",
-                               status="failed", blocked_by="runtime_absent")
-        if os.path.commonpath([tmp_root, os.path.realpath(tmp_path)]) != tmp_root:
-            raise PreviewError("capture_failed", "capture escaped session tmp",
-                               status="failed", blocked_by="runtime_absent")
-        try:
-            fd = os.open(str(tmp_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            cap = by_path.get(str(tmp_path))
+            if cap is None:
+                raise PreviewError("capture_failed", "runtime produced no capture for expected path",
+                                   status="failed", blocked_by="runtime_absent")
+            if "error" in cap and cap.get("error"):
+                raise PreviewError("capture_failed", "runtime capture failed",
+                                   status="failed", blocked_by="runtime_absent")
             try:
-                with os.fdopen(fd, "rb") as fh:
-                    data = fh.read()
-            except BaseException:
-                raise
-        except OSError:
-            raise PreviewError("capture_failed", "capture unreadable",
-                               status="failed", blocked_by="runtime_absent")
-        if not data:
-            raise PreviewError("capture_failed", "empty screenshot capture",
-                               status="failed", blocked_by="runtime_absent")
-        dims = parse_png_size_bytes(data)
-        if dims is None:
-            raise PreviewError("capture_failed", "capture is not a valid PNG",
-                               status="failed", blocked_by="runtime_absent")
-        width, height = dims
-        dest = None
-        for _ in range(10000):
-            seq += 1
-            name = f"shot-g{generation}-{seq:04d}-{op_short}.png"
-            candidate = evidence / name
-            if write_exclusive_file(candidate, data, 0o600):
-                dest = candidate
-                break
-        if dest is None:
-            raise PreviewError("capture_failed", "could not allocate unique evidence file",
-                               status="failed", blocked_by="runtime_absent")
-        session["evidence_seq"] = seq
-        shots.append({
-            "path": str(dest),
-            "sha256": sha256_bytes(data),
-            "bytes": len(data),
-            "width": width,
-            "height": height,
-            "generation": generation,
-            "fresh": True,
-        })
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
+                st = os.lstat(tmp_path)
+            except OSError:
+                raise PreviewError("capture_failed", "runtime produced no fresh screenshot",
+                                   status="failed", blocked_by="runtime_absent")
+            if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or \
+                    st.st_nlink != 1 or st.st_size > 64 * 1024 * 1024:
+                raise PreviewError("capture_failed", "capture path is not a regular file",
+                                   status="failed", blocked_by="runtime_absent")
+            if os.path.commonpath([tmp_root, os.path.realpath(tmp_path)]) != tmp_root:
+                raise PreviewError("capture_failed", "capture escaped session tmp",
+                                   status="failed", blocked_by="runtime_absent")
+            try:
+                fd = os.open(str(tmp_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    with os.fdopen(fd, "rb") as fh:
+                        data = fh.read()
+                except BaseException:
+                    raise
+            except OSError:
+                raise PreviewError("capture_failed", "capture unreadable",
+                                   status="failed", blocked_by="runtime_absent")
+            if not data:
+                raise PreviewError("capture_failed", "empty screenshot capture",
+                                   status="failed", blocked_by="runtime_absent")
+            dims = parse_png_size_bytes(data)
+            if dims is None:
+                raise PreviewError("capture_failed", "capture is not a valid PNG",
+                                   status="failed", blocked_by="runtime_absent")
+            width, height = dims
+            dest = None
+            for _ in range(10000):
+                seq += 1
+                name = f"shot-g{generation}-{seq:04d}-{op_short}.png"
+                candidate = evidence / name
+                if write_exclusive_file(candidate, data, 0o600):
+                    dest = candidate
+                    break
+            if dest is None:
+                raise PreviewError("capture_failed", "could not allocate unique evidence file",
+                                   status="failed", blocked_by="runtime_absent")
+            session["evidence_seq"] = seq
+            shots.append({
+                "path": str(dest),
+                "sha256": sha256_bytes(data),
+                "bytes": len(data),
+                "width": width,
+                "height": height,
+                "generation": generation,
+                "fresh": True,
+            })
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     return shots
 
 
@@ -1612,7 +1707,8 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                      timeout, runtime_actions: list[dict],
                      expected_paths: list[Path], *,
                      manifest: Manifest | None = None,
-                     bound_generation: int | None = None) -> tuple[dict, dict, list[dict]]:
+                     bound_generation: int | None = None,
+                     logs_out: dict | None = None) -> tuple[dict, dict, list[dict]]:
     """Admit, execute and commit one observation tied to runtime identity+generation."""
     cfg = ctx.cfg
     sid = session["session_id"]
@@ -1887,8 +1983,11 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                     shots = _collect_captures(session, sdir, expected_paths,
                                               expected_gen, reply,
                                               ctx.operation_id)
+                    if logs_out is not None:
+                        logs_out["entries"] = _log_entries(
+                            sdir, cfg, "all", min(cfg.log_tail_bytes, 512))
                     # Completion must prove ownership/liveness/cancel AFTER
-                    # evidence collection and before reporting success.
+                    # capture AND log collection and before reporting success.
                     final_check()
                     save_state(sdir, session)
                     saved_once = True
@@ -1898,6 +1997,14 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                     rollback_collected()
                     raise
             hb.stop()
+            # Heartbeat shutdown can consume time or lose the lease; verify
+            # ownership after stopping the heartbeat and before completing.
+            if hb.lost.is_set() or not ctx.ledger.lease_owned(lease):
+                rollback_collected()
+                raise PreviewError(
+                    "slot_lost", "preview slot lease is no longer owned",
+                    blocked_by="preview_render_slot", status="refused",
+                    error="preview slot lease lost")
             ctx.ledger.release(lease, "completed")
             released = True
             return reply, lease, shots
@@ -1948,15 +2055,15 @@ def cmd_look(ctx: CommandContext, args) -> dict:
     _ensure_runtime_for_observation(ctx, session, sdir, manifest)
     cap = sdir / "tmp" / ("capture-" + ctx.operation_id + "-0.png")
     actions = [{"type": "look", "capture_path": str(cap)}]
+    logs_out: dict = {}
     reply, lease, shots = _run_observation(
         ctx, session, sdir, "look", timeout, actions, [cap],
-        manifest=manifest, bound_generation=bound_gen)
+        manifest=manifest, bound_generation=bound_gen, logs_out=logs_out)
     env = base_envelope(cfg, "look", ctx.operation_id, session=session)
     env["slot"] = _public_slot(lease)
     env["evidence"]["screenshots"] = shots
     env["evidence"]["state_snapshot"] = bounded_state(reply.get("state") or {}, 2048)
-    env["evidence"]["logs"] = _log_entries(sdir, cfg, "all",
-                                           min(cfg.log_tail_bytes, 512))
+    env["evidence"]["logs"] = logs_out.get("entries", [])
     env["result"] = {
         "frames": reply.get("frames"),
         "fresh": True,
@@ -2108,9 +2215,10 @@ def cmd_play(ctx: CommandContext, args) -> dict:
         cap = sdir / "tmp" / ("capture-" + ctx.operation_id + "-final.png")
         runtime_actions.append({"type": "look", "capture_path": str(cap)})
         expected.append(cap)
+    logs_out: dict = {}
     reply, lease, shots = _run_observation(
         ctx, session, sdir, "play", args.timeout, runtime_actions, expected,
-        manifest=manifest, bound_generation=bound_gen)
+        manifest=manifest, bound_generation=bound_gen, logs_out=logs_out)
     env = base_envelope(cfg, "play", ctx.operation_id, session=session)
     env["slot"] = _public_slot(lease)
     env["evidence"]["screenshots"] = shots
@@ -2118,8 +2226,7 @@ def cmd_play(ctx: CommandContext, args) -> dict:
     if isinstance(state, dict) and state.get("truncated"):
         env["limits"]["truncated"] = True
     env["evidence"]["state_snapshot"] = state
-    env["evidence"]["logs"] = _log_entries(sdir, cfg, "all",
-                                           min(cfg.log_tail_bytes, 512))
+    env["evidence"]["logs"] = logs_out.get("entries", [])
     inputs = reply.get("inputs")
     env["result"] = {
         "actions_applied": len(validated),
@@ -2434,9 +2541,12 @@ def watch_main(argv: list[str]) -> int:
                             not any(_watch_record_matches(p, cfg, sid, token)
                                     for p in procs):
                         return 0
-                    # Never resurrect/convert stopped or failed sessions.
-                    if rt.get("state") not in ("running", "parked") or \
-                            not procs:
+                    state = rt.get("state")
+                    has_moved = bool(procs) or has_residual_records(rt)
+                    # Empty stopped/failed/parked sessions are never converted;
+                    # failed state with moved processes still gets them stopped.
+                    if state == "stopped" or (
+                            state in ("failed", "parked") and not has_moved):
                         return 0
                     me = os.getpid()
                     stoppable = dict(rt)
@@ -2444,6 +2554,12 @@ def watch_main(argv: list[str]) -> int:
                         p for p in procs
                         if not (isinstance(p, dict) and
                                 (p.get("pid") == me or p.get("role") == "watcher"))]
+                    if not stoppable["processes"]:
+                        stoppable["processes"] = [
+                            p for p in (rt.get("residual_records") or [])
+                            if isinstance(p, dict) and
+                            not (p.get("pid") == me or
+                                 p.get("role") == "watcher")]
                     stop_res = stop_runtime(
                         cfg, stoppable, "formal_demand_parked",
                         session_dir=sdir, session_id=sid,
@@ -2452,9 +2568,10 @@ def watch_main(argv: list[str]) -> int:
                     ledger.release_session_slots(sid, "formal_demand_parked")
                     ledger.clear_session_queue(sid)
                     park_reason = formal.get("blocked_by") or "formal_demand"
-                    new_rt = apply_stop_result(rt, stop_res, park_reason, "parked")
+                    desired = "parked" if state in ("running", "parked") else "failed"
+                    new_rt = apply_stop_result(rt, stop_res, park_reason, desired)
                     new_rt["mode"] = rt.get("mode") or fresh.get("runtime_mode") or "windowed"
-                    if not stop_res.get("stopped"):
+                    if not stop_res.get("stopped") and desired == "parked":
                         new_rt["parked_reason"] = park_reason
                         new_rt["parked_owner_kind"] = formal.get("owner_kind")
                         new_rt["parked_owner_id"] = formal.get("owner_id")

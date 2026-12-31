@@ -192,8 +192,48 @@ def load_config() -> Config:
     home = data_home()
     owners_db = os.environ.get("AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB") or \
         os.environ.get("GODOT_LIFECYCLE_DB") or str(home / "godot-control" / "owners.sqlite3")
-    lock = os.environ.get("AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK") or \
-        os.environ.get("GODOT_DEPLOYMENT_LOCK") or str(Path(owners_db).with_name("deployment-admission.lock"))
+
+    def _formal_path(raw, name: str) -> Path:
+        text = str(raw)
+        if not text.strip() or text.endswith("/") or "\x00" in text:
+            raise PreviewError("config_invalid",
+                               f"{name} must be a valid file path",
+                               blocked_by="not_authorized")
+        try:
+            p = Path(text)
+            from .envelope import validate_no_symlink_ancestors
+            try:
+                st = os.stat(p)
+                if not stat.S_ISREG(st.st_mode):
+                    raise PreviewError("config_invalid",
+                                       f"{name} must be a regular file path",
+                                       blocked_by="not_authorized")
+                validate_no_symlink_ancestors(p, include_self=True)
+            except FileNotFoundError:
+                validate_no_symlink_ancestors(p, include_self=False)
+        except PreviewError:
+            raise
+        except OSError as exc:
+            raise PreviewError("config_invalid",
+                               f"{name} is not a valid or safe path: "
+                               f"{exc.strerror or exc}",
+                               blocked_by="not_authorized") from exc
+        return p
+
+    formal_owners_db = _formal_path(
+        owners_db, "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB")
+    explicit_lock = os.environ.get("AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK") or \
+        os.environ.get("GODOT_DEPLOYMENT_LOCK")
+    if explicit_lock:
+        lock = explicit_lock
+    else:
+        try:
+            lock = str(formal_owners_db.with_name("deployment-admission.lock"))
+        except ValueError as exc:
+            raise PreviewError(
+                "config_invalid",
+                "derived deployment lock path is invalid for formal ledger path",
+                blocked_by="not_authorized") from exc
     slots = _env_int("AITELIER_PREVIEW_SLOTS", 1)
     if slots < 1 or slots > 2:
         raise PreviewError(
@@ -259,30 +299,6 @@ def load_config() -> Config:
     if log_tail < 0:
         raise PreviewError("config_invalid", "log tail bytes must be >= 0",
                            blocked_by="not_authorized")
-    def _formal_path(raw, name: str) -> Path:
-        text = str(raw)
-        if not text.strip() or text.endswith("/") or "\x00" in text:
-            raise PreviewError("config_invalid",
-                               f"{name} must be a valid file path",
-                               blocked_by="not_authorized")
-        try:
-            p = Path(text)
-            st = os.stat(p)
-            if not stat.S_ISREG(st.st_mode):
-                raise PreviewError("config_invalid",
-                                   f"{name} must be a regular file path",
-                                   blocked_by="not_authorized")
-        except FileNotFoundError:
-            p = Path(text)
-        except PreviewError:
-            raise
-        except OSError as exc:
-            raise PreviewError("config_invalid",
-                               f"{name} is not a valid path: {exc.strerror or exc}",
-                               blocked_by="not_authorized") from exc
-        return p
-
-    formal_owners_db = _formal_path(owners_db, "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB")
     deployment_lock = _formal_path(lock, "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK")
     return Config(
         state_root=state_root,

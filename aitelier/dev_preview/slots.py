@@ -506,6 +506,13 @@ class SlotLedger:
                 used = {r["slot_id"] for r in active}
                 free = [sid for sid in range(1, cfg.slots + 1) if sid not in used]
                 if free and not queued:
+                    if cancel_check():
+                        raise PreviewError(
+                            "cancelled",
+                            "cancelled/not rendered; request cancelled before slot claim",
+                            blocked_by="cancelled", status="refused",
+                            error="preview request cancelled", waited_sec=0.0,
+                            wait_timeout_sec=timeout, exit_code=130)
                     return self._claim_locked(conn, free[0], cfg, session_id, generation,
                                               owner_id, operation_id, action, now)
                 active_owners = [r["owner_id"] for r in active]
@@ -566,6 +573,17 @@ class SlotLedger:
                     self._init_locked(conn)
                     now = time.time()
                     elapsed = time.monotonic() - start
+                    if cancel_check():
+                        conn.execute("DELETE FROM queue WHERE waiter_id=?",
+                                     (waiter_id,))
+                        conn.commit()
+                        raise PreviewError(
+                            "cancelled",
+                            "cancelled/not rendered; queued request cancelled "
+                            "while waiting for the slot",
+                            blocked_by="cancelled", status="refused",
+                            error="preview request cancelled", waited_sec=elapsed,
+                            wait_timeout_sec=timeout, exit_code=130)
                     # Expired rows (including a crashed/SIGKILLed waiter's) are
                     # reaped here so they can never consume queue capacity or
                     # block later waiters through MIN(id) forever.
@@ -607,6 +625,17 @@ class SlotLedger:
                     first = conn.execute(
                         "SELECT MIN(id) AS m FROM queue").fetchone()["m"]
                     if free and first == own["id"]:
+                        if cancel_check():
+                            conn.execute("DELETE FROM queue WHERE waiter_id=?",
+                                         (waiter_id,))
+                            conn.commit()
+                            raise PreviewError(
+                                "cancelled",
+                                "cancelled/not rendered; queued request cancelled "
+                                "before claiming the slot",
+                                blocked_by="cancelled", status="refused",
+                                error="preview request cancelled", waited_sec=elapsed,
+                                wait_timeout_sec=timeout, exit_code=130)
                         conn.execute("DELETE FROM queue WHERE waiter_id=?", (waiter_id,))
                         lease = self._claim_locked(conn, free[0], cfg, session_id,
                                                    generation, owner_id, operation_id,
@@ -658,14 +687,10 @@ class SlotLedger:
 
     def heartbeat(self, lease: dict) -> bool:
         _validate_lease_bounds(self.cfg)
-        now = time.time()
-        lease_expires = now + float(self.cfg.lease_sec)
-        if not math.isfinite(lease_expires) or \
-                lease_expires > now + MAX_LEASE_SEC:
-            raise PreviewError("config_invalid", "lease expiry must be finite bounded",
-                               blocked_by="not_authorized")
-        lease_expires_utc = utc_iso(lease_expires)
         with self._fence():
+            # Sample the clock only after acquiring the fence: time spent
+            # waiting here must count against lease expiry.
+            now = time.time()
             conn = self._connect()
             try:
                 self._init_locked(conn)
@@ -675,6 +700,13 @@ class SlotLedger:
                 if self._expire_active_row_locked(conn, row, now):
                     # Expired: never renew; live/unknown holders are owner_lost.
                     return False
+                lease_expires = now + float(self.cfg.lease_sec)
+                if not math.isfinite(lease_expires) or \
+                        lease_expires > now + MAX_LEASE_SEC:
+                    raise PreviewError(
+                        "config_invalid", "lease expiry must be finite bounded",
+                        blocked_by="not_authorized")
+                lease_expires_utc = utc_iso(lease_expires)
                 cur = conn.execute(
                     "UPDATE slots SET heartbeat_at=?, lease_expires_at=? "
                     "WHERE slot_id=? AND owner_id=? AND session_id=? AND "
@@ -691,8 +723,8 @@ class SlotLedger:
         return owned
 
     def release(self, lease: dict, reason: str) -> None:
-        now = time.time()
         with self._fence():
+            now = time.time()
             conn = self._connect()
             try:
                 self._init_locked(conn)
@@ -716,17 +748,28 @@ class SlotLedger:
     def release_session_slots(self, session_id: str, reason: str) -> int:
         if not self.cfg.ledger_path.exists():
             return 0
-        now = time.time()
         with self._fence():
+            now = time.time()
             conn = self._connect()
             try:
                 self._init_locked(conn)
-                cur = conn.execute(
-                    "UPDATE slots SET status='released', reason=?, ended_at=?, "
-                    "lease_expires_at=? WHERE status='active' AND session_id=?",
-                    (reason, now, now, session_id))
+                rows = conn.execute(
+                    "SELECT * FROM slots WHERE status='active' AND session_id=?",
+                    (session_id,)).fetchall()
+                released = 0
+                for row in rows:
+                    if self._expire_active_row_locked(conn, row, now):
+                        # Expired active rows settle truthfully (owner_lost or
+                        # lease_expired_owner_gone), never plain released.
+                        continue
+                    cur = conn.execute(
+                        "UPDATE slots SET status='released', reason=?, ended_at=?, "
+                        "lease_expires_at=? WHERE slot_id=? AND status='active' "
+                        "AND session_id=?",
+                        (reason, now, now, row["slot_id"], session_id))
+                    released += cur.rowcount
                 conn.commit()
-                return cur.rowcount
+                return released
             finally:
                 conn.close()
 

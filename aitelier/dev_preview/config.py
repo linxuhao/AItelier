@@ -167,6 +167,61 @@ class Config:
         return self.state_root / "cache"
 
 
+def preview_ledger_path(state_root: Path) -> Path:
+    return Path(state_root) / "preview-slots.sqlite3"
+
+
+def validate_preview_ledger_isolation(state_root: Path,
+                                      formal_owners_db: Path | None) -> Path:
+    """Validate preview SQLite ledger path before any preview DB effect."""
+    ledger = preview_ledger_path(state_root)
+    try:
+        from .envelope import validate_no_symlink_ancestors
+        validate_no_symlink_ancestors(ledger, include_self=False)
+        if formal_owners_db is not None:
+            formal = Path(formal_owners_db)
+            path_pairs = (
+                (str(ledger), str(formal)),
+                (os.path.abspath(str(ledger)), os.path.abspath(str(formal))),
+                (os.path.realpath(str(ledger)), os.path.realpath(str(formal))),
+            )
+            if any(a == b for a, b in path_pairs):
+                raise PreviewError(
+                    "config_invalid",
+                    "preview slot ledger path aliases formal owners database",
+                    blocked_by="not_authorized")
+        try:
+            lst = os.lstat(ledger)
+        except FileNotFoundError:
+            lst = None
+        if lst is not None:
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or \
+                    lst.st_nlink != 1:
+                raise PreviewError(
+                    "config_invalid",
+                    "preview slot ledger path must be a private regular file",
+                    blocked_by="not_authorized")
+            if formal_owners_db is not None:
+                try:
+                    fst = os.stat(Path(formal_owners_db))
+                except OSError:
+                    fst = None
+                if fst is not None and (fst.st_dev, fst.st_ino) == \
+                        (lst.st_dev, lst.st_ino):
+                    raise PreviewError(
+                        "config_invalid",
+                        "preview slot ledger aliases formal owners database by identity",
+                        blocked_by="not_authorized")
+    except PreviewError:
+        raise
+    except OSError as exc:
+        raise PreviewError(
+            "config_invalid",
+            f"preview slot ledger path is unsafe: {exc.strerror or exc}",
+            blocked_by="not_authorized") from exc
+    return ledger
+
+
 def load_config() -> Config:
     # Verified caller identity is mandatory for every command: absent values
     # never mean "skip the check".  All four come from configuration, not from
@@ -300,6 +355,7 @@ def load_config() -> Config:
         raise PreviewError("config_invalid", "log tail bytes must be >= 0",
                            blocked_by="not_authorized")
     deployment_lock = _formal_path(lock, "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK")
+    validate_preview_ledger_isolation(state_root, formal_owners_db)
     return Config(
         state_root=state_root,
         authorized_roots=roots,

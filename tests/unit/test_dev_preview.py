@@ -3848,7 +3848,11 @@ def test_reload_fault_injection_rolls_back_every_material(harness, monkeypatch):
     assert st["runtime"]["state"] == "failed"
     assert st["runtime"].get("rollback_failed") is True
     assert st["runtime"].get("rollback_errors")
-    assert st["runtime"].get("residual_unconfirmed") is True
+    # Old runtime stop and failed replacement cleanup were confirmed; only
+    # source reconciliation remains, not a process residual.
+    assert not st["runtime"].get("residual_unconfirmed")
+    assert not st["runtime"].get("residual_processes")
+    assert not st["runtime"].get("residual_records")
     stages = list((sd / "tmp").glob("reload-*"))
     assert stages, "rollback material stage must be preserved"
     assert (sd / "manifest.json").read_bytes() == b["manifest0"]
@@ -6776,3 +6780,569 @@ def test_process_group_scan_unicode_decode_error_fails_closed(monkeypatch):
     verdict = rt.verify_process_record(rec, None, None, None)
     assert verdict["status"] == "unknown"
     assert "unreadable" in verdict["reason"]
+
+
+def test_rollback_running_stopped_confirmed_source_failure_has_no_process_residual(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "running-rollback",
+                     {"label.txt": "old"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    old_pid = read_state(harness, sid)["runtime"]["pid"]
+    assert pid_alive(old_pid)
+    (repo / "label.txt").write_text("new")
+    real_restore = sess.restore_snapshot
+    real_launch = sess._launch_runtime
+
+    def fail_restore(backups):
+        return ["injected restore failure"]
+
+    def fail_launch(*a, **kw):
+        raise PreviewError("runtime_start_failed", "injected launch failure",
+                           status="failed", blocked_by="runtime_absent")
+
+    monkeypatch.setattr(sess, "restore_snapshot", fail_restore)
+    monkeypatch.setattr(sess, "_launch_runtime", fail_launch)
+    ctx = sess.CommandContext(cfg, "reload")
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_reload(ctx, SimpleNamespace(session_id=sid,
+                                             reuse_cache=False))
+    monkeypatch.setattr(sess, "restore_snapshot", real_restore)
+    monkeypatch.setattr(sess, "_launch_runtime", real_launch)
+    assert ei.value.extra.get("rollback_material_preserved") is True
+    assert not pid_alive(old_pid)
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("rollback_failed") is True
+    assert not st["runtime"].get("residual_unconfirmed")
+    assert not st["runtime"].get("residual_processes")
+    assert not st["runtime"].get("residual_records")
+    marker = st.get("rollback_reconciliation")
+    assert marker and marker.get("rollback_material_preserved") is True
+    assert (sd / "source" / "label.txt").read_text() == "new"
+    # Repeated stops succeed (no empty unresolvable process residual).
+    for _ in range(2):
+        cp = cli(harness, "stop", sid)
+        stop_env = parse_single(cp)
+        assert cp.returncode == 0 and stop_env["ok"] is True
+        assert stop_env["result"]["stopped"] is True
+        assert stop_env["result"]["residual_processes"] == []
+    cp = cli(harness, "reload", sid)
+    blocked = parse_single(cp)
+    assert cp.returncode != 0 and blocked["ok"] is False
+    assert blocked["refusal"]["code"] == "source_reconciliation_required"
+    assert blocked["refusal"]["blocked_by"] == "owner_lost_requires_reconciliation"
+    assert "residual" not in blocked["refusal"]["detail"]
+    assert read_state(harness, sid)["generation"] == 1
+    mat = Path(marker["rollback_material"]) / "rollback_material"
+    meta = json.loads((mat / "backups.json").read_text())
+    for entry in meta["backups"]:
+        if entry.get("had_prev") and entry.get("file"):
+            Path(entry["dest"]).write_bytes((mat / entry["file"]).read_bytes())
+    assert (sd / "source" / "label.txt").read_text() == "old"
+    cp = cli(harness, "reload", sid)
+    env = parse_single(cp)
+    assert cp.returncode == 0 and env["ok"] is True
+    assert env["source"]["generation"] == 2
+    assert "rollback_reconciliation" not in read_state(harness, sid)
+    assert read_state(harness, sid)["runtime"]["state"] == "running"
+
+
+def test_cancel_during_final_settlement_fence_observation_and_web(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview import slots as slots_mod
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    # 1) Observation: cancel is set while acquiring the final release fence.
+    repo = make_repo(harness["authorized"], "final-cancel-look",
+                     {"label.txt": "fcl"})
+    sid, _ = start_session(harness, repo)
+    shots_before = len(evidence_shots(harness, sid))
+    st0 = read_state(harness, sid)
+    pids = [p["pid"] for p in st0["runtime"]["processes"]]
+    token = slots_mod.CancelToken()
+    ctx = sess.CommandContext(cfg, "look")
+    ctx.cancel = token
+    stop_calls = []
+    real_stop = sess.stop_runtime
+
+    def spy_stop(*a, **kw):
+        stop_calls.append(a[0] if a else kw.get("runtime"))
+        return real_stop(*a, **kw)
+
+    armed = {"hb": False, "fired": False}
+    real_hb_stop = sess.HeartbeatThread.stop
+
+    def hb_stop_then_arm(self):
+        real_hb_stop(self)
+        armed["hb"] = True
+
+    orig_fence = ctx.ledger._fence
+
+    def fence_factory():
+        cm = orig_fence()
+        class _F:
+            def __enter__(self):
+                if armed["hb"] and not armed["fired"]:
+                    armed["fired"] = True
+                    token._event.set()
+                return cm.__enter__()
+            def __exit__(self, *exc):
+                return cm.__exit__(*exc)
+        return _F()
+
+    monkeypatch.setattr(sess, "stop_runtime", spy_stop)
+    monkeypatch.setattr(sess.HeartbeatThread, "stop", hb_stop_then_arm)
+    monkeypatch.setattr(ctx.ledger, "_fence", fence_factory)
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_look(ctx, SimpleNamespace(session_id=sid, timeout=None))
+    assert ei.value.code == "cancelled" and ei.value.exit_code == 130
+    assert armed["fired"] is True
+    assert stop_calls, "final-settlement cancellation must stop own runtime"
+    assert len(evidence_shots(harness, sid)) == shots_before
+    assert all(not pid_alive(p) for p in pids)
+    assert read_state(harness, sid)["runtime"]["state"] == "stopped"
+    rows = read_slots(harness)
+    assert all(r["status"] != "active" for r in rows)
+    assert any(r["status"] == "released" and
+               r["reason"] == "cancelled/not rendered" for r in rows)
+    assert not any(r["status"] == "released" and r["reason"] == "completed"
+                   for r in rows)
+
+    # 2) Web check: cancel during final release fence -> cancelled, no success.
+    repo2 = make_repo(harness["authorized"], "final-cancel-web",
+                      {"label.txt": "fcw"})
+    sid2, _ = start_session(harness, repo2)
+    sd2 = session_dir(harness, sid2)
+    token2 = slots_mod.CancelToken()
+    ctx2 = sess.CommandContext(cfg, "check")
+    ctx2.cancel = token2
+    armed2 = {"hb": False, "fired": False}
+
+    def hb_stop_then_arm2(self):
+        real_hb_stop(self)
+        armed2["hb"] = True
+
+    orig_fence2 = ctx2.ledger._fence
+
+    def fence_factory2():
+        cm = orig_fence2()
+        class _F:
+            def __enter__(self):
+                if armed2["hb"] and not armed2["fired"]:
+                    armed2["fired"] = True
+                    token2._event.set()
+                return cm.__enter__()
+            def __exit__(self, *exc):
+                return cm.__exit__(*exc)
+        return _F()
+
+    monkeypatch.setattr(sess.HeartbeatThread, "stop", hb_stop_then_arm2)
+    monkeypatch.setattr(ctx2.ledger, "_fence", fence_factory2)
+    with pytest.raises(PreviewError) as ei2:
+        sess.cmd_check(ctx2, SimpleNamespace(session_id=sid2, web=True,
+                                             timeout=None))
+    assert ei2.value.code == "cancelled" and ei2.value.exit_code == 130
+    assert armed2["fired"] is True
+    assert not (sd2 / "evidence" / "web" / "index.html").exists()
+    rows2 = read_slots(harness)
+    assert all(r["status"] != "active" for r in rows2)
+    assert any(r["status"] == "released" and
+               r["reason"] == "cancelled/not rendered" for r in rows2)
+    assert not any(r["status"] == "released" and r["reason"] == "completed"
+                   for r in rows2)
+
+
+def test_web_admission_releases_lease_on_post_acquire_failure(harness, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "web-lease-leak",
+                     {"label.txt": "wll"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    real_lock = sess.session_lock
+    calls = {"n": 0}
+
+    @contextmanager
+    def flaky_lock(sdir):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise PreviewError(
+                "session_layout_invalid",
+                "injected post-acquire session lock failure",
+                status="failed", blocked_by="source_boundary")
+        with real_lock(sdir):
+            yield
+
+    monkeypatch.setattr(sess, "session_lock", flaky_lock)
+    ctx = sess.CommandContext(cfg, "check")
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_check(ctx, SimpleNamespace(session_id=sid, web=True,
+                                            timeout=None))
+    assert ei.value.code == "session_layout_invalid"
+    assert calls["n"] >= 2
+    rows = read_slots(harness)
+    assert rows and all(r["status"] != "active" for r in rows)
+    assert any(r["status"] == "released" and
+               r["reason"] == "failed/not rendered" for r in rows)
+    assert not (sd / "evidence" / "web" / "index.html").exists()
+
+
+def test_preview_ledger_isolation_rejects_alias_symlink_and_formal_schema(
+        harness, monkeypatch, tmp_path):
+    from dataclasses import replace
+    from aitelier.dev_preview import slots as slots_mod
+    from aitelier.dev_preview.config import PreviewError
+    from aitelier.dev_preview.slots import SlotLedger
+
+    def table_names(path_or_conn) -> set[str]:
+        if isinstance(path_or_conn, Path):
+            conn = sqlite3.connect(path_or_conn)
+        else:
+            conn = path_or_conn
+        try:
+            return {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            if isinstance(path_or_conn, Path):
+                conn.close()
+
+    # 1) Identical preview-ledger/formal-owners path is rejected by config
+    # validation before any preview tables are created.
+    alias_root = tmp_path / "ledger-alias-state"
+    alias_root.mkdir()
+    alias_db = alias_root / "preview-slots.sqlite3"
+    create_formal_db(alias_db)
+    assert table_names(alias_db) == {"render_owners"}
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(alias_root),
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(alias_db)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["ok"] is False
+    assert env["refusal"]["code"] == "config_invalid"
+    assert env["refusal"]["blocked_by"] == "not_authorized"
+    assert table_names(alias_db) == {"render_owners"}
+
+    # 2) Hardlink identity alias (same inode) is rejected by config validation.
+    hard_root = tmp_path / "ledger-hard-state"
+    hard_root.mkdir()
+    os.link(harness["owners_db"], hard_root / "preview-slots.sqlite3")
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(hard_root)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert "slots" not in table_names(harness["owners_db"])
+
+    # 3) Symlinked preview ledger is rejected before creating state/tables.
+    sym_root = tmp_path / "ledger-sym-state"
+    sym_root.mkdir()
+    foreign = tmp_path / "foreign-preview-ledger.sqlite3"
+    create_formal_db(foreign)
+    os.symlink(str(foreign), str(sym_root / "preview-slots.sqlite3"))
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(sym_root)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert table_names(foreign) == {"render_owners"}
+    cfg = _inproc_cfg(monkeypatch, harness)
+    cfg_sym = replace(cfg, state_root=sym_root)
+    with pytest.raises(PreviewError) as eis:
+        SlotLedger(cfg_sym).acquire(
+            session_id="dp_" + "1" * 16, generation=1, action="look",
+            timeout=1, cancel_check=lambda: False,
+            formal_check=lambda: {"formal_demand": False})
+    assert eis.value.code == "config_invalid"
+    assert table_names(foreign) == {"render_owners"}
+
+    # 4) Existing preview ledger DB containing formal render_owners schema (copy)
+    # refuses before adding slots/queue tables.
+    copy_root = tmp_path / "ledger-copy-state"
+    copy_root.mkdir()
+    shutil.copy2(harness["owners_db"], copy_root / "preview-slots.sqlite3")
+    cfg_copy = replace(cfg, state_root=copy_root)
+    with pytest.raises(PreviewError) as eic:
+        SlotLedger(cfg_copy).acquire(
+            session_id="dp_" + "2" * 16, generation=1, action="look",
+            timeout=1, cancel_check=lambda: False,
+            formal_check=lambda: {"formal_demand": False})
+    assert eic.value.code == "config_invalid"
+    tabs = table_names(copy_root / "preview-slots.sqlite3")
+    assert "render_owners" in tabs
+    assert "slots" not in tabs and "queue" not in tabs
+
+    # 5) In-memory substitute carrying render_owners: schema init must reject
+    # before creating preview tables or inserting any preview owner.
+    mem_uri = "file:preview_ledger_mem_probe?mode=memory&cache=shared"
+    keeper = sqlite3.connect(mem_uri, uri=True)
+    keeper.row_factory = sqlite3.Row
+    keeper.executescript(FORMAL_SCHEMA)
+    keeper.commit()
+    real_connect = sqlite3.connect
+
+    def fake_connect(*a, **kw):
+        return real_connect(mem_uri, uri=True)
+
+    cfg_mem = replace(cfg, state_root=tmp_path / "ledger-mem-state")
+    monkeypatch.setattr(slots_mod.sqlite3, "connect", fake_connect)
+    try:
+        with pytest.raises(PreviewError) as eim:
+            SlotLedger(cfg_mem).acquire(
+                session_id="dp_" + "3" * 16, generation=1, action="look",
+                timeout=1, cancel_check=lambda: False,
+                formal_check=lambda: {"formal_demand": False})
+    finally:
+        monkeypatch.setattr(slots_mod.sqlite3, "connect", real_connect)
+        mem_tables = table_names(keeper)
+        mem_rows = keeper.execute(
+            "SELECT COUNT(*) FROM render_owners").fetchone()[0]
+        keeper.close()
+    assert eim.value.code == "config_invalid"
+    assert "render_owners" in mem_tables
+    assert "slots" not in mem_tables and "queue" not in mem_tables
+    assert mem_rows == 0
+
+
+def test_manifest_digest_fields_must_both_exist_and_agree(harness):
+    from aitelier.dev_preview.envelope import (json_bytes, sha256_bytes,
+                                               write_private_file)
+    repo = make_repo(harness["authorized"], "manifest-digest-fields",
+                     {"label.txt": "m1", "drop.txt": "stale"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    manifest0 = (sd / "manifest.json").read_bytes()
+    state0 = (sd / "state.json").read_bytes()
+    old_pid = read_state(harness, sid)["runtime"]["pid"]
+    entries = json.loads(manifest0.decode())
+    tampered = [e for e in entries if e["path"] != "drop.txt"]
+    assert len(tampered) == len(entries) - 1
+    tampered_raw = json_bytes(tampered)
+    tampered_digest = sha256_bytes(tampered_raw)
+    write_private_file(sd / "manifest.json", tampered_raw)
+    (repo / "drop.txt").unlink()
+    # Change only the top-level manifest_sha256 field.
+    st_top = json.loads(state0.decode())
+    st_top["manifest_sha256"] = tampered_digest
+    write_private_file(sd / "state.json", json_bytes(st_top))
+    cp = cli(harness, "reload", sid)
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["ok"] is False
+    assert env["refusal"]["code"] == "manifest_invalid"
+    assert env["refusal"]["blocked_by"] == "owner_lost_requires_reconciliation"
+    assert "disagree" in env["refusal"]["detail"]
+    assert read_state(harness, sid)["generation"] == 1
+    assert pid_alive(old_pid)
+    assert (sd / "source" / "drop.txt").read_text() == "stale"
+    # Change only source.sync_manifest_sha256.
+    st_src = json.loads(state0.decode())
+    st_src["source"]["sync_manifest_sha256"] = tampered_digest
+    write_private_file(sd / "state.json", json_bytes(st_src))
+    cp = cli(harness, "reload", sid)
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["ok"] is False
+    assert env["refusal"]["code"] == "manifest_invalid"
+    assert "disagree" in env["refusal"]["detail"]
+    assert read_state(harness, sid)["generation"] == 1
+    assert (sd / "source" / "drop.txt").read_text() == "stale"
+    # Missing one field also fails closed even when the other is valid.
+    st_missing = json.loads(state0.decode())
+    st_missing.pop("manifest_sha256")
+    write_private_file(sd / "state.json", json_bytes(st_missing))
+    cp = cli(harness, "reload", sid)
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "manifest_invalid"
+    # Restore committed manifest/state; valid reload still deletes stale asset.
+    write_private_file(sd / "manifest.json", manifest0)
+    write_private_file(sd / "state.json", state0)
+    cp = cli(harness, "reload", sid)
+    env = parse_single(cp)
+    assert cp.returncode == 0 and env["ok"] is True
+    assert env["source"]["generation"] == 2
+    assert "drop.txt" in env["result"]["deleted"]
+    assert not (sd / "source" / "drop.txt").exists()
+
+
+def test_probe_injection_autoload_header_whitespace_and_inline_comments(
+        harness, tmp_path):
+    from aitelier.dev_preview import runtime as rt
+    from aitelier.dev_preview import source as src
+    from aitelier.dev_preview import PROBE_AUTOLOAD_LINE
+    from aitelier.dev_preview.envelope import sha256_bytes
+
+    probe_line = PROBE_AUTOLOAD_LINE.encode()
+    cases = [
+        ("lf-spaces",
+         b'[application]\nconfig/name="X"\n\n[autoload]   \n'
+         b'foo="*res://foo.gd"\n'),
+        ("crlf-spaces",
+         b'[application]\r\nconfig/name="X"\r\n\r\n[autoload]   \r\n'
+         b'foo="*res://foo.gd"\r\n'),
+        ("lf-comment",
+         b'[application]\nconfig/name="X"\n[autoload]  # autoloads\n'
+         b'foo="*res://foo.gd"\n'),
+        ("crlf-comment",
+         b'[application]\r\nconfig/name="X"\r\n[autoload]  # autoloads\r\n'
+         b'foo="*res://foo.gd"\r\n'),
+    ]
+    for name, raw in cases:
+        d = tmp_path / ("probe-" + name)
+        d.mkdir()
+        (d / "project.godot").write_bytes(raw)
+        rt.install_probe(d)
+        injected = (d / "project.godot").read_bytes()
+        nl = b"\r\n" if b"\r\n" in raw else b"\n"
+        lines = raw.splitlines(keepends=True)
+        header_end = None
+        for line in lines:
+            if line.lstrip().startswith(b"[autoload]"):
+                header_end = sum(len(x) for x in lines[:lines.index(line) + 1])
+                break
+        assert header_end is not None
+        expected = raw[:header_end] + probe_line + nl + raw[header_end:]
+        assert injected == expected, (name, injected, expected)
+        # Header bytes (including trailing whitespace/comment/newline) are exact.
+        assert injected.startswith(raw[:header_end])
+        assert raw in src.probe_original_candidates(injected)
+        entries = [{"path": "project.godot", "kind": "file",
+                    "sha256": sha256_bytes(raw), "mode": 0o644,
+                    "size": len(raw)}]
+        assert src.source_mismatches(d, entries) == []
+    # Header at EOF with trailing whitespace/comment and no trailing newline.
+    for name, raw, nl in (
+            ("eof-spaces-lf", b'[application]\nconfig/name="X"\n[autoload]   ', b"\n"),
+            ("eof-comment-crlf", b'[application]\r\nconfig/name="X"\r\n[autoload] # c', b"\r\n")):
+        d = tmp_path / ("probe-" + name)
+        d.mkdir()
+        (d / "project.godot").write_bytes(raw)
+        rt.install_probe(d)
+        injected = (d / "project.godot").read_bytes()
+        assert injected == raw + nl + probe_line + nl
+        assert raw in src.probe_original_candidates(injected)
+        entries = [{"path": "project.godot", "kind": "file",
+                    "sha256": sha256_bytes(raw), "mode": 0o644,
+                    "size": len(raw)}]
+        assert src.source_mismatches(d, entries) == []
+
+
+def test_rollback_material_failure_message_says_not_preserved(harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "material-message",
+                     {"label.txt": "old"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    (repo / "label.txt").write_text("new")
+    real_restore = sess.restore_snapshot
+    real_probe = sess.install_probe
+    real_wpf = sess.write_private_file
+
+    def fail_restore(backups):
+        return ["injected restore failure"]
+
+    def fail_probe(dir_):
+        real_probe(dir_)
+        if Path(dir_).resolve() == (sd / "source").resolve():
+            raise OSError("injected post-apply probe failure")
+
+    def fail_material_write(path, data, *a, **kw):
+        if "/rollback_material/" in str(path):
+            raise OSError("injected disk exhaustion")
+        return real_wpf(path, data, *a, **kw)
+
+    monkeypatch.setattr(sess, "restore_snapshot", fail_restore)
+    monkeypatch.setattr(sess, "install_probe", fail_probe)
+    monkeypatch.setattr(sess, "write_private_file", fail_material_write)
+    ctx = sess.CommandContext(cfg, "reload")
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_reload(ctx, SimpleNamespace(session_id=sid,
+                                             reuse_cache=False))
+    assert ei.value.code == "reload_rollback_failed"
+    assert ei.value.extra.get("rollback_material_preserved") is False
+    assert "rollback material not preserved" in ei.value.detail
+    assert "preserved" not in ei.value.detail.replace(
+        "not preserved", "")
+    st = read_state(harness, sid)
+    assert st["rollback_reconciliation"]["rollback_material_preserved"] is False
+    monkeypatch.setattr(sess, "restore_snapshot", real_restore)
+    monkeypatch.setattr(sess, "install_probe", real_probe)
+    monkeypatch.setattr(sess, "write_private_file", real_wpf)
+
+    # Formal-yield rollback message also reflects failed material persistence.
+    repo2 = make_repo(harness["authorized"], "material-message-formal",
+                      {"label.txt": "old"})
+    sid2, _ = start_session(harness, repo2)
+    (repo2 / "label.txt").write_text("new")
+    real_formal = sess.check_formal_demand
+    formal_after_apply = {"v": False}
+    real_apply = sess.apply_sync
+
+    def apply_then_arm(*a, **kw):
+        out = real_apply(*a, **kw)
+        formal_after_apply["v"] = True
+        return out
+
+    def formal_wrapper(cfg_):
+        if formal_after_apply["v"]:
+            return {"formal_demand": True,
+                    "blocked_by": "formal_render_owner",
+                    "owner_kind": "active", "owner_id": "formal-x",
+                    "detail": "formal demand after apply"}
+        return real_formal(cfg_)
+
+    monkeypatch.setattr(sess, "apply_sync", apply_then_arm)
+    monkeypatch.setattr(sess, "check_formal_demand", formal_wrapper)
+    monkeypatch.setattr(sess, "restore_snapshot", fail_restore)
+    monkeypatch.setattr(sess, "write_private_file", fail_material_write)
+    ctx2 = sess.CommandContext(cfg, "reload")
+    with pytest.raises(PreviewError) as ei2:
+        sess.cmd_reload(ctx2, SimpleNamespace(session_id=sid2,
+                                              reuse_cache=False))
+    assert ei2.value.code == "reload_rollback_failed"
+    assert ei2.value.extra.get("rollback_material_preserved") is False
+    assert "rollback material not preserved" in ei2.value.detail
+    monkeypatch.setattr(sess, "apply_sync", real_apply)
+    monkeypatch.setattr(sess, "check_formal_demand", real_formal)
+    monkeypatch.setattr(sess, "restore_snapshot", real_restore)
+    monkeypatch.setattr(sess, "install_probe", real_probe)
+    monkeypatch.setattr(sess, "write_private_file", real_wpf)
+
+    # PreviewError path also carries the aligned human-readable note.
+    repo3 = make_repo(harness["authorized"], "material-message-previewerr",
+                      {"label.txt": "old"})
+    sid3, _ = start_session(harness, repo3)
+    sd3 = session_dir(harness, sid3)
+    (repo3 / "label.txt").write_text("new")
+    real_formal3 = sess.check_formal_demand
+
+    def fail_probe_preview_error(dir_):
+        real_probe(dir_)
+        if Path(dir_).resolve() == (sd3 / "source").resolve():
+            raise PreviewError("probe_failed", "injected probe install failure",
+                               status="failed", blocked_by="source_boundary")
+
+    monkeypatch.setattr(sess, "install_probe", fail_probe_preview_error)
+    monkeypatch.setattr(sess, "restore_snapshot", fail_restore)
+    monkeypatch.setattr(sess, "write_private_file", fail_material_write)
+    monkeypatch.setattr(sess, "check_formal_demand", real_formal3)
+    ctx3 = sess.CommandContext(cfg, "reload")
+    with pytest.raises(PreviewError) as ei3:
+        sess.cmd_reload(ctx3, SimpleNamespace(session_id=sid3,
+                                              reuse_cache=False))
+    assert ei3.value.code == "probe_failed"
+    assert ei3.value.extra.get("rollback_material_preserved") is False
+    assert "rollback material not preserved" in ei3.value.detail
+    assert "rollback material not preserved" in str(ei3.value)

@@ -573,21 +573,37 @@ def has_probe_autoload(raw: bytes) -> bool:
     return _PROBE_LINE_BYTES in raw
 
 
+def _find_autoload_header(raw: bytes):
+    """Locate an actual [autoload] header line (not an inline comment)."""
+    token = b"[autoload]"
+    search = 0
+    while True:
+        idx = raw.find(token, search)
+        if idx < 0:
+            return None
+        line_start = raw.rfind(b"\n", 0, idx) + 1
+        prefix = raw[line_start:idx]
+        if prefix.strip() == b"":
+            nl_idx = raw.find(b"\n", idx + len(token))
+            if nl_idx < 0:
+                nl = b"\r\n" if b"\r\n" in raw else b"\n"
+                return line_start, len(raw), nl, False
+            nl = b"\r\n" if (nl_idx > 0 and
+                              raw[nl_idx - 1:nl_idx] == b"\r") else b"\n"
+            return line_start, nl_idx + 1, nl, True
+        search = idx + len(token)
+
+
 def inject_probe_bytes(raw: bytes) -> bytes:
     """Inject the preview autoload without newline/text normalization."""
     if _PROBE_LINE_BYTES in raw:
         return raw
-    idx = raw.find(b"[autoload]")
-    if idx >= 0:
-        after = idx + len(b"[autoload]")
-        if raw[after:after + 2] == b"\r\n":
-            nl, pos = b"\r\n", after + 2
-            return raw[:pos] + _PROBE_LINE_BYTES + nl + raw[pos:]
-        if raw[after:after + 1] == b"\n":
-            nl, pos = b"\n", after + 1
-            return raw[:pos] + _PROBE_LINE_BYTES + nl + raw[pos:]
-        nl = b"\r\n" if b"\r\n" in raw else b"\n"
-        return raw[:after] + nl + _PROBE_LINE_BYTES + nl + raw[after:]
+    header = _find_autoload_header(raw)
+    if header is not None:
+        _line_start, line_end, nl, had_nl = header
+        if had_nl:
+            return raw[:line_end] + _PROBE_LINE_BYTES + nl + raw[line_end:]
+        return raw + nl + _PROBE_LINE_BYTES + nl
     nl = b"\r\n" if b"\r\n" in raw else b"\n"
     out = raw
     if out and not out.endswith(b"\n"):

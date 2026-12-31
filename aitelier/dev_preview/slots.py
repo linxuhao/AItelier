@@ -20,7 +20,8 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-from .config import (Config, MAX_LEASE_SEC, MAX_TIMEOUT_SEC, PreviewError)
+from .config import (Config, MAX_LEASE_SEC, MAX_TIMEOUT_SEC, PreviewError,
+                     validate_preview_ledger_isolation)
 from .envelope import (open_private_lock_file, utc_iso,
                        validate_no_symlink_ancestors, write_private_dir)
 
@@ -311,11 +312,87 @@ class SlotLedger:
     def __init__(self, cfg: Config):
         self.cfg = cfg
 
+    def _validate_ledger_isolation(self) -> None:
+        validate_preview_ledger_isolation(
+            self.cfg.state_root, getattr(self.cfg, "formal_owners_db", None))
+
     def _ensure_root(self) -> None:
+        self._validate_ledger_isolation()
         write_private_dir(self.cfg.state_root)
 
+    def _prepare_ledger_file(self) -> None:
+        ledger = Path(self.cfg.ledger_path)
+        try:
+            lst = os.lstat(ledger)
+        except FileNotFoundError:
+            lst = None
+        except OSError as exc:
+            raise PreviewError(
+                "config_invalid",
+                f"preview slot ledger path is unsafe: {exc.strerror or exc}",
+                blocked_by="not_authorized") from exc
+        if lst is not None:
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                raise PreviewError(
+                    "config_invalid",
+                    "preview slot ledger path must be a private regular file",
+                    blocked_by="not_authorized")
+            if lst.st_nlink != 1:
+                raise PreviewError(
+                    "config_invalid",
+                    "hard-linked preview slot ledger refused",
+                    blocked_by="not_authorized")
+            try:
+                fd = os.open(str(ledger),
+                             os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError as exc:
+                raise PreviewError(
+                    "config_invalid",
+                    f"preview slot ledger open refused: {exc.strerror or exc}",
+                    blocked_by="not_authorized") from exc
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or \
+                        (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+                    raise PreviewError(
+                        "config_invalid",
+                        "preview slot ledger changed while opening",
+                        blocked_by="not_authorized")
+                os.fchmod(fd, 0o600)
+            except PreviewError:
+                raise
+            except OSError as exc:
+                raise PreviewError(
+                    "config_invalid",
+                    f"preview slot ledger validation failed: {exc.strerror or exc}",
+                    blocked_by="not_authorized") from exc
+            finally:
+                os.close(fd)
+            return
+        try:
+            fd = os.open(str(ledger),
+                         os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
+                         os.O_CLOEXEC, 0o600)
+        except OSError as exc:
+            raise PreviewError(
+                "config_invalid",
+                f"preview slot ledger create refused: {exc.strerror or exc}",
+                blocked_by="not_authorized") from exc
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.cfg.ledger_path, timeout=5.0)
+        self._validate_ledger_isolation()
+        self._prepare_ledger_file()
+        try:
+            conn = sqlite3.connect(self.cfg.ledger_path, timeout=5.0)
+        except sqlite3.Error as exc:
+            raise PreviewError(
+                "config_invalid",
+                f"preview slot ledger connect failed: {exc}",
+                blocked_by="not_authorized") from exc
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -344,6 +421,16 @@ class SlotLedger:
         return _Fence()
 
     def _init_locked(self, conn: sqlite3.Connection) -> None:
+        # Never create preview tables in a DB that already carries the formal
+        # owners ledger schema (alias/identity safety even via hardlinks/binds).
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='render_owners' LIMIT 1").fetchone()
+        if row is not None:
+            raise PreviewError(
+                "config_invalid",
+                "preview slot ledger contains formal render_owners table; refusing alias",
+                blocked_by="not_authorized")
         conn.executescript(_SCHEMA)
 
     @staticmethod
@@ -729,17 +816,22 @@ class SlotLedger:
             lease["lease_expires_utc"] = lease_expires_utc
         return owned
 
-    def release_checked(self, lease: dict, reason: str) -> dict:
+    def release_checked(self, lease: dict, reason: str,
+                        cancel_check=None) -> dict:
         """Atomically verify ownership/unexpired state and settle the row.
 
         Runs under the slot fence, samples the clock inside the fence, and
         returns the settled outcome: ``completed`` is True only when this exact
         owned, unexpired lease was transitioned to ``released`` with ``reason``.
         An expired owned row is settled truthfully to ``owner_lost`` (or
-        ``lease_expired_owner_gone``) and reported as not completed.
+        ``lease_expired_owner_gone``) and reported as not completed. If
+        ``cancel_check`` is set inside the fence (explicitly or on the lease),
+        the row is settled as ``cancelled/not rendered`` instead of completed.
         """
-        outcome = {"settled": False, "completed": False, "status": None,
-                   "reason": None, "owner_lost": False}
+        outcome = {"settled": False, "completed": False, "cancelled": False,
+                   "status": None, "reason": None, "owner_lost": False}
+        if cancel_check is None and isinstance(lease, dict):
+            cancel_check = lease.get("_cancel_check")
         with self._fence():
             now = time.time()
             conn = self._connect()
@@ -758,39 +850,58 @@ class SlotLedger:
                         outcome.update({
                             "settled": True,
                             "completed": False,
+                            "cancelled": False,
                             "status": cur["status"],
                             "reason": cur["reason"],
                             "owner_lost": cur["status"] == "owner_lost",
                         })
                     return outcome
+                cancelled = False
+                if cancel_check is not None:
+                    try:
+                        cancelled = bool(cancel_check())
+                    except Exception:
+                        cancelled = True
+                settle_reason = "cancelled/not rendered" if cancelled else reason
                 cur = conn.execute(
                     "UPDATE slots SET status='released', reason=?, ended_at=?, "
                     "lease_expires_at=? WHERE slot_id=? AND owner_id=? AND "
                     "session_id=? AND generation=? AND status='active'",
-                    (reason, now, now, lease["slot_id"], lease["owner_id"],
-                     lease.get("session_id"), lease.get("generation")))
+                    (settle_reason, now, now, lease["slot_id"],
+                     lease["owner_id"], lease.get("session_id"),
+                     lease.get("generation")))
                 if cur.rowcount != 1:
                     conn.rollback()
                     return outcome
                 conn.commit()
                 outcome.update({"settled": True,
-                                "completed": reason == "completed",
-                                "status": "released", "reason": reason,
+                                "completed": (settle_reason == "completed" and
+                                              not cancelled),
+                                "cancelled": cancelled,
+                                "status": "released",
+                                "reason": settle_reason,
                                 "owner_lost": False})
                 return outcome
             finally:
                 conn.close()
 
-    def release(self, lease: dict, reason: str) -> bool:
+    def release(self, lease: dict, reason: str, cancel_check=None) -> bool:
         """Checked release returning True only if settled as requested."""
+        if isinstance(lease, dict):
+            lease.pop("_settlement", None)
+            if cancel_check is not None:
+                lease["_cancel_check"] = cancel_check
         try:
             out = self.release_checked(lease, reason)
         except (OSError, sqlite3.Error, PreviewError, ValueError, OverflowError):
             return False
+        if isinstance(lease, dict) and isinstance(out, dict):
+            lease["_settlement"] = out
         return bool(out.get("settled") and out.get("status") == "released" and
                     out.get("reason") == reason)
 
     def release_session_slots(self, session_id: str, reason: str) -> int:
+        self._validate_ledger_isolation()
         if not self.cfg.ledger_path.exists():
             return 0
         with self._fence():
@@ -819,6 +930,7 @@ class SlotLedger:
                 conn.close()
 
     def clear_session_queue(self, session_id: str) -> None:
+        self._validate_ledger_isolation()
         if not self.cfg.ledger_path.exists():
             return
         with self._fence():
@@ -835,6 +947,7 @@ class SlotLedger:
         cfg = self.cfg
         out = {"capacity": cfg.slots, "used": 0, "slots": [], "queue": [],
                "queue_count": 0, "owner_lost": 0}
+        self._validate_ledger_isolation()
         if not cfg.ledger_path.exists():
             return out
         uri = "file:" + urllib.parse.quote(str(cfg.ledger_path)) + "?mode=ro"

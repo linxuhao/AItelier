@@ -230,20 +230,24 @@ def _read_private_regular(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def _committed_manifest_digest(session: dict) -> str | None:
-    digest = session.get("manifest_sha256")
-    if isinstance(digest, str) and digest:
-        return digest
-    src = session.get("source") or {}
-    digest = src.get("sync_manifest_sha256")
-    return digest if isinstance(digest, str) and digest else None
+def _committed_manifest_digest(session: dict) -> str:
+    top = session.get("manifest_sha256")
+    src = (session.get("source") or {}).get("sync_manifest_sha256")
+    if not isinstance(top, str) or not top:
+        raise _manifest_invalid(
+            "session record is missing top-level committed manifest digest")
+    if not isinstance(src, str) or not src:
+        raise _manifest_invalid(
+            "session record is missing source committed manifest digest")
+    if top != src:
+        raise _manifest_invalid(
+            "committed manifest digest fields disagree")
+    return top
 
 
 def _verify_committed_source(session: dict, sdir: Path, action: str) -> list[dict]:
     """Committed manifest digest/material and source must match byte-for-byte."""
     expected = _committed_manifest_digest(session)
-    if not expected:
-        raise _manifest_invalid("session has no committed manifest digest")
     raw, entries, digest = read_committed_manifest(
         sdir, expected_sha256=expected)
     marker = session.get("rollback_reconciliation") or {}
@@ -829,122 +833,153 @@ def cmd_check(ctx: CommandContext, args) -> dict:
             lease = _acquire_slot(ctx, session, sdir, "check_web",
                                   getattr(args, "timeout", None),
                                   generation=lease_gen)
-            with session_lock(sdir):
-                _fresh_state(sdir, session)
-                ctx.session = session
-                formal = check_formal_demand(cfg)
-                if formal.get("formal_demand"):
-                    ctx.ledger.release(lease, "formal_demand_parked")
-                    lease = None
-                    park_session(cfg, ctx.ledger, session, sdir, formal)
+            released = False
+            try:
+                with session_lock(sdir):
+                    _fresh_state(sdir, session)
                     ctx.session = session
-                    raise _formal_error(formal)
-                if int(session.get("generation") or 0) != lease.get("generation"):
-                    ctx.ledger.release(lease, "stale_generation/not rendered")
-                    lease = None
-                    raise PreviewError(
-                        "stale_generation",
-                        "session generation changed before Web export",
-                        blocked_by="stale_generation", status="refused",
-                        error="preview source is stale")
-                if not ctx.ledger.lease_owned(lease):
-                    lease = None
-                    raise PreviewError(
-                        "slot_lost", "preview slot lease is no longer owned",
-                        blocked_by="preview_render_slot", status="refused",
-                        error="preview slot lease lost")
-                hb = HeartbeatThread(ctx.ledger, lease).start()
-                hb_stopped = False
-                released = False
-
-                def stop_hb():
-                    nonlocal hb_stopped
-                    if not hb_stopped:
-                        hb_stopped = True
-                        hb.stop()
-
-                def remove_web_evidence():
-                    _unseal_and_remove(sdir / "evidence" / "web")
-
-                try:
-                    lease_check = lambda: (not hb.lost.is_set() and
-                                           ctx.ledger.lease_owned(lease))
-                    if not lease_check():
+                    formal = check_formal_demand(cfg)
+                    if formal.get("formal_demand"):
+                        ctx.ledger.release_checked(lease, "formal_demand_parked")
+                        released = True
+                        lease = None
+                        park_session(cfg, ctx.ledger, session, sdir, formal)
+                        ctx.session = session
+                        raise _formal_error(formal)
+                    if int(session.get("generation") or 0) != lease.get("generation"):
+                        ctx.ledger.release_checked(
+                            lease, "stale_generation/not rendered")
+                        released = True
+                        lease = None
+                        raise PreviewError(
+                            "stale_generation",
+                            "session generation changed before Web export",
+                            blocked_by="stale_generation", status="refused",
+                            error="preview source is stale")
+                    if not ctx.ledger.lease_owned(lease):
+                        ctx.ledger.release_checked(lease, "failed/not rendered")
+                        released = True
+                        lease = None
                         raise PreviewError(
                             "slot_lost", "preview slot lease is no longer owned",
                             blocked_by="preview_render_slot", status="refused",
                             error="preview slot lease lost")
+                    hb = HeartbeatThread(ctx.ledger, lease).start()
+                    hb_stopped = False
+
+                    def stop_hb():
+                        nonlocal hb_stopped
+                        if not hb_stopped:
+                            hb_stopped = True
+                            hb.stop()
+
+                    def remove_web_evidence():
+                        _unseal_and_remove(sdir / "evidence" / "web")
+
                     try:
-                        web_res = run_web_export(
-                            cfg, sdir, proj, stage / "home",
-                            cancel=ctx.cancel,
-                            formal_check=lambda: check_formal_demand(cfg),
-                            lease_check=lease_check)
-                    except RequestCancelled:
+                        lease_check = lambda: (not hb.lost.is_set() and
+                                               ctx.ledger.lease_owned(lease))
+                        if not lease_check():
+                            raise PreviewError(
+                                "slot_lost",
+                                "preview slot lease is no longer owned",
+                                blocked_by="preview_render_slot",
+                                status="refused",
+                                error="preview slot lease lost")
+                        try:
+                            web_res = run_web_export(
+                                cfg, sdir, proj, stage / "home",
+                                cancel=ctx.cancel,
+                                formal_check=lambda: check_formal_demand(cfg),
+                                lease_check=lease_check)
+                        except RequestCancelled:
+                            stop_hb()
+                            remove_web_evidence()
+                            ctx.ledger.release_checked(
+                                lease, "cancelled/not rendered")
+                            released = True
+                            raise PreviewError(
+                                "cancelled",
+                                "cancelled/not rendered; Web check stopped",
+                                blocked_by="cancelled", status="refused",
+                                error="preview request cancelled", exit_code=130)
+                        except FormalPark as exc:
+                            stop_hb()
+                            remove_web_evidence()
+                            ctx.ledger.release_checked(
+                                lease, "formal_demand_parked")
+                            released = True
+                            ctx.session = session
+                            park_session(cfg, ctx.ledger, session, sdir,
+                                         exc.formal)
+                            ctx.session = session
+                            raise _formal_error(exc.formal, exc.waited_sec,
+                                                exc.wait_timeout_sec)
+                        except PreviewError as exc:
+                            stop_hb()
+                            remove_web_evidence()
+                            ctx.ledger.release_checked(
+                                lease, "cancelled/not rendered"
+                                if exc.code == "cancelled"
+                                else "failed/not rendered")
+                            released = True
+                            raise
                         stop_hb()
-                        remove_web_evidence()
-                        ctx.ledger.release_checked(lease, "cancelled/not rendered")
+                        # Recheck cancellation after heartbeat shutdown and
+                        # before atomic completion.
+                        if ctx.cancel is not None and ctx.cancel.is_set():
+                            remove_web_evidence()
+                            ctx.ledger.release_checked(
+                                lease, "cancelled/not rendered")
+                            released = True
+                            raise PreviewError(
+                                "cancelled",
+                                "cancelled/not rendered; Web check cancelled before completion",
+                                blocked_by="cancelled", status="refused",
+                                error="preview request cancelled", exit_code=130)
+                        if hb.lost.is_set():
+                            remove_web_evidence()
+                            ctx.ledger.release_checked(
+                                lease, "failed/not rendered")
+                            released = True
+                            raise PreviewError(
+                                "slot_lost",
+                                "preview slot lease heartbeat was lost",
+                                blocked_by="preview_render_slot",
+                                status="refused",
+                                error="preview slot lease lost")
+                        lease["_cancel_check"] = (
+                            ctx.cancel.is_set if ctx.cancel is not None else None)
+                        completed_ok = ctx.ledger.release(lease, "completed")
                         released = True
-                        raise PreviewError(
-                            "cancelled", "cancelled/not rendered; Web check stopped",
-                            blocked_by="cancelled", status="refused",
-                            error="preview request cancelled", exit_code=130)
-                    except FormalPark as exc:
+                        outcome = lease.get("_settlement") or {}
+                        if isinstance(outcome, dict) and outcome.get("cancelled"):
+                            remove_web_evidence()
+                            raise PreviewError(
+                                "cancelled",
+                                "cancelled/not rendered; Web check cancelled during final settlement",
+                                blocked_by="cancelled", status="refused",
+                                error="preview request cancelled", exit_code=130)
+                        if not (completed_ok and
+                                (not isinstance(outcome, dict) or
+                                 outcome.get("completed", True))):
+                            remove_web_evidence()
+                            raise PreviewError(
+                                "slot_lost",
+                                "preview slot lease expired or was lost before Web result commit",
+                                blocked_by="preview_render_slot",
+                                status="refused",
+                                error="preview slot lease lost")
+                    finally:
                         stop_hb()
-                        remove_web_evidence()
-                        ctx.ledger.release_checked(lease, "formal_demand_parked")
-                        released = True
-                        ctx.session = session
-                        park_session(cfg, ctx.ledger, session, sdir, exc.formal)
-                        ctx.session = session
-                        raise _formal_error(exc.formal, exc.waited_sec,
-                                            exc.wait_timeout_sec)
-                    except PreviewError as exc:
-                        stop_hb()
-                        remove_web_evidence()
-                        ctx.ledger.release_checked(
-                            lease, "cancelled/not rendered"
-                            if exc.code == "cancelled"
-                            else "failed/not rendered")
-                        released = True
-                        raise
-                    stop_hb()
-                    # Recheck cancellation after heartbeat shutdown and before
-                    # atomic completion.
-                    if ctx.cancel is not None and ctx.cancel.is_set():
-                        remove_web_evidence()
-                        ctx.ledger.release_checked(lease, "cancelled/not rendered")
-                        released = True
-                        raise PreviewError(
-                            "cancelled",
-                            "cancelled/not rendered; Web check cancelled before completion",
-                            blocked_by="cancelled", status="refused",
-                            error="preview request cancelled", exit_code=130)
-                    if hb.lost.is_set():
-                        remove_web_evidence()
-                        ctx.ledger.release_checked(lease, "failed/not rendered")
-                        released = True
-                        raise PreviewError(
-                            "slot_lost",
-                            "preview slot lease heartbeat was lost",
-                            blocked_by="preview_render_slot",
-                            status="refused",
-                            error="preview slot lease lost")
-                    completed_ok = ctx.ledger.release(lease, "completed")
+                        if not released and lease is not None:
+                            ctx.ledger.release_checked(
+                                lease, "failed/not rendered")
+                            released = True
+            finally:
+                if not released and lease is not None:
+                    ctx.ledger.release_checked(lease, "failed/not rendered")
                     released = True
-                    if not completed_ok:
-                        remove_web_evidence()
-                        raise PreviewError(
-                            "slot_lost",
-                            "preview slot lease expired or was lost before Web result commit",
-                            blocked_by="preview_render_slot",
-                            status="refused",
-                            error="preview slot lease lost")
-                finally:
-                    stop_hb()
-                    if not released and lease is not None:
-                        ctx.ledger.release_checked(lease, "failed/not rendered")
-                        released = True
         if not compile_res["compile_ok"]:
             first = compile_res["errors"][0] if compile_res["errors"] else {}
             loc = ""
@@ -1207,10 +1242,16 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
             old_residual = bool(
                 old_rt.get("residual_unconfirmed") or
                 old_rt.get("residual_processes") or
-                old_rt.get("residual_records") or
+                old_rt.get("residual_records"))
+            # A live old runtime that was never stopped still has actual
+            # recorded processes to stop; a confirmed old stop means its old
+            # process list is gone and must not invent residual state.
+            old_unstopped = (not old_stop_attempted) and bool(
                 old_rt.get("processes") or old_rt.get("pid"))
+            unconfirmed_stop = bool(old_stop_attempted and not old_stopped)
             has_process_residual = bool(
-                residual_records or residual_procs or old_residual)
+                residual_records or residual_procs or old_residual or
+                old_unstopped or unconfirmed_stop)
             rt = dict(session.get("runtime") or {})
             rt.update({"state": "failed", "rollback_failed": True,
                        "rollback_errors": errors[:8],
@@ -1334,9 +1375,11 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
         errors, material_ok = rollback("formal_demand",
                                        formal=formal_exc.formal)
         if errors:
+            material_text = ("rollback material preserved" if material_ok
+                             else "rollback material not preserved")
             err = PreviewError(
                 "reload_rollback_failed",
-                "reload formal rollback had errors; rollback material preserved",
+                "reload formal rollback had errors; " + material_text,
                 status="failed", blocked_by="owner_lost_requires_reconciliation",
                 needs_reconciliation=True,
                 extra={"generation": old_gen,
@@ -1359,6 +1402,15 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
                 exc.extra["rollback_errors"] = errors[:8]
                 exc.extra["rollback_material_preserved"] = material_ok
                 exc.extra["previous_generation_preserved"] = False
+                if not material_ok:
+                    old_detail = getattr(exc, "detail", None) or str(exc)
+                    note = "rollback material not preserved"
+                    if note not in old_detail:
+                        new_detail = (f"{old_detail}; {note}" if old_detail
+                                      else note)
+                        exc.detail = new_detail
+                        exc.error = new_detail
+                        exc.args = (new_detail,)
                 if launch_residual_records or launch_residual_procs:
                     exc.extra["residual_records"] = launch_residual_records
                     exc.extra["residual_processes"] = launch_residual_procs
@@ -1366,9 +1418,11 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
                 exc.blocked_by = "owner_lost_requires_reconciliation"
                 setattr(exc, "_keep_stage", True)
                 raise
+            material_text = ("rollback material preserved" if material_ok
+                             else "rollback material not preserved")
             wrapped = PreviewError(
                 "reload_rollback_failed",
-                "reload rollback had errors; rollback material preserved",
+                "reload rollback had errors; " + material_text,
                 status="failed", blocked_by="owner_lost_requires_reconciliation",
                 needs_reconciliation=True,
                 extra={"generation": old_gen,
@@ -2269,6 +2323,10 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                     error="preview slot lease lost")
             if ctx.cancel is not None and ctx.cancel.is_set():
                 handle_cancel_now()
+            # Cancellation is checked atomically inside the final settlement
+            # fence too (cancel set while acquiring the release fence).
+            lease["_cancel_check"] = (ctx.cancel.is_set
+                                      if ctx.cancel is not None else None)
             try:
                 completed_ok = ctx.ledger.release(lease, "completed")
             except BaseException:
@@ -2281,7 +2339,22 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                     blocked_by="preview_render_slot", status="refused",
                     error="preview slot lease lost")
             released = True
-            if not completed_ok:
+            outcome = lease.get("_settlement") or {}
+            if isinstance(outcome, dict) and outcome.get("cancelled"):
+                _stop_observation_runtime(
+                    ctx, session, sdir, expected, "cancelled",
+                    expected_revision)
+                ctx.session = session
+                _remove_shots(shots)
+                cleanup_tmp()
+                raise PreviewError(
+                    "cancelled",
+                    "cancelled/not rendered; observation cancelled during final settlement",
+                    blocked_by="cancelled", status="refused",
+                    error="preview request cancelled", exit_code=130)
+            if not (completed_ok and
+                    (not isinstance(outcome, dict) or
+                     outcome.get("completed", True))):
                 _remove_shots(shots)
                 cleanup_tmp()
                 raise PreviewError(
@@ -2289,7 +2362,12 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                     "preview slot lease expired or was lost before completion",
                     blocked_by="preview_render_slot", status="refused",
                     error="preview slot lease lost")
-            session["evidence_seq"] = new_evidence_seq
+            # Another concurrent observation may have committed evidence while
+            # this request stopped its heartbeat; advance from fresh state so
+            # its sequence is never overwritten by a stale local snapshot.
+            fresh_seq = int(session.get("evidence_seq") or 0)
+            session["evidence_seq"] = max(fresh_seq + len(shots),
+                                          new_evidence_seq)
             ctx.session = session
             try:
                 save_state(sdir, session)

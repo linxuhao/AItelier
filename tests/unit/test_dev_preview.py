@@ -8221,3 +8221,300 @@ def test_health_reports_ledger_errors_instead_of_zero_counts(harness, tmp_path):
     assert ledger2.read_bytes() == data2
     assert stat.S_IMODE(ledger2.stat().st_mode) == mode2
     assert ledger2.stat().st_mtime_ns == mtime2
+
+
+def test_preview_paths_never_alias_render_effect_lock(
+        harness, monkeypatch, tmp_path):
+    from dataclasses import replace
+    from aitelier.dev_preview import config as cfgmod
+    from aitelier.dev_preview import slots as slots_mod
+    from aitelier.dev_preview.config import PreviewError
+    from aitelier.dev_preview.slots import SlotLedger
+
+    base = _inproc_cfg(monkeypatch, harness)
+    for k, v in harness["env"].items():
+        monkeypatch.setenv(k, str(v))
+
+    def expect_refusal_and_untouched(cfg_env, cfg_bad, target: Path):
+        data = target.read_bytes()
+        mode = stat.S_IMODE(target.stat().st_mode)
+        mtime = target.stat().st_mtime_ns
+        for k, v in cfg_env.items():
+            if v is None:
+                monkeypatch.delenv(k, raising=False)
+            else:
+                monkeypatch.setenv(k, str(v))
+
+        def no_open_or_flock(call_fn):
+            opened = []
+            flock_calls = []
+            real_open = os.open
+            real_flock = slots_mod.fcntl.flock
+
+            def spy_open(path, flags, *a, **kw):
+                if os.path.abspath(str(path)) == os.path.abspath(str(target)):
+                    opened.append(str(path))
+                return real_open(path, flags, *a, **kw)
+
+            def spy_flock(fd, op):
+                flock_calls.append((fd, op))
+                return real_flock(fd, op)
+
+            monkeypatch.setattr(os, "open", spy_open)
+            monkeypatch.setattr(slots_mod.fcntl, "flock", spy_flock)
+            try:
+                with pytest.raises(PreviewError) as ei:
+                    call_fn()
+            finally:
+                monkeypatch.setattr(os, "open", real_open)
+                monkeypatch.setattr(slots_mod.fcntl, "flock", real_flock)
+            assert ei.value.code == "config_invalid"
+            assert ei.value.blocked_by == "not_authorized"
+            assert opened == [] and flock_calls == []
+
+        no_open_or_flock(cfgmod.load_config)
+        no_open_or_flock(lambda: SlotLedger(cfg_bad).acquire(
+            session_id="dp_" + "9" * 16, generation=1, action="look",
+            timeout=1, cancel_check=lambda: False,
+            formal_check=lambda: {"formal_demand": False}))
+        cp = cli(harness, "health", env_override=dict(cfg_env))
+        env = parse_single(cp)
+        assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+        assert target.read_bytes() == data
+        assert stat.S_IMODE(target.stat().st_mode) == mode
+        assert target.stat().st_mtime_ns == mtime
+
+    # 1) Explicit GODOT_RENDER_EFFECT_LOCK configured as preview fence path.
+    root = tmp_path / "render-effect-as-fence"
+    root.mkdir()
+    fence_lock = root / "preview-slots.lock"
+    fence_lock.write_bytes(b"FORMAL-RENDER-EFFECT-LOCK\n")
+    fence_lock.chmod(0o644)
+    env1 = {
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(root),
+        "GODOT_RENDER_EFFECT_LOCK": str(fence_lock),
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(harness["owners_db"]),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(harness["lock"]),
+    }
+    expect_refusal_and_untouched(
+        env1, replace(base, state_root=root, render_effect_lock=fence_lock),
+        fence_lock)
+
+    # 2) Explicit render-effect lock configured as preview ledger path.
+    lroot = tmp_path / "render-effect-as-ledger"
+    lroot.mkdir()
+    ledger_lock = lroot / "preview-slots.sqlite3"
+    ledger_lock.write_bytes(b"FORMAL-RENDER-EFFECT-LEDGER\n")
+    ledger_lock.chmod(0o644)
+    env2 = {
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(lroot),
+        "GODOT_RENDER_EFFECT_LOCK": str(ledger_lock),
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(harness["owners_db"]),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(harness["lock"]),
+    }
+    expect_refusal_and_untouched(
+        env2, replace(base, state_root=lroot, render_effect_lock=ledger_lock),
+        ledger_lock)
+
+    # 3) Explicit render-effect lock configured as each SQLite aux path.
+    for i, suffix in enumerate(("-journal", "-wal", "-shm")):
+        aroot = tmp_path / f"render-effect-as-aux-{i}"
+        aroot.mkdir()
+        aux_lock = Path(str(aroot / "preview-slots.sqlite3") + suffix)
+        aux_lock.write_bytes(f"FORMAL-RENDER-EFFECT-{suffix}\n".encode())
+        aux_lock.chmod(0o644)
+        env_aux = {
+            "AITELIER_DEV_PREVIEW_STATE_ROOT": str(aroot),
+            "GODOT_RENDER_EFFECT_LOCK": str(aux_lock),
+            "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(harness["owners_db"]),
+            "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(harness["lock"]),
+        }
+        expect_refusal_and_untouched(
+            env_aux,
+            replace(base, state_root=aroot, render_effect_lock=aux_lock),
+            aux_lock)
+
+    # 4) Derived default Path(formal_owners_db).with_name("render-effect.lock")
+    # aliased by preview fence symlink and preview ledger aux symlink.
+    formal_root = tmp_path / "render-derived-formal"
+    formal_root.mkdir()
+    formal_db = formal_root / "owners.sqlite3"
+    create_formal_db(formal_db)
+    formal_lock = formal_root / "deployment-admission.lock"
+    formal_lock.write_bytes(b"FORMAL-DEPLOY-LOCK\n")
+    derived_render = formal_root / "render-effect.lock"
+    derived_render.write_bytes(b"DERIVED-RENDER-EFFECT-LOCK\n")
+    derived_render.chmod(0o644)
+
+    dr_root = tmp_path / "render-derived-fence-state"
+    dr_root.mkdir()
+    os.symlink(str(derived_render), str(dr_root / "preview-slots.lock"))
+    env_drv = {
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(dr_root),
+        "GODOT_RENDER_EFFECT_LOCK": None,
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(formal_db),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(formal_lock),
+    }
+    expect_refusal_and_untouched(
+        env_drv,
+        replace(base, state_root=dr_root, formal_owners_db=formal_db,
+                deployment_lock=formal_lock, render_effect_lock=None),
+        derived_render)
+
+    dra_root = tmp_path / "render-derived-aux-state"
+    dra_root.mkdir()
+    os.symlink(str(derived_render),
+               str(dra_root / "preview-slots.sqlite3-journal"))
+    env_dra = {
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(dra_root),
+        "GODOT_RENDER_EFFECT_LOCK": None,
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(formal_db),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(formal_lock),
+    }
+    expect_refusal_and_untouched(
+        env_dra,
+        replace(base, state_root=dra_root, formal_owners_db=formal_db,
+                deployment_lock=formal_lock, render_effect_lock=None),
+        derived_render)
+
+
+def test_park_session_enospc_save_still_attempts_ledger_cleanup(
+        harness, monkeypatch):
+    import errno
+    from aitelier.dev_preview import session as sess
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "park-enospc",
+                     {"label.txt": "pen"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    assert cli(harness, "look", sid).returncode == 0
+    pids = [p["pid"] for p in read_state(harness, sid)["runtime"]["processes"]]
+    assert pids and all(pid_alive(p) for p in pids)
+    ledger = sess.SlotLedger(cfg)
+    calls = {"release": 0, "clear": 0}
+    real_rel = ledger.release_session_slots
+    real_clr = ledger.clear_session_queue
+
+    def spy_rel(*a, **kw):
+        calls["release"] += 1
+        return real_rel(*a, **kw)
+
+    def spy_clr(*a, **kw):
+        calls["clear"] += 1
+        return real_clr(*a, **kw)
+
+    monkeypatch.setattr(ledger, "release_session_slots", spy_rel)
+    monkeypatch.setattr(ledger, "clear_session_queue", spy_clr)
+    real_save = sess.save_state
+
+    def fail_save(sdir, session):
+        raise OSError(errno.ENOSPC, "injected park ENOSPC")
+
+    monkeypatch.setattr(sess, "save_state", fail_save)
+    formal = {"formal_demand": True, "blocked_by": "formal_render_owner",
+              "owner_kind": "active", "owner_id": "formal-enospc",
+              "detail": "formal demand for park ENOSPC test"}
+    with pytest.raises(OSError) as ei:
+        sess.park_session(cfg, ledger, read_state(harness, sid), sd, formal)
+    assert ei.value.errno == errno.ENOSPC
+    assert calls == {"release": 1, "clear": 1}
+    assert all(not pid_alive(p) for p in pids)
+    monkeypatch.setattr(sess, "save_state", real_save)
+    cp = cli(harness, "stop", sid)
+    assert cp.returncode == 0 and parse_single(cp)["ok"] is True
+
+
+def test_watcher_formal_park_enospc_save_still_attempts_ledger_cleanup(
+        harness, monkeypatch):
+    import errno
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview import slots as slots_mod
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "watch-enospc",
+                     {"label.txt": "wen"})
+    sid, _ = start_session(harness, repo)
+    st0 = read_state(harness, sid)
+    pids = [p["pid"] for p in st0["runtime"]["processes"]]
+    assert pids and all(pid_alive(p) for p in pids)
+    watcher_pid = next(p["pid"] for p in st0["runtime"]["processes"]
+                       if p["role"] == "watcher")
+    assert cli(harness, "look", sid).returncode == 0
+    token = "watcher-enospc-test-token-123456"
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_WATCH_TOKEN", token)
+    calls = {"release": 0, "clear": 0}
+    orig_rel = slots_mod.SlotLedger.release_session_slots
+    orig_clr = slots_mod.SlotLedger.clear_session_queue
+
+    def spy_rel(self, *a, **kw):
+        calls["release"] += 1
+        return orig_rel(self, *a, **kw)
+
+    def spy_clr(self, *a, **kw):
+        calls["clear"] += 1
+        return orig_clr(self, *a, **kw)
+
+    monkeypatch.setattr(slots_mod.SlotLedger, "release_session_slots", spy_rel)
+    monkeypatch.setattr(slots_mod.SlotLedger, "clear_session_queue", spy_clr)
+    monkeypatch.setattr(sess, "_watch_load_registered",
+                        lambda cfg_, sid_, token_: read_state(harness, sid))
+    monkeypatch.setattr(sess, "_watch_record_matches",
+                        lambda rec, cfg_, sid_, token_: True)
+    formal = {"formal_demand": True, "blocked_by": "formal_render_owner",
+              "owner_kind": "active", "owner_id": "formal-watch-enospc",
+              "detail": "formal demand for watcher ENOSPC test"}
+    monkeypatch.setattr(sess, "check_formal_demand", lambda cfg_: formal)
+    save_attempts = []
+
+    def fail_save(sdir, session):
+        save_attempts.append(1)
+        raise OSError(errno.ENOSPC, "injected watcher ENOSPC")
+
+    monkeypatch.setattr(sess, "save_state", fail_save)
+    class StopWatchLoop(BaseException):
+        pass
+    real_sleep = time.sleep
+
+    def stop_sleep(_sec):
+        if save_attempts:
+            raise StopWatchLoop()
+        return real_sleep(_sec)
+
+    monkeypatch.setattr(sess.time, "sleep", stop_sleep)
+    with pytest.raises(StopWatchLoop):
+        sess.watch_main([sid])
+    monkeypatch.setattr(sess.time, "sleep", real_sleep)
+    assert save_attempts
+    assert calls == {"release": 1, "clear": 1}
+    assert all(not pid_alive(p) for p in pids if p != watcher_pid)
+    cp = cli(harness, "stop", sid)
+    assert cp.returncode == 0 and parse_single(cp)["ok"] is True
+
+
+def test_health_rejects_incompatible_ledger_schema(harness, tmp_path):
+    root = tmp_path / "health-bad-schema"
+    root.mkdir()
+    ledger = root / "preview-slots.sqlite3"
+    conn = sqlite3.connect(ledger)
+    try:
+        conn.executescript(
+            "CREATE TABLE slots (slot_id INTEGER PRIMARY KEY);"
+            "CREATE TABLE queue (id INTEGER PRIMARY KEY);")
+        conn.commit()
+    finally:
+        conn.close()
+    ledger.chmod(0o644)
+    data = ledger.read_bytes()
+    mode = stat.S_IMODE(ledger.stat().st_mode)
+    mtime = ledger.stat().st_mtime_ns
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(root)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["ok"] is False
+    assert env["refusal"]["code"] == "ledger_schema_invalid"
+    assert env["result"]["ledger_error"]["code"] == "ledger_schema_invalid"
+    assert "slots" not in env["result"]
+    assert ledger.read_bytes() == data
+    assert stat.S_IMODE(ledger.stat().st_mode) == mode
+    assert ledger.stat().st_mtime_ns == mtime

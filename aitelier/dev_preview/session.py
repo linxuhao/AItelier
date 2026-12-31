@@ -525,10 +525,15 @@ def park_session(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
                 new_rt["parked_owner_id"] = formal.get("owner_id")
         session["runtime"] = new_rt
         _bump_lifecycle(session)
-        # Persist confirmed process stop before any best-effort ledger cleanup.
-        save_state(sdir, session)
-        released, refusal = _best_effort_ledger_cleanup(
-            ledger, sid, "formal_demand_parked")
+        # Persist confirmed process stop before any best-effort ledger cleanup;
+        # attempt cleanup even if that save fails (original error propagates).
+        released = 0
+        refusal = None
+        try:
+            save_state(sdir, session)
+        finally:
+            released, refusal = _best_effort_ledger_cleanup(
+                ledger, sid, "formal_demand_parked")
         session["ledger_cleanup_ok"] = refusal is None
         if refusal is not None:
             session["ledger_refusal"] = refusal.refusal()
@@ -3042,10 +3047,15 @@ def watch_main(argv: list[str]) -> int:
                     _bump_lifecycle(fresh)
                     # Persist confirmed process stop before best-effort ledger
                     # cleanup; a ledger refusal must never lose the stop state.
-                    save_state(sdir, fresh)
-                    ledger = SlotLedger(cfg)
-                    _rel, refusal = _best_effort_ledger_cleanup(
-                        ledger, sid, "formal_demand_parked")
+                    # Cleanup is still attempted if the first save fails, and
+                    # the original save error is preserved.
+                    refusal = None
+                    try:
+                        save_state(sdir, fresh)
+                    finally:
+                        ledger = SlotLedger(cfg)
+                        _rel, refusal = _best_effort_ledger_cleanup(
+                            ledger, sid, "formal_demand_parked")
                     fresh["ledger_cleanup_ok"] = refusal is None
                     if refusal is not None:
                         fresh["ledger_refusal"] = refusal.refusal()

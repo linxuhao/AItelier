@@ -149,6 +149,7 @@ class Config:
     log_tail_bytes: int
     action_max: int
     export_templates_dir: str | None
+    render_effect_lock: Path | None = None
 
     @property
     def sessions_dir(self) -> Path:
@@ -244,6 +245,7 @@ def _same_parent_sidecar(preview_base: Path, formal: Path) -> bool:
 def validate_preview_ledger_isolation(state_root: Path,
                                       formal_owners_db: Path | None,
                                       deployment_lock: Path | None = None,
+                                      render_effect_lock: Path | None = None,
                                       fence_path: Path | None = None,
                                       ledger_path: Path | None = None) -> Path:
     """Validate preview ledger/fence/aux paths before any preview open/lock."""
@@ -256,6 +258,17 @@ def validate_preview_ledger_isolation(state_root: Path,
         formals.append(("formal owners database", Path(formal_owners_db)))
     if deployment_lock is not None:
         formals.append(("formal deployment lock", Path(deployment_lock)))
+    if render_effect_lock is None and formal_owners_db is not None:
+        try:
+            render_effect_lock = Path(formal_owners_db).with_name(
+                "render-effect.lock")
+        except ValueError as exc:
+            raise PreviewError(
+                "config_invalid",
+                "derived render-effect lock path is invalid for formal ledger path",
+                blocked_by="not_authorized") from exc
+    if render_effect_lock is not None:
+        formals.append(("formal render-effect lock", Path(render_effect_lock)))
     entries = _preview_path_entries(ledger, fence)
     try:
         from .envelope import validate_no_symlink_ancestors
@@ -392,6 +405,17 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
                 "config_invalid",
                 "derived deployment lock path is invalid for formal ledger path",
                 blocked_by="not_authorized") from exc
+    explicit_render_lock = os.environ.get("GODOT_RENDER_EFFECT_LOCK")
+    if explicit_render_lock:
+        render_lock = explicit_render_lock
+    else:
+        try:
+            render_lock = str(formal_owners_db.with_name("render-effect.lock"))
+        except ValueError as exc:
+            raise PreviewError(
+                "config_invalid",
+                "derived render-effect lock path is invalid for formal ledger path",
+                blocked_by="not_authorized") from exc
     slots = _env_int("AITELIER_PREVIEW_SLOTS", 1)
     if slots < 1 or slots > 2:
         raise PreviewError(
@@ -458,9 +482,10 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
         raise PreviewError("config_invalid", "log tail bytes must be >= 0",
                            blocked_by="not_authorized")
     deployment_lock = _formal_path(lock, "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK")
+    render_effect_lock = _formal_path(render_lock, "GODOT_RENDER_EFFECT_LOCK")
     try:
-        validate_preview_ledger_isolation(state_root, formal_owners_db,
-                                          deployment_lock)
+        validate_preview_ledger_isolation(
+            state_root, formal_owners_db, deployment_lock, render_effect_lock)
     except PreviewError:
         if not allow_invalid_preview:
             raise
@@ -473,6 +498,7 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
         project_id=project_id,
         formal_owners_db=formal_owners_db,
         deployment_lock=deployment_lock,
+        render_effect_lock=render_effect_lock,
         godot_bin=os.environ.get("GODOT_BIN") or "godot",
         xvfb_bin=os.environ.get("AITELIER_DEV_PREVIEW_XVFB_BIN") or "Xvfb",
         engine_image_digest=(os.environ.get("AITELIER_DEV_PREVIEW_ENGINE_IMAGE_DIGEST") or None),

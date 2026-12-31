@@ -319,6 +319,33 @@ def _has_formal_owners_table(conn: sqlite3.Connection) -> bool:
     return False
 
 
+_SLOTS_REQUIRED_COLUMNS = frozenset({
+    "slot_id", "status", "owner_id", "worker_id", "session_id", "pid",
+    "boot_id", "process_start_ticks", "lease_expires_at", "heartbeat_at",
+    "generation", "reason", "operation_id", "action", "started_at",
+    "ended_at",
+})
+_QUEUE_REQUIRED_COLUMNS = frozenset({
+    "id", "waiter_id", "session_id", "owner_id", "worker_id", "action",
+    "created_at", "expires_at",
+})
+
+
+def _validate_preview_ledger_schema(conn: sqlite3.Connection) -> None:
+    """Require the full preview slots/queue schema before trusting rows."""
+    for table, required in (("slots", _SLOTS_REQUIRED_COLUMNS),
+                            ("queue", _QUEUE_REQUIRED_COLUMNS)):
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        columns = {str(r[1]).casefold() for r in rows if len(r) > 1}
+        missing = sorted(required - columns)
+        if missing:
+            raise PreviewError(
+                "ledger_schema_invalid",
+                f"preview slot ledger schema is incompatible: table {table} "
+                f"missing required column(s): {', '.join(missing[:8])}",
+                status="failed", blocked_by="preview_render_slot")
+
+
 class SlotLedger:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -328,6 +355,7 @@ class SlotLedger:
             self.cfg.state_root,
             getattr(self.cfg, "formal_owners_db", None),
             getattr(self.cfg, "deployment_lock", None),
+            getattr(self.cfg, "render_effect_lock", None),
             fence_path=Path(self.cfg.fence_path),
             ledger_path=Path(self.cfg.ledger_path))
 
@@ -1019,6 +1047,7 @@ class SlotLedger:
                         "config_invalid",
                         "preview slot ledger contains formal render_owners table; refusing alias",
                         blocked_by="not_authorized")
+                _validate_preview_ledger_schema(conn)
                 rows = conn.execute(
                     "SELECT * FROM slots ORDER BY slot_id").fetchall()
                 qrows = conn.execute(

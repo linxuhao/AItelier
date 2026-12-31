@@ -357,11 +357,12 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
             "not_authorized",
             "missing verified caller identity configuration: " + ", ".join(missing),
             blocked_by="not_authorized")
+    home = Path(os.path.abspath(str(data_home())))
     state_raw = os.environ.get("AITELIER_DEV_PREVIEW_STATE_ROOT")
-    state_root = Path(state_raw) if state_raw else data_home() / "dev-preview"
+    state_root = Path(os.path.abspath(
+        str(Path(state_raw)) if state_raw else str(home / "dev-preview")))
     roots = [Path(os.path.realpath(p)) for p in
              _split_env_list(os.environ.get("AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS", ""))]
-    home = data_home()
     owners_db = os.environ.get("AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB") or \
         os.environ.get("GODOT_LIFECYCLE_DB") or str(home / "godot-control" / "owners.sqlite3")
 
@@ -372,7 +373,7 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
                                f"{name} must be a valid file path",
                                blocked_by="not_authorized")
         try:
-            p = Path(text)
+            p = Path(os.path.abspath(text))
             from .envelope import validate_no_symlink_ancestors
             try:
                 st = os.stat(p)
@@ -526,6 +527,14 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
         lock, "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK")
     render_effect_lock = _formal_path_or_defer(
         render_lock, "GODOT_RENDER_EFFECT_LOCK")
+    def _exec_value(raw: str | None, default: str) -> str:
+        text = raw or default
+        if os.path.isabs(text) or "/" in text or os.sep in text:
+            return os.path.abspath(text)
+        return text
+    export_templates_dir = os.path.abspath(
+        os.environ.get("AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR")
+        or "/tmp/godot-home/.local/share/godot/export_templates")
     try:
         validate_preview_ledger_isolation(
             state_root, formal_owners_db, deployment_lock, render_effect_lock)
@@ -544,8 +553,8 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
         deployment_lock=deployment_lock,
         render_effect_lock=render_effect_lock,
         preview_isolation_refusal=deferred_refusal,
-        godot_bin=os.environ.get("GODOT_BIN") or "godot",
-        xvfb_bin=os.environ.get("AITELIER_DEV_PREVIEW_XVFB_BIN") or "Xvfb",
+        godot_bin=_exec_value(os.environ.get("GODOT_BIN"), "godot"),
+        xvfb_bin=_exec_value(os.environ.get("AITELIER_DEV_PREVIEW_XVFB_BIN"), "Xvfb"),
         engine_image_digest=(os.environ.get("AITELIER_DEV_PREVIEW_ENGINE_IMAGE_DIGEST") or None),
         secret_patterns=patterns,
         slots=slots,
@@ -565,7 +574,5 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
         render_backend=backend,
         log_tail_bytes=log_tail,
         action_max=max(1, _env_int("AITELIER_DEV_PREVIEW_ACTION_MAX", DEFAULT_ACTION_MAX)),
-        export_templates_dir=(
-            os.environ.get("AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR")
-            or "/tmp/godot-home/.local/share/godot/export_templates"),
+        export_templates_dir=export_templates_dir,
     )

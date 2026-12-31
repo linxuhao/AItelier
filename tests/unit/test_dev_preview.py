@@ -2865,6 +2865,8 @@ def test_watcher_idle_park_web_export_formal_yield_and_templates(harness):
         "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK",
         "GODOT_LIFECYCLE_DB", "GODOT_DEPLOYMENT_LOCK",
         "GODOT_RENDER_EFFECT_LOCK",
+        "AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR",
+        "AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS",
         "AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC",
         "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC",
         "AITELIER_PREVIEW_SLOTS", "AITELIER_PREVIEW_LEASE_SEC",
@@ -8724,3 +8726,137 @@ def test_stop_with_invalid_render_effect_lock_cleans_processes_and_skips_ledger(
         inacc_parent.chmod(0o700)
     assert inacc_lock.read_bytes() == lock_data
     assert stat.S_IMODE(inacc_lock.stat().st_mode) == lock_mode
+
+
+def test_relative_configured_paths_resolve_against_parent_cwd_for_watcher(
+        harness, tmp_path):
+    cwd_root = tmp_path / "a" / "b" / "cwd"
+    cwd_root.mkdir(parents=True)
+    formal_root = cwd_root / "formal"
+    formal_root.mkdir()
+    formal_db = formal_root / "owners.sqlite3"
+    create_formal_db(formal_db)
+    formal_lock = formal_root / "deployment-admission.lock"
+    formal_lock.write_bytes(b"RELATIVE-FORMAL-DEPLOY-LOCK\n")
+    # From cwd_root, ../../../preview-slots.lock resolves to tmp_path.
+    active_render = tmp_path / "preview-slots.lock"
+    active_render.write_bytes(b"RELATIVE-ACTIVE-RENDER-LOCK\n")
+    templates = cwd_root / "templates"
+    templates.mkdir()
+    (templates / "version.txt").write_text("4.7.2.stable")
+    repo = make_repo(cwd_root / "authorized", "game", {"label.txt": "relpath"})
+
+    parent_env = dict(harness["env"])
+    for key in ("AITELIER_DEV_PREVIEW_STATE_ROOT",
+                "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB",
+                "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK",
+                "GODOT_LIFECYCLE_DB", "GODOT_DEPLOYMENT_LOCK",
+                "GODOT_RENDER_EFFECT_LOCK",
+                "AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS",
+                "AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR"):
+        parent_env.pop(key, None)
+    parent_env.update({
+        "PYTHONPATH": str(REPO_ROOT),
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": "state",
+        "GODOT_LIFECYCLE_DB": "formal/owners.sqlite3",
+        "GODOT_RENDER_EFFECT_LOCK": "../../../preview-slots.lock",
+        "AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS": "authorized",
+        "AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR": "templates",
+    })
+
+    def run_cli(*args, cwd=cwd_root, env=parent_env):
+        cp = subprocess.run(
+            [sys.executable, "-m", "aitelier.dev_preview", *args],
+            cwd=str(cwd), env=env, capture_output=True, text=True,
+            timeout=30, stdin=subprocess.DEVNULL)
+        return cp, parse_single(cp) if cp.returncode in (0, 1, 2, 130) else None
+
+    cp, started = run_cli("start", "--project", "project-a",
+                          "--attempt", "attempt-a", "--worktree", str(repo))
+    assert cp.returncode == 0 and started["ok"] is True, (cp.returncode, cp.stderr)
+    sid = started["identity"]["session_id"]
+    state_root_abs = os.path.abspath(str(cwd_root / "state"))
+    sdir = Path(state_root_abs) / "sessions" / sid
+    assert (sdir / "state.json").is_file()
+    st = json.loads((sdir / "state.json").read_text())
+    watcher = next(p for p in st["runtime"]["processes"]
+                   if p["role"] == "watcher")
+    watcher_pid = watcher["pid"]
+    assert pid_alive(watcher_pid)
+    raw = Path(f"/proc/{watcher_pid}/environ").read_bytes()
+    wenv = {}
+    for part in raw.split(b"\x00"):
+        if b"=" in part:
+            k, v = part.split(b"=", 1)
+            wenv[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+    expected_owners = os.path.abspath(str(formal_db))
+    expected_lock = os.path.abspath(str(formal_lock))
+    expected_render = os.path.abspath(str(active_render))
+    expected_state = os.path.abspath(str(cwd_root / "state"))
+    expected_templates = os.path.abspath(str(templates))
+    expected_roots = [os.path.realpath(str(cwd_root / "authorized"))]
+    assert wenv["AITELIER_DEV_PREVIEW_STATE_ROOT"] == expected_state
+    assert wenv["AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB"] == expected_owners
+    assert wenv["GODOT_LIFECYCLE_DB"] == expected_owners
+    assert wenv["AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK"] == expected_lock
+    assert wenv["GODOT_DEPLOYMENT_LOCK"] == expected_lock
+    assert wenv["GODOT_RENDER_EFFECT_LOCK"] == expected_render
+    assert expected_render != str(Path(expected_state) / "preview-slots.lock")
+    assert wenv["AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR"] == expected_templates
+    assert wenv["AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS"].splitlines() == expected_roots
+    assert os.path.isabs(wenv["HOME"]) and os.path.isabs(wenv["TMPDIR"])
+
+    probe = (
+        "import json; from aitelier.dev_preview.config import load_config; "
+        "c = load_config(); "
+        "print(json.dumps({"
+        "'state_root': str(c.state_root), "
+        "'sessions_dir': str(c.sessions_dir), "
+        "'ledger_path': str(c.ledger_path), "
+        "'fence_path': str(c.fence_path), "
+        "'formal_owners_db': str(c.formal_owners_db), "
+        "'deployment_lock': str(c.deployment_lock), "
+        "'render_effect_lock': str(c.render_effect_lock), "
+        "'export_templates_dir': str(c.export_templates_dir), "
+        "'authorized_roots': [str(r) for r in c.authorized_roots], "
+        "'godot_bin': str(c.godot_bin), "
+        "'xvfb_bin': str(c.xvfb_bin)}, sort_keys=True))")
+
+    def snapshot(cwd, env):
+        cp2 = subprocess.run(
+            [sys.executable, "-c", probe], cwd=str(cwd), env=env,
+            capture_output=True, text=True, timeout=30)
+        assert cp2.returncode == 0, (cp2.returncode, cp2.stdout, cp2.stderr)
+        return json.loads(cp2.stdout.strip())
+
+    parent_snapshot = snapshot(cwd_root, parent_env)
+    assert parent_snapshot["state_root"] == expected_state
+    assert parent_snapshot["formal_owners_db"] == expected_owners
+    assert parent_snapshot["deployment_lock"] == expected_lock
+    assert parent_snapshot["render_effect_lock"] == expected_render
+    assert parent_snapshot["sessions_dir"] == os.path.abspath(
+        str(Path(expected_state) / "sessions"))
+    assert parent_snapshot["ledger_path"] == os.path.abspath(
+        str(Path(expected_state) / "preview-slots.sqlite3"))
+    assert parent_snapshot["fence_path"] == os.path.abspath(
+        str(Path(expected_state) / "preview-slots.lock"))
+    assert parent_snapshot["export_templates_dir"] == expected_templates
+    assert parent_snapshot["authorized_roots"] == expected_roots
+    # Replaying the watcher env from the watcher's session-tmp cwd observes
+    # exactly the same resolved paths and formal state as the parent.
+    watcher_snapshot = snapshot(sdir / "tmp", wenv)
+    assert watcher_snapshot == parent_snapshot
+
+    # Relative formal owners DB is observed by both: inserting formal demand
+    # parks the session via the live watcher (no exit 1 / false demand).
+    formal_insert(Path(expected_owners), "active", owner_id="formal-relative")
+    wait_until(lambda: json.loads(
+        (sdir / "state.json").read_text())["runtime"]["state"] == "parked",
+        timeout=8)
+    wait_until(lambda: not pid_alive(watcher_pid), timeout=8)
+    parked = json.loads((sdir / "state.json").read_text())
+    assert parked["runtime"]["processes"] == []
+    assert parked["generation"] == 1
+    formal_clear(Path(expected_owners))
+    cp, stopped = run_cli("stop", sid)
+    assert cp.returncode == 0 and stopped["ok"] is True

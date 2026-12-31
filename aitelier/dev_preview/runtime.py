@@ -1943,6 +1943,11 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
     Minimal allowlisted env + verified identity + one-session watcher token;
     no render slot/GPU/formal lock. Caller records/authorizes it in session state.
     """
+    session_dir = Path(os.path.abspath(str(session_dir)))
+
+    def _abs_str(value) -> str:
+        return str(Path(os.path.abspath(str(value))))
+
     logs = session_dir / "logs"
     write_private_dir(logs)
     token = secrets.token_hex(16)
@@ -1953,6 +1958,18 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
                 "render-effect.lock")
         except ValueError:
             render_effect_lock = None
+    owners_abs = _abs_str(cfg.formal_owners_db)
+    deploy_abs = _abs_str(cfg.deployment_lock)
+    state_abs = _abs_str(cfg.state_root)
+    render_abs = _abs_str(render_effect_lock) if render_effect_lock is not None else None
+    home_abs = _abs_str(session_dir / "home")
+    tmp_abs = _abs_str(session_dir / "tmp")
+    godot_bin = str(cfg.godot_bin)
+    if os.path.isabs(godot_bin) or "/" in godot_bin or os.sep in godot_bin:
+        godot_bin = _abs_str(godot_bin)
+    xvfb_bin = str(cfg.xvfb_bin)
+    if os.path.isabs(xvfb_bin) or "/" in xvfb_bin or os.sep in xvfb_bin:
+        xvfb_bin = _abs_str(xvfb_bin)
     wenv = minimal_base_env()
     wenv.update({
         "AITELIER_DEV_PREVIEW_OWNER": cfg.owner,
@@ -1960,25 +1977,31 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
         "AITELIER_DEV_PREVIEW_PROJECT": cfg.project_id,
         "AITELIER_DEV_PREVIEW_ATTEMPT": cfg.attempt_id,
         "AITELIER_DEV_PREVIEW_WATCH_TOKEN": token,
-        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(cfg.state_root),
-        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(cfg.formal_owners_db),
-        "GODOT_LIFECYCLE_DB": str(cfg.formal_owners_db),
-        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(cfg.deployment_lock),
-        "GODOT_DEPLOYMENT_LOCK": str(cfg.deployment_lock),
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": state_abs,
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": owners_abs,
+        "GODOT_LIFECYCLE_DB": owners_abs,
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": deploy_abs,
+        "GODOT_DEPLOYMENT_LOCK": deploy_abs,
         "AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC": str(cfg.formal_poll_sec),
         "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC": str(cfg.stop_wait_sec),
         "AITELIER_PREVIEW_SLOTS": str(cfg.slots),
         "AITELIER_PREVIEW_LEASE_SEC": str(cfg.lease_sec),
         "AITELIER_PREVIEW_HEARTBEAT_SEC": str(cfg.heartbeat_sec),
-        "GODOT_BIN": str(cfg.godot_bin),
-        "AITELIER_DEV_PREVIEW_XVFB_BIN": str(cfg.xvfb_bin),
+        "GODOT_BIN": godot_bin,
+        "AITELIER_DEV_PREVIEW_XVFB_BIN": xvfb_bin,
         "PYTHONPATH": str(REPO_ROOT),
-        "HOME": str(session_dir / "home"),
-        "TMPDIR": str(session_dir / "tmp"),
+        "HOME": home_abs,
+        "TMPDIR": tmp_abs,
         "PYTHONDONTWRITEBYTECODE": "1",
     })
-    if render_effect_lock is not None:
-        wenv["GODOT_RENDER_EFFECT_LOCK"] = str(render_effect_lock)
+    if render_abs is not None:
+        wenv["GODOT_RENDER_EFFECT_LOCK"] = render_abs
+    if getattr(cfg, "export_templates_dir", None):
+        wenv["AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR"] = _abs_str(
+            cfg.export_templates_dir)
+    if getattr(cfg, "authorized_roots", None):
+        wenv["AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS"] = "\n".join(
+            _abs_str(root) for root in cfg.authorized_roots)
     try:
         wlog = os.fdopen(_open_log_append(session_dir, "watcher.log"),
                          "ab", buffering=0)
@@ -1990,7 +2013,7 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
         watcher = subprocess.Popen(
             _watcher_command(cfg, session_id), stdin=subprocess.DEVNULL,
             stdout=wlog, stderr=subprocess.STDOUT, process_group=0,
-            close_fds=True, env=wenv, cwd=str(session_dir / "tmp"))
+            close_fds=True, env=wenv, cwd=tmp_abs)
     except OSError as exc:
         raise PreviewError("runtime_start_failed",
                            f"watcher could not start: {exc}",

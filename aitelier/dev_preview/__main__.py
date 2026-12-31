@@ -8,8 +8,8 @@ import sys
 import uuid
 from types import SimpleNamespace
 
-from .config import PreviewError, load_config
-from .envelope import base_envelope, render_envelope
+from .config import MAX_TIMEOUT_SEC, PreviewError, load_config
+from .envelope import (base_envelope, emit_envelope, sanitize_text)
 from .session import (CommandContext, _public_slot, cmd_check, cmd_health,
                       cmd_logs, cmd_look, cmd_play, cmd_reload, cmd_start,
                       cmd_stop, watch_main)
@@ -30,8 +30,9 @@ def _finite_timeout(raw: str) -> float:
         value = float(raw)
     except ValueError as exc:
         raise argparse.ArgumentTypeError("timeout must be a finite number") from exc
-    if not math.isfinite(value):
-        raise argparse.ArgumentTypeError("timeout must be a finite number")
+    if not math.isfinite(value) or value > MAX_TIMEOUT_SEC:
+        raise argparse.ArgumentTypeError(
+            f"timeout must be finite and <= {int(MAX_TIMEOUT_SEC)}")
     return value
 
 
@@ -106,10 +107,12 @@ def _error_envelope(ctx_or_cfg, command: str, operation_id: str,
 
 
 def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    argv = [sanitize_text(a) or "" for a in raw_argv]
     if argv and argv[0] == "_watch":
         return watch_main(argv[1:])
-    hint = (argv[0] if argv and not argv[0].startswith("-") else "unknown")[:64]
+    hint = (sanitize_text(argv[0], 64) if argv and not argv[0].startswith("-")
+            else "unknown") or "unknown"
     op_id = "preview-op-" + uuid.uuid4().hex[:16]
     try:
         args = build_parser().parse_args(argv)
@@ -119,17 +122,19 @@ def main(argv: list[str] | None = None) -> int:
         err = PreviewError("invalid_argument",
                            "invalid command line or unsupported caller argument",
                            blocked_by="not_authorized", status="refused", exit_code=2)
+        requested = (sanitize_text(argv[1], 64) if len(argv) > 1 and
+                     not argv[1].startswith("-") else None)
         env = _error_envelope(_minimal_cfg(), hint, op_id, err,
-                              requested_session=(argv[1][:64] if len(argv) > 1 and
-                               not argv[1].startswith("-") else None))
-        sys.stdout.write(render_envelope(env) + "\n")
-        print(f"dev-preview diagnostic: {str(exc)[:300]}", file=sys.stderr)
+                              requested_session=requested)
+        emit_envelope(env)
+        print("dev-preview diagnostic: " + sanitize_text(str(exc), 300),
+              file=sys.stderr)
         return 2
     try:
         cfg = load_config()
     except PreviewError as exc:
         env = _error_envelope(_minimal_cfg(), args.command, op_id, exc)
-        sys.stdout.write(render_envelope(env) + "\n")
+        emit_envelope(env)
         return exc.exit_code
     ctx = CommandContext(cfg, args.command)
     if getattr(args, "session_id", None):
@@ -164,8 +169,8 @@ def main(argv: list[str] | None = None) -> int:
                               slot=ctx.slot)
         code = 130
     except Exception as exc:  # keep stdout one bounded JSON object
-        print(f"dev-preview diagnostic: {type(exc).__name__}: {exc}"[:400],
-              file=sys.stderr)
+        print("dev-preview diagnostic: " + sanitize_text(
+            f"{type(exc).__name__}: {exc}", 400), file=sys.stderr)
         err = PreviewError("internal_error",
                            f"internal preview error: {type(exc).__name__}",
                            status="failed", blocked_by="not_authorized")
@@ -174,8 +179,7 @@ def main(argv: list[str] | None = None) -> int:
                               requested_session=ctx.requested_session,
                               slot=ctx.slot)
         code = 1
-    sys.stdout.write(render_envelope(env) + "\n")
-    sys.stdout.flush()
+    emit_envelope(env)
     return code
 
 

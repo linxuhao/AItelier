@@ -15,9 +15,11 @@ import shutil
 import signal
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 import pytest
@@ -27,7 +29,7 @@ SID_RE = re.compile(r"^dp_[0-9a-f]{16}$")
 UTC_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 
 FAKE_GODOT = r"""#!/usr/bin/env python3
-import hashlib, json, os, struct, sys, time, zlib
+import hashlib, json, os, signal, struct, sys, time, zlib
 from pathlib import Path
 
 CONFIG_PATH = Path(@CONFIG@)
@@ -141,9 +143,22 @@ def resident(proj, argv):
     if gl:
         sys.stderr.write("Using Device: %s\n" % gl)
     sys.stderr.flush()
-    record("resident", {"label": label(proj), "generation": gen})
-    (cdir / "ready.json").write_text(json.dumps(
-        {"pid": os.getpid(), "generation": gen, "version": version}))
+    record("resident", {"label": label(proj), "generation": gen,
+                        "pid": os.getpid()})
+    ready_fault = cfg.get("ready_fault")
+    if ready_fault is None:
+        (cdir / "ready.json").write_text(json.dumps(
+            {"pid": os.getpid(), "generation": gen, "version": version}))
+    elif ready_fault == "wrong_pid":
+        (cdir / "ready.json").write_text(json.dumps(
+            {"pid": os.getpid() + 1, "generation": gen, "version": version}))
+    elif ready_fault == "wrong_generation":
+        (cdir / "ready.json").write_text(json.dumps(
+            {"pid": os.getpid(), "generation": gen + 1, "version": version}))
+    elif ready_fault == "bad_json":
+        (cdir / "ready.json").write_text("{not-json")
+    elif ready_fault == "none":
+        pass
     frames = 0
     seq = 0
     wait_sec = float(cfg.get("wait_frames_sec", 0.01))
@@ -192,7 +207,15 @@ def resident(proj, argv):
                     cp = a.get("capture_path")
                     if cp:
                         fault = cfg.get("reply_fault")
-                        if fault == "bad_png":
+                        if fault == "bad_png_struct":
+                            Path(cp).parent.mkdir(parents=True, exist_ok=True)
+                            ihdr = struct.pack(">IIBBBBB", 1280, 720, 8, 2, 0, 0, 0)
+                            bad = (b"\x89PNG\r\n\x1a\n" +
+                                   struct.pack(">I", len(ihdr)) + b"IHDR" + ihdr +
+                                   struct.pack(">I", 0xdeadbeef))
+                            Path(cp).write_bytes(bad)
+                            captures.append({"path": cp, "width": 1280, "height": 720})
+                        elif fault == "bad_png":
                             Path(cp).parent.mkdir(parents=True, exist_ok=True)
                             Path(cp).write_bytes(b"not-a-png-bytes")
                             captures.append({"path": cp, "width": 1280, "height": 720})
@@ -214,6 +237,12 @@ def resident(proj, argv):
                 payload.pop("reply_id", None)
             elif fault == "wrong_pid":
                 payload["pid"] = os.getpid() + 10000
+            elif fault == "generation_float":
+                payload["generation"] = float(gen) + 0.9
+            elif fault == "ok_string":
+                payload["ok"] = "false"
+            elif fault == "reply_id_number":
+                payload["reply_id"] = 12345
             exit_after = fault == "exit_after_reply"
             if exit_after:
                 # Parent exits first; a short-lived child delivers the reply
@@ -243,14 +272,40 @@ def main():
         print(cfg.get("version", "4.7.2.stable"))
         return 0
     proj = project_from_argv(argv)
-    if "--script" in argv and "res://__parse_all.gd" in argv:
-        record("reparse", {"project": str(proj)})
+    if "--script" in argv and any(a.startswith("res://") and "parse_all" in a for a in argv):
+        existing = None
+        try:
+            existing = (proj / "__parse_all.gd").read_text(encoding="utf-8")
+        except Exception:
+            existing = None
+        record("reparse", {"project": str(proj), "existing_parse_all": existing})
+        errs = []
         if proj is not None:
-            emit_parse_errors(scan_broken(proj, skip_preload_only=False))
-        sys.stderr.write('ERROR: Failed to load script "res://load_noise.gd"\n')
+            errs = scan_broken(proj, skip_preload_only=False)
+            emit_parse_errors(errs)
+        fault = cfg.get("reparse_fault")
+        if fault == "killed":
+            os.kill(os.getpid(), signal.SIGKILL)
+        if fault == "no_marker":
+            return 0
+        if fault == "exit_1":
+            return 1
+        if proj is not None:
+            all_gd = [p for p in proj.rglob("*.gd")
+                      if ".godot" not in p.parts and
+                      not p.name.startswith("__aitelier_parse_all_")]
+        else:
+            all_gd = []
+        loaded = max(0, len(all_gd) - len(errs))
+        sys.stdout.write("PARSE_ALL_LOADED=%d/%d\n" % (loaded, len(all_gd)))
+        sys.stdout.flush()
         return 0
     if "--import" in argv:
         record("import", {"project": str(proj)})
+        delay = float(cfg.get("import_delay_sec", 0.0) or 0.0)
+        delay_sub = cfg.get("import_delay_path_contains")
+        if delay > 0 and (not delay_sub or delay_sub in str(proj)):
+            time.sleep(delay)
         if proj is None or not (proj / "project.godot").is_file():
             sys.stderr.write("ERROR: project.godot not found\n")
             return 1
@@ -282,6 +337,9 @@ def main():
         flag = "--export-release" if "--export-release" in argv else "--export-debug"
         idx = argv.index(flag)
         out = Path(argv[idx + 2])
+        start_delay = float(cfg.get("web_export_start_delay_sec", 0.0) or 0.0)
+        if start_delay > 0:
+            time.sleep(start_delay)
         record("web_export_start", {"pid": os.getpid(), "output": str(out),
                                     "project": str(proj)})
         delay = float(cfg.get("web_export_delay_sec", 0.0))
@@ -310,12 +368,55 @@ if __name__ == "__main__":
 """
 
 FAKE_XVFB = r"""#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, signal, socket, sys, time
+from pathlib import Path
 REC = @XVFB_RECORD@
+display = sys.argv[1] if len(sys.argv) > 1 else ":99"
+n = display.lstrip(":")
+sockdir = Path("/tmp/.X11-unix")
+sockdir.mkdir(parents=True, exist_ok=True)
+sock_path = sockdir / f"X{n}"
+lock_path = Path(f"/tmp/.X{n}-lock")
+stop = False
+def _stop(_signum, _frame):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    try:
+        if sock_path.exists() or sock_path.is_symlink():
+            sock_path.unlink()
+        if lock_path.exists() or lock_path.is_symlink():
+            lock_path.unlink()
+    except OSError:
+        pass
+    sock.bind(str(sock_path))
+    sock.listen(1)
+    lock_path.write_text(str(os.getpid()))
+except OSError:
+    try:
+        sock.close()
+    except OSError:
+        pass
+    sys.exit(1)
 with open(REC, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "pid": os.getpid(),
                          "env_keys": sorted(os.environ.keys())}) + "\n")
-time.sleep(120)
+try:
+    while not stop:
+        time.sleep(0.03)
+finally:
+    try:
+        sock.close()
+    except OSError:
+        pass
+    for p in (sock_path, lock_path):
+        try:
+            p.unlink()
+        except OSError:
+            pass
 """
 
 FORMAL_SCHEMA = """
@@ -538,7 +639,10 @@ def harness(tmp_path):
         "wait_frames_sec": 0.01, "gl_device": "llvmpipe",
         "cold_parse_noise": False, "fail_import_path_contains": None,
         "reply_fault": None, "runtime_fail_marker": "runtime_fail.marker",
-        "web_export_delay_sec": 0.0,
+        "web_export_delay_sec": 0.0, "web_export_start_delay_sec": 0.0,
+        "reparse_fault": None, "import_delay_sec": 0.0,
+        "import_delay_path_contains": None,
+        "ready_fault": None,
     }
     fake_config.write_text(json.dumps(default_cfg))
     fake_godot = bin_dir / "fake-godot"
@@ -591,7 +695,7 @@ def harness(tmp_path):
         "AITELIER_DEV_PREVIEW_ACTION_TIMEOUT_SEC": "10",
         "AITELIER_DEV_PREVIEW_IMPORT_TIMEOUT_SEC": "10",
         "AITELIER_DEV_PREVIEW_START_WAIT_SEC": "5",
-        "AITELIER_DEV_PREVIEW_DISPLAY_READY_SEC": "0.05",
+        "AITELIER_DEV_PREVIEW_DISPLAY_READY_SEC": "2",
         "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC": "2",
         "AITELIER_DEV_PREVIEW_LOG_TAIL_BYTES": "4096",
     }
@@ -1266,40 +1370,82 @@ def test_godot_cache_identity_reuse_and_mismatch(harness):
     assert len(imports_on_source()) == base_imports
     assert len(imports_on_run_stage()) == base_run + 1
 
-    # project.godot change + requested reuse -> mismatch, cache replaced, fresh import.
+    # project.godot change + explicit requested reuse mismatch -> zero-effect
+    # refusal (no copy/import/cache/process/generation change).
     old_key = cache1["cache_key"]
+    source_project_before = (sd / "source" / "project.godot").read_bytes()
+    manifest_before = (sd / "manifest.json").read_bytes()
+    ident_before = (sd / "cache" / "identity.json").read_bytes()
+    pid_before = read_state(harness, sid)["runtime"]["pid"]
     pg = repo / "project.godot"
     pg.write_text(pg.read_text() + "\n; config change\n")
     cp = cli(harness, "reload", sid, "--reuse-cache")
+    mm = parse_single(cp)
+    assert cp.returncode != 0 and mm["ok"] is False
+    assert mm["status"] == "refused"
+    assert mm["refusal"]["code"] == "cache_identity_mismatch"
+    assert mm["refusal"]["blocked_by"] == "cache_identity_mismatch"
+    assert read_state(harness, sid)["generation"] == 2
+    assert read_state(harness, sid)["runtime"]["pid"] == pid_before
+    assert pid_alive(pid_before)
+    assert (sd / "source" / "project.godot").read_bytes() == source_project_before
+    assert (sd / "manifest.json").read_bytes() == manifest_before
+    assert (sd / "cache" / "identity.json").read_bytes() == ident_before
+    assert len(imports_on_source()) == base_imports
+    assert len(imports_on_run_stage()) == base_run + 1
+
+    # Same change without explicit reuse: replace own cache + fresh import.
+    cp = cli(harness, "reload", sid)
     rel = parse_single(cp)
     assert cp.returncode == 0 and rel["ok"] is True and rel["source"]["generation"] == 3
     cache = rel["result"]["cache"]
     assert cache["reused"] is False and cache["fresh_import"] is True
-    assert cache["identity_mismatch"] is True
-    assert cache["code"] == "cache_identity_mismatch"
+    assert cache["identity_mismatch"] is False
+    assert cache["code"] is None
     assert cache["cache_key"] != old_key
-    assert "cache_identity_mismatch" in rel.get("warnings", [])
+    assert "cache_identity_mismatch" not in rel.get("warnings", [])
     assert len(imports_on_source()) == base_imports
     assert len(imports_on_run_stage()) == base_run + 2
     ident2 = json.loads((sd / "cache" / "identity.json").read_text())
     assert ident2["cache_key"] == cache["cache_key"]
     assert ident2["project_config_sha256"] != ident["project_config_sha256"]
 
-    # engine version change + requested reuse -> mismatch + fresh import + restart.
+    # Engine version change + explicit reuse mismatch -> zero-effect refusal.
     set_fake_config(harness, version="4.9.0.stable")
+    state_before = read_state(harness, sid)
+    pid_before = state_before["runtime"]["pid"]
+    cache_before = (sd / "cache" / "identity.json").read_bytes()
+    source_before = (sd / "source" / "project.godot").read_bytes()
     cp = cli(harness, "reload", sid, "--reuse-cache")
+    em = parse_single(cp)
+    assert cp.returncode != 0 and em["ok"] is False and em["status"] == "refused"
+    assert em["refusal"]["code"] == "cache_identity_mismatch"
+    assert em["refusal"]["blocked_by"] == "cache_identity_mismatch"
+    st_after = read_state(harness, sid)
+    assert st_after["generation"] == 3
+    assert st_after["runtime"]["pid"] == pid_before and pid_alive(pid_before)
+    assert (sd / "cache" / "identity.json").read_bytes() == cache_before
+    assert (sd / "source" / "project.godot").read_bytes() == source_before
+    assert len(imports_on_source()) == base_imports
+    assert len(imports_on_run_stage()) == base_run + 2
+
+    # Without explicit reuse: fresh import replaces cache and restarts runtime.
+    cp = cli(harness, "reload", sid)
     rel = parse_single(cp)
-    assert cp.returncode == 0 and rel["source"]["generation"] == 3
+    assert cp.returncode == 0 and rel["ok"] is True
+    assert rel["source"]["generation"] == 3
     assert rel["runtime"]["verified"] is True
     cache = rel["result"]["cache"]
-    assert cache["identity_mismatch"] is True and cache["code"] == "cache_identity_mismatch"
+    assert cache["reused"] is False and cache["fresh_import"] is True
+    assert cache["identity_mismatch"] is False and cache["code"] is None
     assert cache["engine_version"] == "4.9.0.stable"
     assert cache["cache_key"] != ident2["cache_key"]
-    assert "cache_identity_mismatch" in rel.get("warnings", [])
     assert len(imports_on_run_stage()) == base_run + 3
     assert rel["result"]["restarted"] is True
+    ident3 = json.loads((sd / "cache" / "identity.json").read_text())
+    assert ident3["cache_key"] == cache["cache_key"]
 
-    # requested reuse with matching identity succeeds and reuses (no restart).
+    # Requested reuse with matching identity succeeds and reuses (no restart).
     cp = cli(harness, "reload", sid, "--reuse-cache")
     rel = parse_single(cp)
     assert cp.returncode == 0
@@ -1537,7 +1683,7 @@ def test_queue_fifo_admission_and_expired_row_reclaim(harness):
     env_q = {"AITELIER_PREVIEW_SLOTS": "1", "AITELIER_PREVIEW_QUEUE_MAX": "4",
              "AITELIER_PREVIEW_QUEUE_WAIT_SEC": "10",
              # Frozen holders must not be SIGSTOPped mid-heartbeat transaction.
-             "AITELIER_PREVIEW_HEARTBEAT_SEC": "3600",
+             "AITELIER_PREVIEW_HEARTBEAT_SEC": "30",
              "AITELIER_PREVIEW_LEASE_SEC": "60"}
     procs: list[subprocess.Popen] = []
 
@@ -2171,7 +2317,7 @@ def test_apply_rollback_and_validation_units(harness, monkeypatch, tmp_path):
     assert pid_alive(os.getpid())
     assert stop_runtime(cfg, {"state": "stopped", "processes": []}) == {
         "stopped": True, "residual_processes": [], "residual_records": [],
-        "killed": False}
+        "residual_groups": [], "killed": False}
 
     # action schema bounds and refusals
     assert validate_actions('[{"type":"key","key":"space"}]', cfg) == [
@@ -2481,12 +2627,18 @@ def test_process_verification_tamper_residual_preserve_and_reconcile(harness):
     # still never signalled unless its cmdline proves the expected role.
     unrelated = subprocess.Popen(["sleep", "60"], start_new_session=True)
     try:
+        fake_sdir = harness["root"] / "fake-session"
+        fake_sid = "dp_" + "0" * 16
+        # Its supplied cmd_markers match the unrelated command, but ownership
+        # markers are independently derived from the expected executable+path.
         fake_rec = {"role": "godot", "pid": unrelated.pid, "pgid": unrelated.pid,
                     "boot_id": boot_id(),
                     "process_start_ticks": proc_start_ticks(unrelated.pid),
-                    "cmd_markers": ["__definitely_not_this_process__"]}
-        cfg = SimpleNamespace(stop_wait_sec=0.1)
-        res = stop_runtime(cfg, {"state": "running", "processes": [fake_rec]})
+                    "cmd_markers": ["sleep", "60"]}
+        cfg = SimpleNamespace(stop_wait_sec=0.1, godot_bin="godot",
+                              xvfb_bin="Xvfb")
+        res = stop_runtime(cfg, {"state": "running", "processes": [fake_rec]},
+                           session_dir=fake_sdir, session_id=fake_sid)
         assert res["stopped"] is False
         assert res["residual_processes"][0]["status"] == "unknown"
         assert pid_alive(unrelated.pid)
@@ -2495,29 +2647,40 @@ def test_process_verification_tamper_residual_preserve_and_reconcile(harness):
             {**fake_rec, "pid": 1, "pgid": 1},
             {**fake_rec, "boot_id": "unknown"},
             {**fake_rec, "boot_id": ""},
-            {**fake_rec, "cmd_markers": []},
         ):
-            assert stop_runtime(cfg, {"state": "running",
-                                      "processes": [bad]})["stopped"] is False
+            assert stop_runtime(cfg, {"state": "running", "processes": [bad]},
+                                session_dir=fake_sdir,
+                                session_id=fake_sid)["stopped"] is False
             assert pid_alive(unrelated.pid)
+        # Wrong session context also invalidates independent ownership markers.
+        assert stop_runtime(cfg, {"state": "running", "processes": [fake_rec]},
+                            session_dir=harness["root"] / "other-session",
+                            session_id=fake_sid)["stopped"] is False
+        assert pid_alive(unrelated.pid)
 
-        # Tamper recorded markers: stop cannot confirm termination, so it
-        # preserves records as residual, refuses restore, and never signals.
+        # Tamper recorded identity of xvfb/godot (keep expected godot identity
+        # for later reconcile): stop preserves them as residual and never
+        # signals those unverified records.
+        xvfb_pid = next(p["pid"] for p in original_runtime["processes"]
+                        if p["role"] == "xvfb")
+        godot_pid = next(p["pid"] for p in original_runtime["processes"]
+                         if p["role"] == "godot")
         st = read_state(harness, sid)
         for p in st["runtime"]["processes"]:
-            p["cmd_markers"] = ["__tampered_record_marker__"]
+            if p["role"] in ("xvfb", "godot"):
+                p["boot_id"] = "tampered-boot-id"
         (sd / "state.json").write_text(json.dumps(st))
         cp = cli(harness, "stop", sid)
         stop_err = parse_single(cp)
         assert cp.returncode != 0 and stop_err["ok"] is False
         assert stop_err["refusal"]["code"] == "residual_processes"
         assert stop_err["result"]["stopped"] is False
-        assert len(stop_err["result"]["residual_processes"]) == 3
-        assert all(pid_alive(p) for p in pids)
+        assert len(stop_err["result"]["residual_processes"]) == 2
+        assert pid_alive(xvfb_pid) and pid_alive(godot_pid)
         st_after = read_state(harness, sid)
         assert st_after["runtime"]["state"] == "failed"
         assert st_after["runtime"]["residual_unconfirmed"] is True
-        assert len(st_after["runtime"]["processes"]) == 3
+        assert len(st_after["runtime"]["processes"]) == 2
 
         cp = cli(harness, "look", sid)
         refused = parse_single(cp)
@@ -2525,7 +2688,7 @@ def test_process_verification_tamper_residual_preserve_and_reconcile(harness):
         assert refused["refusal"]["blocked_by"] == "owner_lost_requires_reconciliation"
         assert refused["refusal"]["needs_reconciliation"] is True
         assert refused["evidence"]["screenshots"] == []
-        assert all(pid_alive(p) for p in pids)
+        assert pid_alive(xvfb_pid) and pid_alive(godot_pid)
 
         # Explicit reconciliation (restore valid records) lets stop clean up.
         st_after["runtime"] = original_runtime
@@ -2551,7 +2714,8 @@ def test_process_verification_tamper_residual_preserve_and_reconcile(harness):
         assert len(pids2) == 3 and all(pid_alive(p) for p in pids2)
         tampered = json.loads(json.dumps(orig2))
         for p in tampered["runtime"]["processes"]:
-            p["cmd_markers"] = ["__tampered_record_marker__"]
+            if p["role"] in ("xvfb", "godot"):
+                p["boot_id"] = "tampered-boot-id"
         (sd2 / "state.json").write_text(json.dumps(tampered))
         formal_insert(harness["owners_db"], "active")
         wait_until(lambda: read_state(harness, sid2)["runtime"].get(
@@ -2589,6 +2753,10 @@ def test_reply_validation_faults_no_fresh_frame(harness):
         "no_reply_id": ("runtime_mismatch", "runtime_absent"),
         "wrong_pid": ("runtime_mismatch", "runtime_absent"),
         "bad_png": ("capture_failed", "runtime_absent"),
+        "generation_float": ("runtime_mismatch", "stale_generation"),
+        "ok_string": ("runtime_mismatch", "runtime_absent"),
+        "reply_id_number": ("runtime_mismatch", "runtime_absent"),
+        "bad_png_struct": ("capture_failed", "runtime_absent"),
         "exit_after_reply": ("runtime_absent", "runtime_absent"),
     }
     for fault, (code, blocked) in expected.items():
@@ -2684,8 +2852,20 @@ def test_watcher_idle_park_web_export_formal_yield_and_templates(harness):
     watcher_env_keys = [part.split(b"=", 1)[0].decode() for part in
                         raw_env.split(b"\x00") if b"=" in part]
     assert "AITELIER_TEST_SECRET_TOKEN" not in watcher_env_keys
-    allowed_watcher = ("PATH", "LC_ALL", "LANG", "PYTHONPATH", "HOME",
-                       "TMPDIR", "PYTHONDONTWRITEBYTECODE")
+    allowed_watcher = (
+        "PATH", "LC_ALL", "LANG", "PYTHONPATH", "HOME", "TMPDIR",
+        "PYTHONDONTWRITEBYTECODE",
+        "AITELIER_DEV_PREVIEW_OWNER", "AITELIER_DEV_PREVIEW_WORKER_ID",
+        "AITELIER_DEV_PREVIEW_PROJECT", "AITELIER_DEV_PREVIEW_ATTEMPT",
+        "AITELIER_DEV_PREVIEW_WATCH_TOKEN",
+        "AITELIER_DEV_PREVIEW_STATE_ROOT",
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB",
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK",
+        "AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC",
+        "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC",
+        "AITELIER_PREVIEW_SLOTS", "AITELIER_PREVIEW_LEASE_SEC",
+        "AITELIER_PREVIEW_HEARTBEAT_SEC", "GODOT_BIN",
+        "AITELIER_DEV_PREVIEW_XVFB_BIN")
     for key in watcher_env_keys:
         assert key.startswith(allowed_watcher), key
     cp = cli(harness, "health", "--session", sid)
@@ -2770,6 +2950,17 @@ def test_watcher_idle_park_web_export_formal_yield_and_templates(harness):
     assert recs and recs[-1]["templates_visible"] is True
     assert "export_templates" in recs[-1]["templates"]
     assert recs[-1]["templates"].startswith(str(sd / "tmp"))
+    shared_before = tree_snapshot(harness["templates"])
+    shared_mtime_before = harness["templates"].stat().st_mtime_ns
+    cp = cli(harness, "check", sid, "--web")
+    assert cp.returncode == 0
+    recs2 = [r for r in record_lines(harness) if r["kind"] == "web_export"]
+    priv = Path(recs2[-1]["templates"])
+    assert str(priv).startswith(str(sd / "tmp"))
+    assert recs2[-1]["templates"] != str(harness["templates"])
+    assert not priv.exists()  # stage-scoped private copy removed after check
+    assert tree_snapshot(harness["templates"]) == shared_before
+    assert harness["templates"].stat().st_mtime_ns == shared_mtime_before
     assert (sd / "evidence" / "web" / "index.html").is_file()
     assert all(r["status"] != "active" for r in read_slots(harness))
 
@@ -3067,11 +3258,15 @@ def test_cancel_preserves_unconfirmed_residual_records(harness):
         wait_until(lambda: any(r["status"] == "active" for r in read_slots(harness))
                    and len([r for r in record_lines(harness)
                             if r["kind"] == "request"]) > req_before, timeout=8)
-        # Tamper records while the request is in flight; cancel cleanup must
-        # preserve them as unconfirmed residual rather than clearing state.
+        # Tamper the xvfb record while the request is in flight (godot keeps
+        # the admitted identity): cancel cleanup must preserve the unconfirmed
+        # record as residual rather than clearing state.
+        xvfb_pid = next(p["pid"] for p in orig_rt["processes"]
+                        if p["role"] == "xvfb")
         tampered = read_state(harness, sid)
         for p in tampered["runtime"]["processes"]:
-            p["cmd_markers"] = ["__tampered_record_marker__"]
+            if p["role"] == "xvfb":
+                p["boot_id"] = "tampered-boot-id"
         (sd / "state.json").write_text(json.dumps(tampered))
         os.kill(runner.pid, signal.SIGINT)
         out, err = runner.communicate(timeout=15)
@@ -3083,14 +3278,15 @@ def test_cancel_preserves_unconfirmed_residual_records(harness):
         st = read_state(harness, sid)
         assert st["runtime"]["state"] == "failed"
         assert st["runtime"]["residual_unconfirmed"] is True
-        assert len(st["runtime"]["residual_processes"]) == 3
-        assert all(pid_alive(p) for p in pids)
+        assert any(r.get("role") == "xvfb" for r in
+                   st["runtime"]["residual_processes"])
+        assert pid_alive(xvfb_pid)
         cp = cli(harness, "look", sid)
         refused = parse_single(cp)
         assert cp.returncode != 0 and refused["ok"] is False
         assert refused["refusal"]["blocked_by"] == "owner_lost_requires_reconciliation"
         assert refused["evidence"]["screenshots"] == []
-        assert all(pid_alive(p) for p in pids)
+        assert pid_alive(xvfb_pid)
         # Reconcile and explicit stop cleanup.
         st["runtime"] = orig_rt
         (sd / "state.json").write_text(json.dumps(st))
@@ -3102,3 +3298,1280 @@ def test_cancel_preserves_unconfirmed_residual_records(harness):
         if runner.poll() is None:
             runner.kill()
             runner.wait(timeout=5)
+
+
+# ── regression: review findings ─────────────────────────────────────────────
+def _inproc_cfg(monkeypatch, harness, **overrides):
+    for k, v in harness["env"].items():
+        monkeypatch.setenv(k, str(v))
+    for k, v in overrides.items():
+        if v is None:
+            monkeypatch.delenv(k, raising=False)
+        else:
+            monkeypatch.setenv(k, str(v))
+    from aitelier.dev_preview.config import load_config
+    return load_config()
+
+
+def _replace_gen_via_cli(harness, repo: Path, sid: str, label: str):
+    (repo / "label.txt").write_text(label)
+    cp = cli(harness, "reload", sid)
+    env = parse_single(cp)
+    assert cp.returncode == 0, (cp.returncode, env.get("refusal"), cp.stderr)
+    st = read_state(harness, sid)
+    return st["generation"], st["runtime"]["pid"], env
+
+
+def test_internal_watcher_requires_registered_identity_and_never_emits_empty(harness):
+    repo = make_repo(harness["authorized"], "game", {"label.txt": "watch"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    st_before = (sd / "state.json").read_bytes()
+    pids = [p["pid"] for p in read_state(harness, sid)["runtime"]["processes"]]
+    assert all(pid_alive(p) for p in pids)
+
+    # Missing caller identity: structured bounded JSON refusal, not empty stdout.
+    cp = cli(harness, "_watch", env_override={
+        "AITELIER_DEV_PREVIEW_OWNER": None,
+        "AITELIER_DEV_PREVIEW_WORKER_ID": None,
+        "AITELIER_DEV_PREVIEW_ATTEMPT": None,
+        "AITELIER_DEV_PREVIEW_PROJECT": None,
+    })
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["ok"] is False
+    assert env["refusal"]["code"] == "not_authorized"
+    assert len(cp.stdout.encode()) <= 16384
+
+    # Valid identity but missing/wrong args: structured refusal, never empty.
+    for bad_args in (["_watch"], ["_watch", sid, "extra"],
+                     ["_watch", sid, "--state-root", str(harness["root"] / "other")]):
+        cp = cli(harness, *bad_args)
+        env = parse_single(cp)
+        assert cp.returncode == 2 and env["ok"] is False
+        assert env["refusal"]["code"] == "invalid_argument", bad_args
+    for bad_sid in (str(sd), "not-a-session-id"):
+        cp = cli(harness, "_watch", bad_sid)
+        env = parse_single(cp)
+        assert cp.returncode != 0 and env["ok"] is False
+        assert env["refusal"]["code"] == "not_authorized", bad_sid
+
+    # Valid identity/args but missing or wrong token: not_authorized, no effect.
+    for tok in (None, "0" * 32):
+        cp = cli(harness, "_watch", sid, env_override={
+            "AITELIER_DEV_PREVIEW_WATCH_TOKEN": tok,
+            "AITELIER_DEV_PREVIEW_START_WAIT_SEC": "0.1",
+        })
+        env = parse_single(cp)
+        assert cp.returncode != 0 and env["ok"] is False
+        assert env["refusal"]["code"] == "not_authorized"
+        assert (sd / "state.json").read_bytes() == st_before
+        assert all(pid_alive(p) for p in pids)
+
+    # Token registered for a different state root cannot authorize this one.
+    other = harness["root"] / "other-state"
+    cp = cli(harness, "_watch", sid, env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(other),
+        "AITELIER_DEV_PREVIEW_START_WAIT_SEC": "0.1",
+    })
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "not_authorized"
+    assert not other.exists()
+    assert (sd / "state.json").read_bytes() == st_before
+    assert all(pid_alive(p) for p in pids)
+
+
+def test_process_group_unknown_blocks_killpg_and_descendants_confirmed(harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import runtime as rt
+
+    repo = make_repo(harness["authorized"], "game", {"label.txt": "grp"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    cfg = _inproc_cfg(monkeypatch, harness)
+    st = read_state(harness, sid)
+    good = json.loads(json.dumps(st["runtime"]))
+    godot_pid = next(p["pid"] for p in good["processes"] if p["role"] == "godot")
+    xvfb_pid = next(p["pid"] for p in good["processes"] if p["role"] == "xvfb")
+    watcher_pid = next(p["pid"] for p in good["processes"] if p["role"] == "watcher")
+    # Mutable record cmd_markers are ignored: an unrelated process with spoofed
+    # matching markers derived from the record is still unknown.
+    unrelated = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    try:
+        spoof = {"role": "godot", "pid": unrelated.pid, "pgid": unrelated.pid,
+                 "boot_id": boot_id(),
+                 "process_start_ticks": proc_start_ticks(unrelated.pid),
+                 "cmd_markers": [str(cfg.godot_bin), "--path", str(sd / "source")]}
+        v = rt.verify_process_record(spoof, cfg, sd, sid, display=good.get("display"))
+        assert v["status"] == "unknown"
+    finally:
+        unrelated.kill()
+        unrelated.wait(timeout=5)
+    # One unknown member makes the shared process group unauthorized: never killpg.
+    tampered = json.loads(json.dumps(good))
+    for p in tampered["processes"]:
+        if p["role"] == "godot":
+            p["boot_id"] = "tampered-boot-id"
+    killpg_calls = []
+    real_killpg = rt.os.killpg
+    def spy_killpg(pgid, sig):
+        killpg_calls.append((pgid, sig))
+        return real_killpg(pgid, sig)
+    monkeypatch.setattr(rt.os, "killpg", spy_killpg)
+    try:
+        res = rt.stop_runtime(cfg, tampered, "stopped", session_dir=sd, session_id=sid,
+                              display=good.get("display"))
+        assert res["stopped"] is False
+        assert killpg_calls == []
+        assert pid_alive(godot_pid)
+        assert not pid_alive(xvfb_pid) and not pid_alive(watcher_pid)
+        assert any(r.get("role") == "godot" and r.get("pid") == godot_pid
+                   for r in res["residual_processes"])
+    finally:
+        try:
+            os.kill(godot_pid, signal.SIGKILL)
+        except OSError:
+            pass
+        # Restore session state to a stopped record so fixture cleanup is quiet.
+        st2 = read_state(harness, sid)
+        st2["runtime"] = {"state": "stopped", "mode": "windowed", "processes": []}
+        (sd / "state.json").write_text(json.dumps(st2))
+
+    # Leaders already gone but group members remain: synthetic residual, never success.
+    calls = []
+    monkeypatch.setattr(rt.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)))
+    monkeypatch.setattr(rt, "verify_process_record",
+                        lambda *a, **kw: {"status": "gone", "reason": ""})
+    monkeypatch.setattr(rt, "_proc_group_members", lambda pgid: [99999] if pgid == 12345 else [])
+    fake_rt = {"state": "running", "processes": [{
+        "role": "godot", "pid": 12345, "pgid": 12345, "boot_id": boot_id(),
+        "process_start_ticks": "1"}]}
+    res2 = rt.stop_runtime(cfg, fake_rt, "stopped", session_dir=sd, session_id=sid)
+    assert res2["stopped"] is False
+    assert res2["residual_groups"] and res2["residual_groups"][0]["pgid"] == 12345
+    assert any(r.get("role") == "process_group" for r in res2["residual_records"])
+    assert calls == []
+    assert rt.has_residual_records({"state": "failed", "processes": [],
+                                    "residual_records": res2["residual_records"]})
+
+
+def test_watcher_log_open_failure_cleans_launched_engine_and_propagates_residual(harness, monkeypatch):
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    repo = make_repo(harness["authorized"], "game", {"label.txt": "wl"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    cp = cli(harness, "stop", sid)
+    assert cp.returncode == 0
+    cfg = _inproc_cfg(monkeypatch, harness)
+    wlog = sd / "logs" / "watcher.log"
+    if wlog.exists():
+        wlog.unlink()
+    wlog.mkdir()
+    real_stop = sess.stop_runtime
+    stop_calls = []
+    def spy_stop(cfg_, runtime_, reason_, **kw):
+        stop_calls.append((reason_, [p.get("pid") for p in runtime_.get("processes", [])]))
+        return real_stop(cfg_, runtime_, reason_, **kw)
+    monkeypatch.setattr(sess, "stop_runtime", spy_stop)
+    start_resident_before = len([r for r in record_lines(harness) if r["kind"] == "resident"])
+    try:
+        with pytest.raises(PreviewError) as ei:
+            sess._launch_runtime(cfg, sd, sid, 2, "windowed")
+        err = ei.value
+        assert err.code == "runtime_start_failed"
+        assert stop_calls and "runtime_start_failed" in stop_calls[0][0]
+        assert any(rid for rid in stop_calls[0][1])
+        for pid in stop_calls[0][1]:
+            assert not pid_alive(pid)
+        assert not err.extra.get("residual_records")
+        resident_new = [r for r in record_lines(harness) if r["kind"] == "resident"][start_resident_before:]
+        assert all(not pid_alive(r["pid"]) for r in resident_new)
+    finally:
+        if wlog.is_dir():
+            wlog.rmdir()
+        wlog.write_text("")
+
+    # If cleanup cannot be confirmed, _launch_runtime must surface the residual.
+    def fake_stop(cfg_, runtime_, reason_, **kw):
+        res = real_stop(cfg_, runtime_, reason_, **kw)
+        return {"stopped": False,
+                "residual_processes": [{"role": "godot", "pid": 424242,
+                                        "status": "unknown", "reason": "injected"}],
+                "residual_records": [{"role": "godot", "pid": 424242,
+                                      "status": "unknown", "reason": "injected"}],
+                "residual_groups": [], "killed": False}
+    monkeypatch.setattr(sess, "stop_runtime", fake_stop)
+    wlog.unlink()
+    wlog.mkdir()
+    try:
+        with pytest.raises(PreviewError) as ei2:
+            sess._launch_runtime(cfg, sd, sid, 3, "windowed")
+        err2 = ei2.value
+        assert err2.code == "runtime_start_failed"
+        assert err2.extra.get("residual_records")
+        assert err2.needs_reconciliation is True
+        for pid in [r["pid"] for r in record_lines(harness) if r["kind"] == "resident"]:
+            assert not pid_alive(pid)
+    finally:
+        if wlog.is_dir():
+            wlog.rmdir()
+        wlog.write_text("")
+
+
+def test_observation_interleavings_never_stop_or_dispatch_to_replacement(harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+    from aitelier.dev_preview.runtime import RequestCancelled
+
+    repo = make_repo(harness["authorized"], "game", {"label.txt": "g1"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    cfg = _inproc_cfg(monkeypatch, harness)
+    ctx = sess.CommandContext(cfg, "look")
+    args = SimpleNamespace(session_id=sid, timeout=None)
+    state = read_state(harness, sid)
+    baseline_gen, baseline_pid = state["generation"], state["runtime"]["pid"]
+    shots0 = len(evidence_shots(harness, sid))
+    assert baseline_gen == 1 and pid_alive(baseline_pid)
+
+    # 1) cancel while a replacement gen+1 is already running.
+    def cancel_and_replace(*a, **kw):
+        new = _replace_gen_via_cli(harness, repo, sid, "g2")
+        assert new[0] == baseline_gen + 1 and new[1] != baseline_pid
+        raise RequestCancelled()
+    monkeypatch.setattr(sess, "make_request", cancel_and_replace)
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_look(ctx, args)
+    assert ei.value.code == "cancelled"
+    st = read_state(harness, sid)
+    new_gen, new_pid = st["generation"], st["runtime"]["pid"]
+    assert new_gen == 2 and new_pid != baseline_pid and pid_alive(new_pid)
+    assert st["runtime"]["state"] == "running" and not st["runtime"].get("residual_unconfirmed")
+    assert len(evidence_shots(harness, sid)) == shots0
+    assert all(r["status"] != "active" for r in read_slots(harness))
+
+    # 2) action timeout while replacement gen+1 is running.
+    baseline_gen, baseline_pid = new_gen, new_pid
+    def timeout_and_replace(*a, **kw):
+        new = _replace_gen_via_cli(harness, repo, sid, "g3")
+        assert new[0] == baseline_gen + 1 and new[1] != baseline_pid
+        raise PreviewError("action_timeout", "injected timeout", status="failed",
+                           blocked_by="runtime_absent")
+    monkeypatch.setattr(sess, "make_request", timeout_and_replace)
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_look(ctx, args)
+    assert ei.value.code == "action_timeout"
+    st = read_state(harness, sid)
+    new_gen, new_pid = st["generation"], st["runtime"]["pid"]
+    assert new_gen == 3 and new_pid != baseline_pid and pid_alive(new_pid)
+    assert st["runtime"]["state"] == "running"
+    assert len(evidence_shots(harness, sid)) == shots0
+
+    # 3) forged reply for old generation arrives after replacement gen+1.
+    baseline_gen, baseline_pid = new_gen, new_pid
+    def old_reply(*a, **kw):
+        _replace_gen_via_cli(harness, repo, sid, "g4")
+        return ({"ok": True, "reply_id": "req-old", "generation": baseline_gen,
+                 "pid": baseline_pid, "frames": 1, "inputs": [], "captures": [],
+                 "state": {"label": "stale"}}, "req-old")
+    monkeypatch.setattr(sess, "make_request", old_reply)
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_look(ctx, args)
+    assert ei.value.blocked_by in ("stale_generation", "runtime_mismatch")
+    st = read_state(harness, sid)
+    new_gen, new_pid = st["generation"], st["runtime"]["pid"]
+    assert new_gen == 4 and new_pid != baseline_pid and pid_alive(new_pid)
+    assert st["runtime"]["state"] == "running"
+    assert len(evidence_shots(harness, sid)) == shots0
+
+    # 4) queued lease for old generation: replacement happens before dispatch;
+    # the admitted old lease must refuse stale generation and never reach gen2.
+    baseline_gen, baseline_pid = new_gen, new_pid
+    real_acquire = sess._acquire_slot
+    def acquire_then_replace(ctx_, session_, sdir_, action_, timeout_, **kw):
+        lease = real_acquire(ctx_, session_, sdir_, action_, timeout_, **kw)
+        _replace_gen_via_cli(harness, repo, sid, "g5")
+        return lease
+    monkeypatch.setattr(sess, "_acquire_slot", acquire_then_replace)
+    monkeypatch.setattr(sess, "make_request",
+                        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("dispatched to newer generation")))
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_look(ctx, args)
+    assert ei.value.blocked_by in ("stale_generation", "runtime_mismatch")
+    st = read_state(harness, sid)
+    assert st["generation"] == baseline_gen + 1
+    assert st["runtime"]["pid"] != baseline_pid and st["runtime"]["state"] == "running"
+    assert pid_alive(st["runtime"]["pid"])
+    assert all(r["status"] != "active" for r in read_slots(harness))
+    assert len(evidence_shots(harness, sid)) == shots0
+
+
+def test_web_export_lease_loss_and_heartbeat_zero_rows(harness, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview import runtime as rt
+    from aitelier.dev_preview.config import PreviewError
+
+    repo = make_repo(harness["authorized"], "game", {"label.txt": "web"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    cfg = _inproc_cfg(monkeypatch, harness)
+    ctx = sess.CommandContext(cfg, "check")
+    args = SimpleNamespace(session_id=sid, web=True, timeout=None)
+
+    # Heartbeat reports zero rows honestly and does not extend the stale lease.
+    lease = ctx.ledger.acquire(
+        session_id=sid, generation=1, action="look", timeout=1,
+        operation_id=ctx.operation_id,
+        cancel_check=lambda: False, formal_check=lambda: {})
+    old_exp = lease["lease_expires_at"]
+    assert ctx.ledger.release_session_slots(sid, "stopped") == 1
+    assert ctx.ledger.heartbeat(lease) is False
+    assert lease["lease_expires_at"] == old_exp
+
+    # Slot permanently lost before web export: refuse with zero export effects.
+    real_acquire = sess._acquire_slot
+    def acquire_then_release(ctx_, session_, sdir_, action_, timeout_, **kw):
+        l = real_acquire(ctx_, session_, sdir_, action_, timeout_, **kw)
+        ctx_.ledger.release_session_slots(sid, "stopped")
+        return l
+    monkeypatch.setattr(sess, "_acquire_slot", acquire_then_release)
+    web_before = len([r for r in record_lines(harness)
+                      if r["kind"] in ("web_export_start", "web_export")])
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_check(ctx, args)
+    assert ei.value.code == "slot_lost"
+    assert not (sd / "evidence" / "web" / "index.html").exists()
+    web_after = len([r for r in record_lines(harness)
+                     if r["kind"] in ("web_export_start", "web_export")])
+    assert web_after == web_before
+    assert all(r["status"] != "active" for r in read_slots(harness))
+
+    # Periodic lease loss during exporter polling kills its own child and refuses.
+    monkeypatch.setattr(sess, "_acquire_slot", real_acquire)
+    set_fake_config(harness, web_export_start_delay_sec=2.0)
+    timer_done = threading.Event()
+    def drop_lease():
+        try:
+            from aitelier.dev_preview.slots import SlotLedger
+            l2 = SlotLedger(cfg)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if not (harness["state"] / "preview-slots.sqlite3").exists():
+                    time.sleep(0.02)
+                    continue
+                if l2.release_session_slots(sid, "stopped") > 0:
+                    return
+                time.sleep(0.02)
+        finally:
+            timer_done.set()
+    t = threading.Timer(0.15, drop_lease)
+    t.start()
+    ctx2 = sess.CommandContext(cfg, "check")
+    try:
+        with pytest.raises(PreviewError) as ei2:
+            sess.cmd_check(ctx2, SimpleNamespace(session_id=sid, web=True, timeout=None))
+        assert ei2.value.code == "slot_lost"
+    finally:
+        t.join(timeout=5)
+    assert timer_done.is_set()
+    assert not (sd / "evidence" / "web" / "index.html").exists()
+    assert not any(r["kind"] == "web_export_start" for r in record_lines(harness))
+    assert all(r["status"] != "active" for r in read_slots(harness))
+
+
+def _tree_files(root: Path) -> dict:
+    out = {}
+    if not root.exists():
+        return out
+    for q in sorted(root.rglob("*")):
+        if q.is_file() and not q.is_symlink():
+            out[q.relative_to(root).as_posix()] = hashlib.sha256(q.read_bytes()).hexdigest()
+    return out
+
+
+def test_reload_fault_injection_rolls_back_every_material(harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+
+    def setup(name, label="old"):
+        repo = make_repo(harness["authorized"], name, {"label.txt": label})
+        sid, _ = start_session(harness, repo)
+        sd = session_dir(harness, sid)
+        st0 = read_state(harness, sid)
+        base = {
+            "repo": repo, "sid": sid, "sd": sd, "st0": st0,
+            "pid0": st0["runtime"]["pid"],
+            "manifest0": (sd / "manifest.json").read_bytes(),
+            "cache_ident0": (sd / "cache" / "identity.json").read_bytes(),
+            "cache_assets0": (sd / "cache" / "godot_cache" / "assets.sha").read_bytes(),
+            "godot0": _tree_files(sd / "source" / ".godot"),
+            "project0": (sd / "source" / "project.godot").read_bytes(),
+            "probe0": (sd / "source" / "_aitelier_preview_probe.gd").read_bytes(),
+        }
+        (repo / "label.txt").write_text(label + "-new")
+        return base
+
+    def reload_inproc(sid):
+        ctx = sess.CommandContext(cfg, "reload")
+        return sess.cmd_reload(ctx, SimpleNamespace(session_id=sid, reuse_cache=False))
+
+    # 1) save_state failure after manifest publication: manifest/gen/cache/godot restored.
+    b = setup("f1")
+    real_save = sess.save_state
+    fail_once = {"v": False}
+    def bad_save(sd_, session_):
+        if not fail_once["v"]:
+            fail_once["v"] = True
+            raise OSError("injected save_state failure")
+        return real_save(sd_, session_)
+    monkeypatch.setattr(sess, "save_state", bad_save)
+    with pytest.raises(OSError):
+        reload_inproc(b["sid"])
+    monkeypatch.setattr(sess, "save_state", real_save)
+    sd = b["sd"]
+    st = read_state(harness, b["sid"])
+    assert st["generation"] == 1
+    assert (sd / "source" / "label.txt").read_text() == "old"
+    assert (sd / "manifest.json").read_bytes() == b["manifest0"]
+    assert (sd / "cache" / "identity.json").read_bytes() == b["cache_ident0"]
+    assert (sd / "cache" / "godot_cache" / "assets.sha").read_bytes() == b["cache_assets0"]
+    assert _tree_files(sd / "source" / ".godot") == b["godot0"]
+    assert st["runtime"]["state"] == "failed"
+    assert not st["runtime"].get("pid") and not st["runtime"].get("residual_unconfirmed")
+    assert not pid_alive(b["pid0"])
+    assert not list((sd / "tmp").glob("reload-*"))
+
+    # 2) cache_new move failure: old cache restored intact, old runtime stopped cleanly.
+    b = setup("f2")
+    real_move = sess.shutil.move
+    def bad_move(src, dst, *a, **kw):
+        if str(src).endswith("cache_new"):
+            raise OSError("injected cache_new move failure")
+        return real_move(src, dst, *a, **kw)
+    monkeypatch.setattr(sess.shutil, "move", bad_move)
+    with pytest.raises(OSError):
+        reload_inproc(b["sid"])
+    monkeypatch.setattr(sess.shutil, "move", real_move)
+    sd = b["sd"]
+    st = read_state(harness, b["sid"])
+    assert st["generation"] == 1
+    assert (sd / "cache" / "identity.json").read_bytes() == b["cache_ident0"]
+    assert (sd / "cache" / "godot_cache" / "assets.sha").read_bytes() == b["cache_assets0"]
+    assert (sd / "manifest.json").read_bytes() == b["manifest0"]
+    assert (sd / "source" / "label.txt").read_text() == "old"
+    assert _tree_files(sd / "source" / ".godot") == b["godot0"]
+    assert st["runtime"]["state"] == "failed" and not pid_alive(b["pid0"])
+
+    # 3) probe install failure after sync but before old .godot move:
+    # old runtime stays alive and old .godot is never removed/moved.
+    b = setup("f3")
+    real_probe = sess.install_probe
+    def bad_probe(dir_):
+        real_probe(dir_)
+        if Path(dir_).resolve() == (b["sd"] / "source").resolve():
+            raise OSError("injected probe install failure")
+    monkeypatch.setattr(sess, "install_probe", bad_probe)
+    st_before_bytes = (b["sd"] / "state.json").read_bytes()
+    with pytest.raises(OSError):
+        reload_inproc(b["sid"])
+    monkeypatch.setattr(sess, "install_probe", real_probe)
+    sd = b["sd"]
+    assert pid_alive(b["pid0"])
+    assert (sd / "state.json").read_bytes() == st_before_bytes
+    st = read_state(harness, b["sid"])
+    assert st["generation"] == 1 and st["runtime"]["state"] == "running"
+    assert (sd / "source" / "label.txt").read_text() == "old"
+    assert (sd / "source" / "project.godot").read_bytes() == b["project0"]
+    assert (sd / "source" / "_aitelier_preview_probe.gd").read_bytes() == b["probe0"]
+    assert _tree_files(sd / "source" / ".godot") == b["godot0"]
+    assert (sd / "manifest.json").read_bytes() == b["manifest0"]
+    assert (sd / "cache" / "identity.json").read_bytes() == b["cache_ident0"]
+    assert not list((sd / "tmp").glob("reload-*"))
+
+    # 4) apply_sync failure before mutation never stops old runtime or edits files.
+    b = setup("f4")
+    real_stop = sess.stop_runtime
+    stop_spy = []
+    def spy_stop(*a, **kw):
+        stop_spy.append(1)
+        return real_stop(*a, **kw)
+    monkeypatch.setattr(sess, "stop_runtime", spy_stop)
+    def bad_apply(*a, **kw):
+        raise PreviewError("sync_apply_failed", "injected sync failure",
+                           status="failed", blocked_by="source_boundary")
+    real_apply = sess.apply_sync
+    monkeypatch.setattr(sess, "apply_sync", bad_apply)
+    with pytest.raises(PreviewError) as ei:
+        reload_inproc(b["sid"])
+    monkeypatch.setattr(sess, "stop_runtime", real_stop)
+    monkeypatch.setattr(sess, "apply_sync", real_apply)
+    assert ei.value.code == "sync_apply_failed"
+    assert stop_spy == [] and pid_alive(b["pid0"])
+    sd = b["sd"]
+    st = read_state(harness, b["sid"])
+    assert st["generation"] == 1 and st["runtime"]["state"] == "running"
+    assert (sd / "source" / "label.txt").read_text() == "old"
+    assert (sd / "manifest.json").read_bytes() == b["manifest0"]
+    assert (sd / "source" / "_aitelier_preview_probe.gd").read_bytes() == b["probe0"]
+    assert _tree_files(sd / "source" / ".godot") == b["godot0"]
+    assert not list((sd / "tmp").glob("reload-*"))
+
+    # 5) restore_snapshot error + new launch failure: rollback errors reported,
+    # stage material retained, state records rollback_failed/residual.
+    b = setup("f5")
+    real_restore = sess.restore_snapshot
+    monkeypatch.setattr(sess, "restore_snapshot",
+                        lambda backups: ["injected restore failure"])
+    real_launch = sess._launch_runtime
+    def fail_launch(*a, **kw):
+        raise PreviewError("runtime_start_failed", "injected launch failure",
+                           status="failed", blocked_by="runtime_absent")
+    monkeypatch.setattr(sess, "_launch_runtime", fail_launch)
+    with pytest.raises(PreviewError) as ei2:
+        reload_inproc(b["sid"])
+    monkeypatch.setattr(sess, "restore_snapshot", real_restore)
+    monkeypatch.setattr(sess, "_launch_runtime", real_launch)
+    err = ei2.value
+    assert err.code == "runtime_start_failed"
+    assert err.extra.get("rollback_errors") and err.extra.get("rollback_material_preserved") is True
+    assert err.needs_reconciliation is True
+    sd = b["sd"]
+    st = read_state(harness, b["sid"])
+    assert st["generation"] == 1
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("rollback_failed") is True
+    assert st["runtime"].get("rollback_errors")
+    assert st["runtime"].get("residual_unconfirmed") is True
+    stages = list((sd / "tmp").glob("reload-*"))
+    assert stages, "rollback material stage must be preserved"
+    assert (sd / "manifest.json").read_bytes() == b["manifest0"]
+    # reset for fixture cleanup
+    st["runtime"] = {"state": "stopped", "mode": "windowed", "processes": []}
+    (sd / "state.json").write_text(json.dumps(st))
+
+    # 6) rollback stopping a newly launched runtime that cannot be confirmed
+    # preserves its residual records instead of claiming success.
+    b = setup("f6")
+    real_save2 = sess.save_state
+    fail2 = {"v": False}
+    def bad_save2(sd_, session_):
+        if not fail2["v"]:
+            fail2["v"] = True
+            raise OSError("injected post-launch save failure")
+        return real_save2(sd_, session_)
+    monkeypatch.setattr(sess, "save_state", bad_save2)
+    real_stop2 = sess.stop_runtime
+    def fake_resid_stop(cfg_, runtime_, reason_="stopped", **kw):
+        res = real_stop2(cfg_, runtime_, reason_, **kw)
+        if reason_ == "reload_failed":
+            rec = {"role": "watcher", "pid": 999998, "pgid": 999998,
+                   "status": "unknown", "reason": "injected residual"}
+            return {"stopped": False, "residual_processes": [rec],
+                    "residual_records": [rec], "residual_groups": [], "killed": False}
+        return res
+    monkeypatch.setattr(sess, "stop_runtime", fake_resid_stop)
+    with pytest.raises(OSError):
+        reload_inproc(b["sid"])
+    monkeypatch.setattr(sess, "save_state", real_save2)
+    monkeypatch.setattr(sess, "stop_runtime", real_stop2)
+    sd = b["sd"]
+    st = read_state(harness, b["sid"])
+    assert st["generation"] == 1
+    assert (sd / "source" / "label.txt").read_text() == "old"
+    assert (sd / "manifest.json").read_bytes() == b["manifest0"]
+    assert (sd / "cache" / "identity.json").read_bytes() == b["cache_ident0"]
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("residual_unconfirmed") is True
+    assert any(r.get("pid") == 999998 for r in st["runtime"].get("residual_processes") or [])
+    new_residents = [r for r in record_lines(harness) if r["kind"] == "resident"
+                     and r.get("env", {}).get("AITELIER_DEV_PREVIEW_GENERATION") == "2"]
+    assert new_residents and all(not pid_alive(r["pid"]) for r in new_residents)
+    # reset for fixture cleanup
+    st["runtime"] = {"state": "stopped", "mode": "windowed", "processes": []}
+    (sd / "state.json").write_text(json.dumps(st))
+
+
+def test_explicit_reparse_completion_and_existing_probe_preserved(harness):
+    repo = make_repo(harness["authorized"], "game", {"label.txt": "reparse"})
+    sentinel = "extends Node\n# user sentinel __parse_all.gd\n"
+    (repo / "__parse_all.gd").write_text(sentinel)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "sentinel")
+    sid, _ = start_session(harness, repo)
+    cp = cli(harness, "check", sid)
+    env = parse_single(cp)
+    assert cp.returncode == 0 and env["result"]["compile_ok"] is True
+    assert env["result"]["phases"]["explicit_reparse"]["complete"] is True
+    assert env["result"]["phases"]["explicit_reparse"]["scripts_total"] >= 2
+    assert env["result"]["phases"]["explicit_reparse"]["scripts_loaded"] >= 1
+    reparses = [r for r in record_lines(harness) if r["kind"] == "reparse"]
+    assert reparses and reparses[-1]["existing_parse_all"] == sentinel
+    assert (repo / "__parse_all.gd").read_text() == sentinel
+    assert not (repo / "_aitelier_preview_probe.gd").exists()
+
+    for fault in ("no_marker", "exit_1", "killed"):
+        set_fake_config(harness, reparse_fault=fault)
+        cp = cli(harness, "check", sid)
+        env = parse_single(cp)
+        assert cp.returncode != 0 and env["ok"] is False, fault
+        assert env["result"]["compile_ok"] is False, fault
+        assert env["result"]["phases"]["explicit_reparse"]["complete"] is False, fault
+        assert env["result"]["phases"]["explicit_reparse"]["scripts_loaded"] == -1, fault
+        msgs = " ".join(e.get("msg", "") for e in env["result"]["errors"])
+        assert "reparse" in msgs.lower(), (fault, msgs)
+        assert any(e.get("kind") == "execution" for e in env["result"]["errors"]), fault
+    set_fake_config(harness, reparse_fault=None)
+    cp = cli(harness, "check", sid)
+    env = parse_single(cp)
+    assert cp.returncode == 0 and env["result"]["compile_ok"] is True
+    assert (repo / "__parse_all.gd").read_text() == sentinel
+
+
+def test_stopped_session_not_resurrected_by_formal_and_reload_lock_released(harness):
+    # Stopped session: formal demand + parked look must never launch godot.
+    repo = make_repo(harness["authorized"], "game", {"label.txt": "stopped"})
+    sid, _ = start_session(harness, repo)
+    cp = cli(harness, "stop", sid)
+    assert cp.returncode == 0
+    sd = session_dir(harness, sid)
+    st_stopped = (sd / "state.json").read_bytes()
+    residents0 = len([r for r in record_lines(harness) if r["kind"] == "resident"])
+    formal_insert(harness["owners_db"], "active")
+    cp = cli(harness, "look", sid)
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["blocked_by"] == "formal_render_owner"
+    assert (sd / "state.json").read_bytes() == st_stopped
+    assert read_state(harness, sid)["runtime"]["state"] == "stopped"
+    assert len([r for r in record_lines(harness) if r["kind"] == "resident"]) == residents0
+    formal_clear(harness["owners_db"])
+    cp = cli(harness, "look", sid)
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["blocked_by"] == "runtime_absent"
+    assert read_state(harness, sid)["runtime"]["state"] == "stopped"
+    assert len([r for r in record_lines(harness) if r["kind"] == "resident"]) == residents0
+    assert (sd / "state.json").read_bytes() == st_stopped
+
+    # Slow import: reload releases the session lock so watcher parks old runtime
+    # while staging is still importing; reload then aborts formal with old gen intact.
+    repo2 = make_repo(harness["authorized"], "game2", {"label.txt": "yield-old"})
+    sid2, _ = start_session(harness, repo2)
+    sd2 = session_dir(harness, sid2)
+    pid0 = read_state(harness, sid2)["runtime"]["pid"]
+    residents_before = len([r for r in record_lines(harness) if r["kind"] == "resident"])
+    (repo2 / "label.txt").write_text("yield-new")
+    set_fake_config(harness, import_delay_sec=2.0,
+                    import_delay_path_contains="/raw/proj")
+    reload_proc = subprocess.Popen(
+        [sys.executable, "-m", "aitelier.dev_preview", "reload", sid2],
+        cwd=str(REPO_ROOT), env={**harness["env"]}, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
+    try:
+        wait_until(lambda: any(r["kind"] == "import" and
+                               "/raw/proj" in (r.get("project") or "")
+                               for r in record_lines(harness)), timeout=5)
+        t_before = time.monotonic()
+        formal_insert(harness["owners_db"], "active")
+        wait_until(lambda: read_state(harness, sid2)["runtime"]["state"] == "parked"
+                   and not pid_alive(pid0), timeout=1.6)
+        park_elapsed = time.monotonic() - t_before
+        assert park_elapsed < 1.9, f"watcher was delayed by reload lock ({park_elapsed:.2f}s)"
+        out, err = reload_proc.communicate(timeout=20)
+    finally:
+        if reload_proc.poll() is None:
+            reload_proc.kill()
+            reload_proc.wait(timeout=5)
+    rel = parse_single(subprocess.CompletedProcess(reload_proc.args, reload_proc.returncode,
+                                                   out, err))
+    assert reload_proc.returncode != 0 and rel["ok"] is False
+    assert rel["refusal"]["blocked_by"] == "formal_render_owner"
+    assert rel["result"]["generation"] == 1
+    st2 = read_state(harness, sid2)
+    assert st2["generation"] == 1 and st2["runtime"]["state"] == "parked"
+    assert not pid_alive(pid0)
+    assert (sd2 / "source" / "label.txt").read_text() == "yield-old"
+    assert len([r for r in record_lines(harness) if r["kind"] == "resident"]) == residents_before
+    (repo2 / "label.txt").write_text("yield-old")
+    formal_clear(harness["owners_db"])
+    cp = cli(harness, "look", sid2)
+    env = parse_single(cp)
+    assert cp.returncode == 0 and env["source"]["generation"] == 1
+    assert env["evidence"]["state_snapshot"]["label"] == "yield-old"
+    assert (sd2 / "source" / "label.txt").read_text() == "yield-old"
+
+
+def test_reload_checks_formal_before_launch_and_preserves_old_generation(harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    repo = make_repo(harness["authorized"], "game", {"label.txt": "pre"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    cfg = _inproc_cfg(monkeypatch, harness)
+    st0 = read_state(harness, sid)
+    pid0 = st0["runtime"]["pid"]
+    manifest0 = (sd / "manifest.json").read_bytes()
+    (repo / "label.txt").write_text("pre-new")
+    trigger = {"v": False}
+    real_move = sess.shutil.move
+    def move_watch(src, dst, *a, **kw):
+        res = real_move(src, dst, *a, **kw)
+        if str(src).endswith("cache_new"):
+            trigger["v"] = True
+        return res
+    monkeypatch.setattr(sess.shutil, "move", move_watch)
+    real_formal = sess.check_formal_demand
+    def formal_after_cache(cfg_):
+        if trigger["v"]:
+            return {"formal_demand": True, "blocked_by": "formal_render_owner",
+                    "owner_kind": "active", "owner_id": "injected-owner",
+                    "blocking_owner_ids": ["injected-owner"]}
+        return real_formal(cfg_)
+    monkeypatch.setattr(sess, "check_formal_demand", formal_after_cache)
+    ctx = sess.CommandContext(cfg, "reload")
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_reload(ctx, SimpleNamespace(session_id=sid, reuse_cache=False))
+    monkeypatch.setattr(sess.shutil, "move", real_move)
+    monkeypatch.setattr(sess, "check_formal_demand", real_formal)
+    assert ei.value.blocked_by == "formal_render_owner"
+    assert ei.value.extra.get("generation") == 1
+    assert ei.value.extra.get("previous_generation_preserved") is True
+    st = read_state(harness, sid)
+    assert st["generation"] == 1 and st["runtime"]["state"] == "parked"
+    assert not pid_alive(pid0)
+    assert (sd / "source" / "label.txt").read_text() == "pre"
+    assert (sd / "manifest.json").read_bytes() == manifest0
+    assert not (sd / "source" / "label.txt").read_text() == "pre-new"
+    # No new generation-2 resident was launched.
+    assert not [r for r in record_lines(harness) if r["kind"] == "resident"
+                and r.get("env", {}).get("AITELIER_DEV_PREVIEW_GENERATION") == "2"]
+    (repo / "label.txt").write_text("pre")
+    cp = cli(harness, "look", sid)
+    env = parse_single(cp)
+    assert cp.returncode == 0 and env["source"]["generation"] == 1
+    assert env["evidence"]["state_snapshot"]["label"] == "pre"
+
+    # Formal demand arriving just after the new runtime launched is also caught;
+    # the new runtime is stopped and old generation restored as parked.
+    pid_before2 = read_state(harness, sid)["runtime"]["pid"]
+    assert pid_alive(pid_before2)
+    (repo / "label.txt").write_text("pre3")
+    trigger["v"] = False
+    real_launch = sess._launch_runtime
+    def launch_then_formal(cfg_, sdir_, sid_, gen, mode):
+        res = real_launch(cfg_, sdir_, sid_, gen, mode)
+        trigger["v"] = True
+        return res
+    monkeypatch.setattr(sess, "_launch_runtime", launch_then_formal)
+    monkeypatch.setattr(sess, "check_formal_demand", formal_after_cache)
+    ctx2 = sess.CommandContext(cfg, "reload")
+    with pytest.raises(PreviewError) as ei2:
+        sess.cmd_reload(ctx2, SimpleNamespace(session_id=sid, reuse_cache=False))
+    monkeypatch.setattr(sess, "_launch_runtime", real_launch)
+    monkeypatch.setattr(sess.shutil, "move", real_move)
+    monkeypatch.setattr(sess, "check_formal_demand", real_formal)
+    assert ei2.value.blocked_by == "formal_render_owner"
+    assert ei2.value.extra.get("generation") == 1
+    st2 = read_state(harness, sid)
+    assert st2["generation"] == 1 and st2["runtime"]["state"] == "parked"
+    assert not pid_alive(pid_before2)
+    assert (sd / "source" / "label.txt").read_text() == "pre"
+    assert (sd / "manifest.json").read_bytes() == manifest0
+    gen2_res = [r for r in record_lines(harness) if r["kind"] == "resident"
+                and r.get("env", {}).get("AITELIER_DEV_PREVIEW_GENERATION") == "2"]
+    assert gen2_res and all(not pid_alive(r["pid"]) for r in gen2_res)
+    (repo / "label.txt").write_text("pre")
+    cp = cli(harness, "look", sid)
+    env = parse_single(cp)
+    assert cp.returncode == 0 and env["source"]["generation"] == 1
+    assert env["evidence"]["state_snapshot"]["label"] == "pre"
+
+
+def _png_bytes(width: int = 2, height: int = 2) -> bytes:
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
+    def chunk(t, d):
+        return (struct.pack(">I", len(d)) + t + d +
+                struct.pack(">I", zlib.crc32(t + d) & 0xffffffff))
+    return (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def test_png_parser_validates_full_structure(harness):
+    from aitelier.dev_preview.runtime import parse_png_size_bytes
+    valid = _png_bytes(3, 2)
+    assert parse_png_size_bytes(valid) == (3, 2)
+    # 33-byte signature+IHDR only with invalid CRC
+    ihdr = valid[8:33]
+    bad33 = valid[:8] + ihdr[:-4] + b"\xde\xad\xbe\xef"
+    assert len(bad33) == 33 and parse_png_size_bytes(bad33) is None
+    # valid 33-byte IHDR but no IDAT/IEND
+    assert parse_png_size_bytes(valid[:33]) is None
+    # CRC failure on IDAT
+    idat_at = valid.index(b"IDAT")
+    broken = bytearray(valid)
+    broken[idat_at - 5] ^= 0xff
+    assert parse_png_size_bytes(bytes(broken)) is None
+    # missing IEND
+    assert parse_png_size_bytes(valid[:-12]) is None
+    # trailing bytes after IEND
+    assert parse_png_size_bytes(valid + b"x") is None
+    # bad zlib payload
+    raw_bad = (b"\x89PNG\r\n\x1a\n" +
+               struct.pack(">I", 13) + b"IHDR" +
+               struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0) +
+               struct.pack(">I", zlib.crc32(b"IHDR" + struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)) & 0xffffffff) +
+               struct.pack(">I", 4) + b"IDAT" + b"\x00\x00\x00\x00" +
+               struct.pack(">I", zlib.crc32(b"IDAT" + b"\x00\x00\x00\x00") & 0xffffffff) +
+               struct.pack(">I", 0) + b"IEND" +
+               struct.pack(">I", zlib.crc32(b"IEND") & 0xffffffff))
+    assert parse_png_size_bytes(raw_bad) is None
+    # wrong decompressed row size
+    narrow = (b"\x89PNG\r\n\x1a\n" +
+              struct.pack(">I", 13) + b"IHDR" +
+              struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0) +
+              struct.pack(">I", zlib.crc32(b"IHDR" + struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)) & 0xffffffff) +
+              struct.pack(">I", len(zlib.compress(b"\x00"))) + b"IDAT" + zlib.compress(b"\x00") +
+              struct.pack(">I", zlib.crc32(b"IDAT" + zlib.compress(b"\x00")) & 0xffffffff) +
+              struct.pack(">I", 0) + b"IEND" +
+              struct.pack(">I", zlib.crc32(b"IEND") & 0xffffffff))
+    assert parse_png_size_bytes(narrow) is None
+
+
+def test_runtime_readiness_health_xvfb_timeout_and_unavailable_boot(harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview import runtime as rt
+    from aitelier.dev_preview.config import PreviewError
+
+    # Explicit ready signal must match pid+generation and be parseable; failures
+    # clean up every spawned process and never claim success.
+    for fault in ("wrong_pid", "wrong_generation", "bad_json", "none"):
+        set_fake_config(harness, ready_fault=fault)
+        repo = make_repo(harness["authorized"], f"rd-{fault}", {"label.txt": fault})
+        before = len([r for r in record_lines(harness) if r["kind"] == "resident"])
+        cp = cli(harness, "start", "--project", "project-a", "--attempt", "attempt-a",
+                 "--worktree", str(repo),
+                 env_override={"AITELIER_DEV_PREVIEW_START_WAIT_SEC": "0.25"})
+        env = parse_single(cp)
+        assert cp.returncode != 0 and env["ok"] is False, (fault, env)
+        assert env["refusal"]["code"] == "runtime_start_failed", fault
+        assert env["refusal"]["blocked_by"] == "runtime_absent", fault
+        residents = [r for r in record_lines(harness) if r["kind"] == "resident"][before:]
+        assert residents and all(not pid_alive(r["pid"]) for r in residents), fault
+        sid = env["identity"]["session_id"]
+        st = read_state(harness, sid)
+        assert st["runtime"]["state"] == "failed", fault
+        assert not st["runtime"].get("residual_unconfirmed"), fault
+        assert st["runtime"].get("processes") == [], fault
+    set_fake_config(harness, ready_fault=None)
+
+    # Exited watcher right after launch is detected and runtime cleaned up.
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "watcher-exited", {"label.txt": "we"})
+    real_start_watcher = sess.start_watcher
+    def die_after_start(cfg_, sdir_, sid_):
+        rec = real_start_watcher(cfg_, sdir_, sid_)
+        try:
+            os.kill(rec["pid"], signal.SIGKILL)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 2
+        while pid_alive(rec["pid"]) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return rec
+    monkeypatch.setattr(sess, "start_watcher", die_after_start)
+    before = len([r for r in record_lines(harness) if r["kind"] == "resident"])
+    ctx = sess.CommandContext(cfg, "start")
+    args = SimpleNamespace(project="project-a", attempt="attempt-a",
+                           worktree=str(repo), untracked="include-nonignored",
+                           runtime="windowed", reuse_cache=False)
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_start(ctx, args)
+    monkeypatch.setattr(sess, "start_watcher", real_start_watcher)
+    assert ei.value.code == "runtime_start_failed"
+    residents = [r for r in record_lines(harness) if r["kind"] == "resident"][before:]
+    assert residents and all(not pid_alive(r["pid"]) for r in residents)
+    sid = ctx.session["session_id"]
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "failed"
+    assert not st["runtime"].get("residual_unconfirmed")
+
+    # Slow Xvfb that never creates its readiness socket: timeout refuses, engine
+    # is never launched, and the display helper is cleaned up.
+    pidfile = harness["root"] / "slow-xvfb.pid"
+    slow = harness["root"] / "slow-xvfb"
+    slow.write_text("#!/usr/bin/env python3\nimport os, time\n"
+                    f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+                    "time.sleep(60)\n")
+    slow.chmod(0o755)
+    repo = make_repo(harness["authorized"], "slow-xvfb", {"label.txt": "slow"})
+    before = len([r for r in record_lines(harness) if r["kind"] == "resident"])
+    cp = cli(harness, "start", "--project", "project-a", "--attempt", "attempt-a",
+             "--worktree", str(repo), env_override={
+                 "AITELIER_DEV_PREVIEW_XVFB_BIN": str(slow),
+                 "AITELIER_DEV_PREVIEW_DISPLAY_READY_SEC": "0.2",
+                 "AITELIER_DEV_PREVIEW_START_WAIT_SEC": "1"})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "runtime_start_failed"
+    assert len([r for r in record_lines(harness) if r["kind"] == "resident"]) == before
+    assert pidfile.is_file() and not pid_alive(int(pidfile.read_text()))
+    st = read_state(harness, env["identity"]["session_id"])
+    assert st["runtime"]["state"] == "failed"
+    assert not st["runtime"].get("residual_unconfirmed")
+
+    # Unavailable boot identity: verification cannot confirm, residual records
+    # are preserved and cleanup never falsely reports success.
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "no-boot", {"label.txt": "nb"})
+    xrec_before = len(record_lines(harness, "xvfb"))
+    real_boot = rt.boot_id
+    monkeypatch.setattr(rt, "boot_id", lambda: "")
+    ctx = sess.CommandContext(cfg, "start")
+    args = SimpleNamespace(project="project-a", attempt="attempt-a",
+                           worktree=str(repo), untracked="include-nonignored",
+                           runtime="windowed", reuse_cache=False)
+    try:
+        with pytest.raises(PreviewError) as ei2:
+            sess.cmd_start(ctx, args)
+        assert ei2.value.code == "runtime_start_failed"
+        assert ei2.value.needs_reconciliation is True
+        assert ei2.value.extra.get("residual_records")
+        sid = ctx.session["session_id"]
+        st = read_state(harness, sid)
+        assert st["runtime"]["state"] == "failed"
+        assert st["runtime"].get("residual_unconfirmed") is True
+        assert st["runtime"].get("residual_records") or st["runtime"].get("residual_processes")
+    finally:
+        monkeypatch.setattr(rt, "boot_id", real_boot)
+        for x in record_lines(harness, "xvfb")[xrec_before:]:
+            pid = x.get("pid")
+            if isinstance(pid, int) and pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        sid = ctx.session["session_id"]
+        st = read_state(harness, sid)
+        st["runtime"] = {"state": "stopped", "mode": "windowed", "processes": []}
+        (session_dir(harness, sid) / "state.json").write_text(json.dumps(st))
+
+    # Health truthfully reports externally killed runtime as unverified/not live.
+    repo = make_repo(harness["authorized"], "health-dead", {"label.txt": "hd"})
+    sid, env = start_session(harness, repo)
+    st = read_state(harness, sid)
+    godot_pid = st["runtime"]["pid"]
+    os.kill(godot_pid, signal.SIGKILL)
+    deadline = time.monotonic() + 3
+    while pid_alive(godot_pid) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    cp = cli(harness, "health", "--session", sid)
+    h = parse_single(cp)
+    assert cp.returncode == 0
+    assert h["runtime"]["verified"] is False
+    assert h["result"]["sessions"][0]["runtime_live"] is False
+    assert h["result"]["sessions"][0]["runtime_verified"] is False
+    cp = cli(harness, "health")
+    h2 = parse_single(cp)
+    recs = [r for r in h2["result"]["sessions"] if r["session_id"] == sid]
+    assert recs and recs[0]["runtime_live"] is False
+
+
+def test_filesystem_boundaries_templates_cache_hardlinks_and_logs(harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview import runtime as rt
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+
+    # Source hardlinks are refused before any state/session effect.
+    repo = make_repo(harness["authorized"], "hardlink", {"label.txt": "hl"})
+    os.link(repo / "label.txt", repo / "hardlink-copy.txt")
+    cp = cli(harness, "start", "--project", "project-a", "--attempt", "attempt-a",
+             "--worktree", str(repo))
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["ok"] is False
+    assert env["refusal"]["blocked_by"] == "symlink_refused"
+    assert not harness["state"].exists()
+    (repo / "hardlink-copy.txt").unlink()
+
+    # Web templates are copied into private HOME read-only; shared writable
+    # template directory is never symlinked or modified.
+    shared = harness["templates"]
+    (shared / "version.txt").chmod(0o644)
+    shared_before = tree_snapshot(shared)
+    shared_mtime = shared.stat().st_mtime_ns
+    (shared / "version.txt").chmod(0o666)
+    home = harness["root"] / "tpl-private-home"
+    target = rt.prepare_web_templates(cfg, home)
+    assert target == str(home / ".local" / "share" / "godot" / "export_templates")
+    tp = Path(target)
+    assert tp.is_dir() and not tp.is_symlink()
+    assert not (home / ".local" / "share" / "godot" / "export_templates").is_symlink()
+    assert (tp / "version.txt").read_text() == "4.7.2.stable"
+    assert stat.S_IMODE((tp / "version.txt").stat().st_mode) & 0o222 == 0
+    assert stat.S_IMODE(tp.stat().st_mode) & 0o222 == 0
+    assert (shared / "version.txt").read_text() == "4.7.2.stable"
+    assert stat.S_IMODE((shared / "version.txt").stat().st_mode) == 0o666
+    assert shared.stat().st_mtime_ns == shared_mtime
+    # Source templates symlink ref is not followed.
+    symlink_tpl = harness["root"] / "symlink-templates"
+    os.symlink(str(shared), str(symlink_tpl))
+    cfg2 = _inproc_cfg(monkeypatch, harness,
+                       AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR=str(symlink_tpl))
+    assert rt.prepare_web_templates(cfg2, harness["root"] / "tpl-home-2") is None
+    rt._unseal_and_remove(tp.parent)
+    (shared / "version.txt").chmod(0o644)
+    assert tree_snapshot(shared) == shared_before
+
+    # Cache cleanup never follows symlinks or chmods external targets.
+    ext = harness["root"] / "external-secret-cache.txt"
+    ext.write_text("EXTERNAL_CACHE_SECRET")
+    ext.chmod(0o644)
+    ext_mode = stat.S_IMODE(ext.stat().st_mode)
+    cache_sym = harness["root"] / "cache-with-symlink"
+    cache_sym.mkdir()
+    (cache_sym / "regular").write_text("regular")
+    (cache_sym / "regular").chmod(0o444)
+    os.symlink(str(ext), str(cache_sym / "external-link"))
+    rt._unseal_and_remove(cache_sym)
+    assert not cache_sym.exists()
+    assert ext.read_text() == "EXTERNAL_CACHE_SECRET"
+    assert stat.S_IMODE(ext.stat().st_mode) == ext_mode
+
+    cache_src = harness["root"] / "cache-src-symlink"
+    cache_src.mkdir()
+    (cache_src / "data.bin").write_bytes(b"data")
+    os.symlink(str(ext), str(cache_src / "leak-link"))
+    cache_dst = harness["root"] / "cache-dst"
+    with pytest.raises(PreviewError) as ei:
+        rt._copy_cache_tree(cache_src, cache_dst)
+    assert ei.value.code == "cache_invalid"
+    assert not cache_dst.exists()
+    assert ext.read_text() == "EXTERNAL_CACHE_SECRET"
+    assert stat.S_IMODE(ext.stat().st_mode) == ext_mode
+
+    # Log lookup never follows symlinked file or symlinked logs ancestor.
+    sdir = harness["root"] / "log-sdir"
+    (sdir / "logs").mkdir(parents=True)
+    os.symlink(str(ext), str(sdir / "logs" / "stdout.log"))
+    entries = sess._log_entries(sdir, cfg, "all", 1024)
+    assert "EXTERNAL_CACHE_SECRET" not in json.dumps(entries)
+    for e in entries:
+        assert e["bytes"] == 0 and e["tail"] == "" and e["sha256"] is None
+    assert stat.S_IMODE(ext.stat().st_mode) == ext_mode
+    sdir2 = harness["root"] / "log-sdir-ancestor"
+    extdir = harness["root"] / "external-logs"
+    extdir.mkdir()
+    (extdir / "stdout.log").write_text("EXTERNAL_ANCESTOR_SECRET")
+    extdir_log = extdir / "stdout.log"
+    os.symlink(str(extdir), str(sdir2 / "logs")) if False else None
+    sdir2.mkdir()
+    os.symlink(str(extdir), str(sdir2 / "logs"))
+    entries2 = sess._log_entries(sdir2, cfg, "all", 1024)
+    assert "EXTERNAL_ANCESTOR_SECRET" not in json.dumps(entries2)
+    assert all(e["bytes"] == 0 for e in entries2)
+
+    # Log metadata size/sha/tail all derive from one snapshot even under growth.
+    sdir3 = harness["root"] / "log-grow"
+    (sdir3 / "logs").mkdir(parents=True)
+    log_path = sdir3 / "logs" / "stdout.log"
+    log_path.write_bytes(b"abc")
+    real_read = os.read
+    grown = {"v": False}
+    def growing_read(fd, n):
+        chunk = real_read(fd, n)
+        if not grown["v"]:
+            grown["v"] = True
+            with log_path.open("ab") as fh:
+                fh.write(b"de")
+        return chunk
+    monkeypatch.setattr(sess.os, "read", growing_read)
+    try:
+        grown_entries = sess._log_entries(sdir3, cfg, "stdout", 10)
+    finally:
+        monkeypatch.setattr(sess.os, "read", real_read)
+    ge = grown_entries[0]
+    full = log_path.read_bytes()
+    assert ge["bytes"] == len(full) == 5
+    assert ge["sha256"] == hashlib.sha256(full).hexdigest()
+    assert ge["tail"] == full.decode()
+    assert ge["tail_sha256"] == hashlib.sha256(full).hexdigest()
+
+
+def test_timeout_bounds_lease_prevalidation_and_web_timeout(harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import runtime as rt
+    from aitelier.dev_preview.config import PreviewError
+
+    # Invalid nan/inf timeouts and huge leases refuse before any state/ledger effects.
+    cases = [
+        ("AITELIER_DEV_PREVIEW_WEB_TIMEOUT_SEC", "nan"),
+        ("AITELIER_DEV_PREVIEW_WEB_TIMEOUT_SEC", "inf"),
+        ("AITELIER_DEV_PREVIEW_IMPORT_TIMEOUT_SEC", "inf"),
+        ("AITELIER_DEV_PREVIEW_ACTION_TIMEOUT_SEC", "nan"),
+        ("AITELIER_PREVIEW_LEASE_SEC", "1e15"),
+        ("AITELIER_PREVIEW_LEASE_SEC", "nan"),
+        ("AITELIER_PREVIEW_LEASE_SEC", "0"),
+        ("AITELIER_PREVIEW_QUEUE_WAIT_SEC", "1e99"),
+        ("AITELIER_PREVIEW_QUEUE_WAIT_SEC", "nan"),
+        ("AITELIER_DEV_PREVIEW_STOP_WAIT_SEC", "inf"),
+    ]
+    for i, (key, val) in enumerate(cases):
+        fresh = harness["root"] / f"cfg-state-{i}"
+        cp = cli(harness, "health", env_override={
+            "AITELIER_DEV_PREVIEW_STATE_ROOT": str(fresh), key: val})
+        env = parse_single(cp)
+        assert cp.returncode != 0 and env["ok"] is False, (key, val)
+        assert env["refusal"]["code"] == "config_invalid", (key, val, env["refusal"])
+        assert env["refusal"]["blocked_by"] == "not_authorized"
+        assert not fresh.exists(), (key, val)
+
+    # Direct SlotLedger with an out-of-bounds lease refuses before creating DB/fence.
+    base = harness["root"] / "invalid-ledger"
+    fake_cfg = SimpleNamespace(
+        slots=1, lease_sec=1e15, queue_max=4, queue_wait_sec=10,
+        heartbeat_sec=1, worker_id="worker-1",
+        ledger_path=base / "preview-slots.sqlite3",
+        fence_path=base / "slots.lock", state_root=base)
+    from aitelier.dev_preview.slots import SlotLedger
+    with pytest.raises(PreviewError) as ei:
+        SlotLedger(fake_cfg).acquire(
+            session_id="dp_" + "0" * 16, generation=1, action="look", timeout=1,
+            cancel_check=lambda: False, formal_check=lambda: {})
+    assert ei.value.code == "config_invalid"
+    assert not base.exists()
+
+    # CLI --timeout rejects nan/inf boundedly.
+    repo = make_repo(harness["authorized"], "timeouts", {"label.txt": "to"})
+    sid, _ = start_session(harness, repo)
+    for raw in ("nan", "inf", "-inf", "4000"):
+        cp = cli(harness, "look", sid, "--timeout", raw)
+        env = parse_single(cp)
+        assert cp.returncode != 0 and env["ok"] is False and env["refusal"]["code"] == "invalid_argument"
+        assert len(cp.stdout.encode()) <= 16384
+
+    # Bounded finite Web timeout kills only its export child promptly.
+    set_fake_config(harness, web_export_delay_sec=20.0)
+    t0 = time.monotonic()
+    cp = cli(harness, "check", sid, "--web",
+             env_override={"AITELIER_DEV_PREVIEW_WEB_TIMEOUT_SEC": "0.2"})
+    elapsed = time.monotonic() - t0
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["ok"] is False
+    assert env["refusal"]["code"] == "web_export_timeout"
+    assert elapsed < 6.0
+    assert not (session_dir(harness, sid) / "evidence" / "web" / "index.html").exists()
+    starts = [r for r in record_lines(harness) if r["kind"] == "web_export_start"]
+    assert starts and all(not pid_alive(r["pid"]) for r in starts)
+    assert all(r["status"] != "active" for r in read_slots(harness))
+
+
+def test_cli_exact_stdout_bound_and_invalid_utf8_argv(harness):
+    from aitelier.dev_preview.envelope import base_envelope, envelope_line_bytes
+    from types import SimpleNamespace
+
+    # Exact contract: stdout bytes INCLUDING trailing newline <= 16384.
+    env_long = dict(harness["env"])
+    env_long["AITELIER_DEV_PREVIEW_OWNER"] = "O" * 15549
+    env_long["AITELIER_DEV_PREVIEW_WORKER_ID"] = "W" * 15549
+    cp = subprocess.run(
+        [sys.executable, "-m", "aitelier.dev_preview", "unknown-command"],
+        cwd=str(REPO_ROOT), env=env_long, capture_output=True, timeout=30)
+    assert cp.returncode != 0 and cp.stdout
+    assert len(cp.stdout) <= 16384, len(cp.stdout)
+    assert cp.stdout.endswith(b"\n") and cp.stdout.count(b"\n") == 1
+    cp.stdout = cp.stdout.decode("ascii")
+    env = parse_single(cp)
+    assert env["ok"] is False and env["refusal"]["code"] == "invalid_argument"
+    cp2 = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_OWNER": "O" * 15549})
+    assert cp2.returncode == 0
+    parse_single(cp2)
+
+    # Non-UTF8 argv produces bounded valid ASCII JSON, never UnicodeEncodeError.
+    bad = subprocess.run(
+        [os.fsencode(sys.executable), b"-m", b"aitelier.dev_preview",
+         b"\xff\xfebad-argv"],
+        cwd=str(REPO_ROOT), env=harness["env"], capture_output=True, timeout=30)
+    assert bad.returncode != 0
+    assert bad.stdout and len(bad.stdout) <= 16384
+    assert bad.stdout.endswith(b"\n")
+    text = bad.stdout.decode("ascii")
+    assert text.count("\n") == 1
+    envb = json.loads(text)
+    assert envb["schema"] == "dev-preview-session/v0"
+    assert envb["ok"] is False and envb["refusal"]["code"] == "invalid_argument"
+    assert "UnicodeEncodeError" not in bad.stderr.decode("utf-8", "replace")
+
+    # Synthetic envelope line bound.
+    fake = SimpleNamespace(
+        owner="O" * 15549, worker_id="W" * 15549, attempt_id="A",
+        project_id="P", log_tail_bytes=4096)
+    env_syn = base_envelope(fake, "x" * 500, "op", status="refused", ok=False)
+    line = envelope_line_bytes(env_syn)
+    assert len(line) <= 16384 and line.endswith(b"\n")
+    assert json.loads(line.decode("ascii"))["schema"] == "dev-preview-session/v0"
+
+
+def test_gl_device_reads_only_current_stderr_tail(harness):
+    repo = make_repo(harness["authorized"], "gl", {"label.txt": "gl1"})
+    set_fake_config(harness, gl_device="llvmpipe")
+    sid, env1 = start_session(harness, repo)
+    cp = cli(harness, "look", sid)
+    l1 = parse_single(cp)
+    assert cp.returncode == 0 and l1["runtime"]["render_gl_device"] == "llvmpipe"
+    sd = session_dir(harness, sid)
+    assert "Using Device: llvmpipe" in (sd / "logs" / "stderr.log").read_text()
+
+    # Reload with no new device line: old log line must not be reported stale.
+    set_fake_config(harness, gl_device="")
+    (repo / "label.txt").write_text("gl2")
+    cp = cli(harness, "reload", sid)
+    rel = parse_single(cp)
+    assert cp.returncode == 0 and rel["runtime"]["render_gl_device"] is None
+    assert read_state(harness, sid)["runtime"]["render_gl_device"] is None
+    assert "Using Device: llvmpipe" in (sd / "logs" / "stderr.log").read_text()
+
+    # New device is taken from the latest launch's stderr, not the first match.
+    set_fake_config(harness, gl_device="device-new")
+    (repo / "label.txt").write_text("gl3")
+    cp = cli(harness, "reload", sid)
+    rel2 = parse_single(cp)
+    assert cp.returncode == 0 and rel2["runtime"]["render_gl_device"] == "device-new"
+    cp = cli(harness, "look", sid)
+    l3 = parse_single(cp)
+    assert cp.returncode == 0 and l3["runtime"]["render_gl_device"] == "device-new"
+    text = (sd / "logs" / "stderr.log").read_text()
+    assert "Using Device: device-new" in text and "Using Device: llvmpipe" in text
+
+
+def test_git_invocation_uses_minimal_allowlisted_environment(harness, monkeypatch):
+    from aitelier.dev_preview import source as src
+    cfg = _inproc_cfg(monkeypatch, harness)
+    monkeypatch.setenv("ANOTHER_SECRET_TOKEN", "super-secret-value")
+    repo = make_repo(harness["authorized"], "gitenv", {"label.txt": "ge"})
+    seen = []
+    real_run = src.subprocess.run
+    def spy_run(*a, **kw):
+        seen.append(dict(kw.get("env") or {}))
+        return real_run(*a, **kw)
+    monkeypatch.setattr(src.subprocess, "run", spy_run)
+    manifest = src.build_manifest(repo, "include-nonignored", cfg)
+    assert manifest.entries
+    assert seen, "git was never invoked"
+    allowed = {"PATH", "LC_ALL", "LANG", "GIT_OPTIONAL_LOCKS",
+               "GIT_TERMINAL_PROMPT", "GIT_CONFIG_NOSYSTEM"}
+    for env in seen:
+        assert set(env) <= allowed, set(env)
+        assert "AITELIER_TEST_SECRET_TOKEN" not in env
+        assert "ANOTHER_SECRET_TOKEN" not in env
+        assert "super-secret-value" not in json.dumps(env)

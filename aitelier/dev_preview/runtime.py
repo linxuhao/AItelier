@@ -5,8 +5,10 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -15,10 +17,11 @@ import subprocess
 import sys
 import time
 import uuid
+import zlib
 from pathlib import Path
 
 from . import (CACHE_FORMAT_VERSION, PROBE_AUTOLOAD_LINE, PROBE_FILENAME)
-from .config import Config, PreviewError
+from .config import MAX_TIMEOUT_SEC, Config, PreviewError
 from .envelope import (bounded_text, json_bytes, sha256_bytes, sha256_file, utc_iso,
                        write_private_dir, write_private_file)
 from .slots import FormalPark, boot_id, proc_identity, recorded_process_status
@@ -36,7 +39,8 @@ _COMPILE_PHASES = ("cold_import", "warm_import", "explicit_reparse")
 
 # Explicit re-parse over every parent .gd on a bare SceneTree (mirrored from
 # docker/godot/godot_harness.py:_PARSE_ALL_GD; parse errors only gate).
-_PARSE_ALL_GD = """extends SceneTree
+_PARSE_ALL_GD_TEMPLATE = """extends SceneTree
+const _PROBE_NAME := "__PROBE_NAME__"
 func _walk(dir_path: String, out: Array) -> void:
 \tvar d := DirAccess.open(dir_path)
 \tif d == null:
@@ -52,7 +56,7 @@ func _walk(dir_path: String, out: Array) -> void:
 \t\t\tvar sub := dir_path.path_join(n)
 \t\t\tif n != ".godot" and n != ".git" and not FileAccess.file_exists(sub.path_join(".gdignore")) and not FileAccess.file_exists(sub.path_join("project.godot")):
 \t\t\t\t_walk(sub, out)
-\t\telif n.ends_with(".gd"):
+\t\telif n.ends_with(".gd") and n != _PROBE_NAME:
 \t\t\tout.append(dir_path.path_join(n))
 \t\tn = d.get_next()
 \td.list_dir_end()
@@ -62,16 +66,18 @@ func _init() -> void:
 \t_walk("res://", files)
 \tvar loaded := 0
 \tfor f in files:
-\t\tif f.ends_with("__parse_all.gd"):
-\t\t\tcontinue
 \t\tvar r = ResourceLoader.load(f)
 \t\tif r == null:
 \t\t\tpush_error("Failed to load script \\"%s\\"" % f)
 \t\telse:
 \t\t\tloaded += 1
-\tprint("PARSE_ALL_LOADED=%d/%d" % [loaded, files.size() - 1])
+\tprint("PARSE_ALL_LOADED=%d/%d" % [loaded, files.size()])
 \tquit()
 """
+
+
+def _parse_all_source(probe_name: str) -> str:
+    return _PARSE_ALL_GD_TEMPLATE.replace("__PROBE_NAME__", probe_name)
 
 _HARNESS_CACHE: dict = {"loaded": False, "module": None}
 
@@ -497,8 +503,23 @@ def copy_source_for_check(session_dir: Path) -> tuple[Path, Path]:
 
 
 # ── compile / import / web export ───────────────────────────────────────────
+def _validate_timeout(value, name: str) -> float:
+    try:
+        value = float(value)
+    except (TypeError, ValueError) as exc:
+        raise PreviewError("config_invalid", f"{name} must be finite bounded",
+                           blocked_by="not_authorized") from exc
+    if not math.isfinite(value) or value <= 0 or value > MAX_TIMEOUT_SEC:
+        raise PreviewError(
+            "config_invalid",
+            f"{name} must be finite in (0, {int(MAX_TIMEOUT_SEC)}]",
+            blocked_by="not_authorized")
+    return value
+
+
 def _run_engine(cfg: Config, args: list[str], env: dict, timeout: float,
                 cwd: Path | None = None) -> subprocess.CompletedProcess:
+    timeout = _validate_timeout(timeout, "engine timeout")
     try:
         return subprocess.run([cfg.godot_bin, *args], capture_output=True,
                               timeout=timeout, env=env, cwd=str(cwd) if cwd else None)
@@ -511,8 +532,10 @@ def _run_engine(cfg: Config, args: list[str], env: dict, timeout: float,
                            status="failed", blocked_by="runtime_absent") from exc
 
 
-def _import_timeout() -> float:
-    return float(os.environ.get("AITELIER_DEV_PREVIEW_IMPORT_TIMEOUT_SEC", "120"))
+def _import_timeout(cfg: Config) -> float:
+    raw = getattr(cfg, "import_timeout_sec",
+                  os.environ.get("AITELIER_DEV_PREVIEW_IMPORT_TIMEOUT_SEC", "120"))
+    return _validate_timeout(raw, "import timeout")
 
 
 def _dedupe_errors(errors: list[dict]) -> list[dict]:
@@ -532,9 +555,11 @@ def compile_staged(cfg: Config, stage_dir: Path, proj_root: Path,
 
     Mirrors godot_harness.compile_project: the cold import is diagnostic only
     and never gates; warm import parse/load errors and explicit ``--script``
-    parse errors (load failures ignored) gate; deduped, res:// file+line kept.
+    parse errors (load failures ignored) gate; explicit reparse must exit 0 and
+    print the PARSE_ALL_LOADED completion marker; deduped res:// file+line.
     """
-    timeout = timeout or _import_timeout()
+    timeout = timeout or _import_timeout(cfg)
+    timeout = _validate_timeout(timeout, "import timeout")
     home = stage_dir / "home"
     env = private_session_env(cfg, stage_dir)
     env.update(_private_home_env(home))
@@ -543,47 +568,83 @@ def compile_staged(cfg: Config, stage_dir: Path, proj_root: Path,
                        env, timeout)
     warm = _run_engine(cfg, ["--headless", "--path", str(proj_root), "--import"],
                        env, timeout)
-    probe = proj_root / "__parse_all.gd"
-    probe.write_text(_PARSE_ALL_GD, encoding="utf-8")
+    # Never clobber an existing project file named __parse_all.gd: use a
+    # unique probe filename and remove only the probe we created.
+    for _ in range(20):
+        probe_name = "__aitelier_parse_all_" + uuid.uuid4().hex[:12] + ".gd"
+        probe = proj_root / probe_name
+        if not os.path.lexists(probe):
+            break
+    else:
+        raise PreviewError("compile_failed", "could not allocate reparse probe",
+                           status="failed", blocked_by="compile_failed")
+    probe.write_text(_parse_all_source(probe_name), encoding="utf-8")
     try:
         reparse = _run_engine(
             cfg, ["--headless", "--path", str(proj_root), "--script",
-                  "res://__parse_all.gd"], env, timeout)
+                  "res://" + probe_name], env, timeout)
     finally:
         try:
-            probe.unlink()
+            if os.path.lexists(probe) and not probe.is_symlink():
+                probe.unlink()
         except OSError:
             pass
     warm_err = (warm.stderr or b"").decode("utf-8", "replace")
     cold_err = (cold.stderr or b"").decode("utf-8", "replace")
     reparse_err = (reparse.stderr or b"").decode("utf-8", "replace")
     reparse_out = (reparse.stdout or b"").decode("utf-8", "replace")
-    errors = [e for e in parse_errors(warm_err) if e.get("kind") in ("parse", "load")]
-    if not errors and warm.returncode != 0:
-        errors = [{"kind": "engine", "file": None, "line": None,
-                   "msg": f"godot --import exited {warm.returncode}"}]
-    errors += [e for e in parse_errors(reparse_err) if e.get("kind") == "parse"]
+    warm_errors = [e for e in parse_errors(warm_err)
+                   if e.get("kind") in ("parse", "load")]
+    errors = list(warm_errors)
+    if warm.returncode < 0:
+        errors.append({"kind": "execution", "file": None, "line": None,
+                       "msg": f"warm import was killed by signal {-warm.returncode}"})
+    elif warm.returncode != 0 and not warm_errors:
+        errors.append({"kind": "engine", "file": None, "line": None,
+                       "msg": f"godot --import exited {warm.returncode}"})
+    reparse_parse = [e for e in parse_errors(reparse_err)
+                     if e.get("kind") == "parse"]
+    errors += reparse_parse
     errors = _dedupe_errors(errors)
-    passed = not errors and warm.returncode == 0
     loaded_ok = -1
+    loaded_total = -1
+    marker_re = re.compile(r"^PARSE_ALL_LOADED=(\d+)/(\d+)\s*$")
     for line in reparse_out.splitlines():
-        if line.startswith("PARSE_ALL_LOADED="):
-            try:
-                loaded_ok = int(line.split("=", 1)[1].split("/")[0])
-            except (ValueError, IndexError):
-                loaded_ok = -1
+        m = marker_re.match(line.strip())
+        if m:
+            loaded_ok = int(m.group(1))
+            loaded_total = int(m.group(2))
+    reparse_exit = "exited" if reparse.returncode >= 0 else "signaled"
+    if reparse.returncode != 0:
+        msg = (f"explicit reparse was killed by signal {-reparse.returncode}"
+               if reparse.returncode < 0 else
+               f"explicit reparse exited with code {reparse.returncode}")
+        errors.append({"kind": "execution", "file": None, "line": None, "msg": msg})
+    if loaded_ok < 0:
+        errors.append({"kind": "execution", "file": None, "line": None,
+                       "msg": "explicit reparse never reported PARSE_ALL_LOADED"})
+    errors = _dedupe_errors(errors)
+    reparse_complete = (reparse.returncode == 0 and loaded_ok >= 0)
+    warm_complete = warm.returncode == 0
+    passed = bool(not errors and warm_complete and reparse_complete)
     return {
         "compile_ok": passed,
         "errors": errors[:32],
         "returncode": warm.returncode,
         "phases": {
             "cold_import": {"returncode": cold.returncode,
+                            "outcome": "exited" if cold.returncode >= 0 else "signaled",
                             "diagnostic_errors_ignored":
                                 len([e for e in parse_errors(cold_err)
                                      if e.get("kind") in ("parse", "load")])},
-            "warm_import": {"returncode": warm.returncode},
+            "warm_import": {"returncode": warm.returncode,
+                            "outcome": "exited" if warm.returncode >= 0 else "signaled",
+                            "complete": warm_complete},
             "explicit_reparse": {"returncode": reparse.returncode,
-                                 "scripts_loaded": loaded_ok},
+                                 "outcome": reparse_exit,
+                                 "scripts_loaded": loaded_ok,
+                                 "scripts_total": loaded_total,
+                                 "complete": reparse_complete},
         },
         "stderr_tail": bounded_text(warm_err, 1024),
         "stdout_tail": bounded_text((warm.stdout or b"").decode("utf-8", "replace"), 512),
@@ -592,7 +653,7 @@ def compile_staged(cfg: Config, stage_dir: Path, proj_root: Path,
 
 def import_session(cfg: Config, session_dir: Path, generation: int,
                    timeout: float | None = None) -> dict:
-    timeout = timeout or _import_timeout()
+    timeout = timeout or _import_timeout(cfg)
     env = private_session_env(cfg, session_dir)
     env.pop("DISPLAY", None)
     source = session_dir / "source"
@@ -612,7 +673,7 @@ def import_session(cfg: Config, session_dir: Path, generation: int,
 def import_tree(cfg: Config, tree_root: Path, stage_dir: Path, home_dir: Path,
                 timeout: float | None = None) -> dict:
     """Import a candidate tree inside private staging (never committed source)."""
-    timeout = timeout or _import_timeout()
+    timeout = timeout or _import_timeout(cfg)
     write_private_dir(stage_dir / "tmp")
     env = private_session_env(cfg, stage_dir)
     env.update(_private_home_env(home_dir))
@@ -630,79 +691,166 @@ def import_tree(cfg: Config, tree_root: Path, stage_dir: Path, home_dir: Path,
     return {"returncode": cp.returncode}
 
 
-def _seal_cache_tree(root: Path) -> None:
-    if not root.exists():
-        return
-    for dirpath, _dirnames, filenames in os.walk(root, topdown=False):
-        here = Path(dirpath)
-        for name in filenames:
-            try:
-                os.chmod(here / name, 0o444)
-            except OSError:
-                pass
-        try:
-            os.chmod(here, 0o555)
-        except OSError:
-            pass
-
-
 def _unseal_and_remove(root: Path) -> None:
-    if not root.exists() and not root.is_symlink():
-        return
-    if root.is_symlink():
+    """Remove a private tree without following symlinks or chmod'ing targets."""
+    def _rec(p: Path) -> None:
         try:
-            root.unlink()
+            st = os.lstat(p)
+        except FileNotFoundError:
+            return
+        except OSError:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+            return
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                os.chmod(p, 0o700)
+            except OSError:
+                pass
+            try:
+                entries = list(os.scandir(p))
+            except OSError:
+                entries = []
+            for entry in entries:
+                _rec(Path(entry.path))
+            try:
+                os.rmdir(p)
+            except OSError:
+                pass
+            return
+        if stat.S_ISREG(st.st_mode):
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
+        try:
+            os.unlink(p)
         except OSError:
             pass
+
+    try:
+        if os.path.lexists(root):
+            _rec(root)
+    except OSError:
+        pass
+
+
+def _seal_cache_tree(root: Path) -> None:
+    """Make a cache tree read-only; never chmod a symlink target."""
+    if not root.exists() or root.is_symlink():
         return
-    for dirpath, _dirnames, filenames in os.walk(root, topdown=True):
+    for dirpath, _dirnames, filenames in os.walk(root, topdown=False,
+                                                  followlinks=False):
         here = Path(dirpath)
         try:
-            os.chmod(here, 0o700)
+            if stat.S_ISDIR(os.lstat(here).st_mode):
+                os.chmod(here, 0o555)
         except OSError:
             pass
         for name in filenames:
+            p = here / name
             try:
-                os.chmod(here / name, 0o600)
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode):
+                    os.chmod(p, 0o444)
             except OSError:
                 pass
-    shutil.rmtree(root, ignore_errors=True)
+
+
+def _cache_invalid(detail: str) -> PreviewError:
+    return PreviewError("cache_invalid", detail, status="failed",
+                        blocked_by="runtime_absent")
+
+
+def _validate_tree_no_symlinks(root: Path, *, ignore_tmp: bool = False) -> None:
+    try:
+        root_st = os.lstat(root)
+    except OSError as exc:
+        raise _cache_invalid("cache tree is unreadable") from exc
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise _cache_invalid("cache tree must be a real directory")
+
+    def rec(p: Path) -> None:
+        try:
+            entries = list(os.scandir(p))
+        except OSError as exc:
+            raise _cache_invalid("cache tree is unreadable") from exc
+        for entry in entries:
+            child = Path(entry.path)
+            try:
+                st = os.lstat(child)
+            except OSError as exc:
+                raise _cache_invalid("cache entry is unreadable") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise _cache_invalid("symlink in cache tree is refused")
+            if stat.S_ISDIR(st.st_mode):
+                rec(child)
+            elif stat.S_ISREG(st.st_mode):
+                if ignore_tmp and entry.name.endswith(".tmp"):
+                    continue
+                if st.st_nlink != 1:
+                    raise _cache_invalid("hard-linked cache file is refused")
+            else:
+                raise _cache_invalid("non-regular cache entry is refused")
+    rec(root)
+
+
+def _copy_regular_tree(src: Path, dst: Path, *, ignore_tmp: bool = False) -> None:
+    """Safe recursive copy creating new regular files; never follows symlinks."""
+    _validate_tree_no_symlinks(src, ignore_tmp=ignore_tmp)
+    write_private_dir(dst)
+
+    def rec(s: Path, d: Path) -> None:
+        for entry in os.scandir(s):
+            if ignore_tmp and entry.name.endswith(".tmp"):
+                continue
+            sp = Path(entry.path)
+            dp = d / entry.name
+            st = os.lstat(sp)
+            if stat.S_ISDIR(st.st_mode):
+                write_private_dir(dp)
+                rec(sp, dp)
+            elif stat.S_ISREG(st.st_mode):
+                fd = os.open(str(sp), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    with os.fdopen(fd, "rb") as fh:
+                        data = fh.read()
+                except BaseException:
+                    raise
+                mode = 0o700 if (st.st_mode & 0o111) else 0o600
+                write_private_file(dp, data, mode)
+            else:
+                raise _cache_invalid("non-regular cache entry is refused")
+    rec(src, dst)
 
 
 def _copy_cache_tree(src: Path, dst: Path) -> None:
-    if dst.exists():
+    """Validate source first, then replace dst with a private safe copy."""
+    _validate_tree_no_symlinks(src)
+    _unseal_and_remove(dst)
+    try:
+        _copy_regular_tree(src, dst)
+    except BaseException:
         _unseal_and_remove(dst)
-    if src.is_dir():
-        shutil.copytree(src, dst)
-        for dirpath, _dirnames, filenames in os.walk(dst):
-            here = Path(dirpath)
-            try:
-                os.chmod(here, 0o700)
-            except OSError:
-                pass
-            for name in filenames:
-                p = here / name
-                try:
-                    mode = 0o700 if (os.lstat(p).st_mode & 0o111) else 0o600
-                    os.chmod(p, mode)
-                except OSError:
-                    pass
-    else:
-        dst.mkdir(parents=True, mode=0o700)
+        raise
 
 
 def populate_cache_tree(cache_dir: Path, tree_root: Path, identity: dict) -> None:
     """Build a sealed cache entry (godot_cache + identity.json) in `cache_dir`."""
-    if cache_dir.exists():
-        _unseal_and_remove(cache_dir)
+    src = tree_root / ".godot"
+    if src.exists():
+        _validate_tree_no_symlinks(src)
+    _unseal_and_remove(cache_dir)
     write_private_dir(cache_dir)
     entry = cache_dir / "godot_cache"
-    src = tree_root / ".godot"
-    if src.is_dir():
-        shutil.copytree(src, entry, symlinks=False,
-                        ignore=shutil.ignore_patterns("*.tmp"))
+    if src.is_dir() and not src.is_symlink():
+        _copy_regular_tree(src, entry, ignore_tmp=True)
     else:
-        entry.mkdir(parents=True, mode=0o700)
+        write_private_dir(entry)
     _seal_cache_tree(entry)
     write_private_file(cache_dir / "identity.json",
                        json.dumps(identity, sort_keys=True).encode("utf-8"))
@@ -712,14 +860,14 @@ def populate_cache(cfg: Config, session_dir: Path, identity: dict) -> None:
     cache_root = session_dir / "cache"
     write_private_dir(cache_root)
     entry = cache_root / "godot_cache"
-    if entry.exists():
-        _unseal_and_remove(entry)
     src = session_dir / "source" / ".godot"
-    if src.is_dir():
-        shutil.copytree(src, entry, symlinks=False,
-                        ignore=shutil.ignore_patterns("*.tmp"))
+    if src.exists():
+        _validate_tree_no_symlinks(src)
+    _unseal_and_remove(entry)
+    if src.is_dir() and not src.is_symlink():
+        _copy_regular_tree(src, entry, ignore_tmp=True)
     else:
-        entry.mkdir(parents=True, mode=0o700)
+        write_private_dir(entry)
     _seal_cache_tree(entry)
     write_private_file(cache_root / "identity.json",
                        json.dumps(identity, sort_keys=True).encode("utf-8"))
@@ -727,7 +875,11 @@ def populate_cache(cfg: Config, session_dir: Path, identity: dict) -> None:
 
 def read_cache_identity(session_dir: Path) -> dict | None:
     ident_path = session_dir / "cache" / "identity.json"
-    if not ident_path.is_file():
+    try:
+        st = os.lstat(ident_path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
         return None
     try:
         data = json.loads(ident_path.read_text(encoding="utf-8"))
@@ -736,15 +888,36 @@ def read_cache_identity(session_dir: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _cache_mismatch_error(target: dict, prev_key) -> PreviewError:
+    return PreviewError(
+        "cache_identity_mismatch",
+        "explicit cache reuse refused: cache identity mismatch",
+        blocked_by="cache_identity_mismatch", status="refused",
+        error="cache identity mismatch",
+        extra={"identity_mismatch": True,
+               "code": "cache_identity_mismatch",
+               "cache_key": target["cache_key"],
+               "previous_cache_key": prev_key,
+               "engine_version": target["engine_version"],
+               "engine_digest": target["engine_digest"],
+               "project_config_sha256": target["project_config_sha256"],
+               "cache_format": target["cache_format"]})
+
+
 def resolve_session_cache(cfg: Config, session_dir: Path, manifest: Manifest,
                           *, reuse_requested: bool) -> dict:
-    """Reuse only under exact cache identity; mismatches replace + fresh import."""
+    """Reuse only under exact cache identity; explicit mismatch refuses zero-effect."""
     target = cache_identity(cfg, manifest.project_config_sha256)
     cache_root = session_dir / "cache"
     prev = read_cache_identity(session_dir)
     prev_key = prev.get("cache_key") if isinstance(prev, dict) else None
     entry = cache_root / "godot_cache"
-    if prev_key and prev_key == target["cache_key"] and entry.is_dir():
+    if reuse_requested and prev_key is not None and \
+            prev_key != target["cache_key"]:
+        # Zero effect: no copy, no import, no cache/source mutation.
+        raise _cache_mismatch_error(target, prev_key)
+    if prev_key and prev_key == target["cache_key"] and entry.is_dir() and \
+            not entry.is_symlink():
         _copy_cache_tree(entry, session_dir / "source" / ".godot")
         return {"cache_key": target["cache_key"], "reused": True,
                 "fresh_import": False, "import_ran": False,
@@ -754,25 +927,20 @@ def resolve_session_cache(cfg: Config, session_dir: Path, manifest: Manifest,
                 "engine_digest": target["engine_digest"],
                 "project_config_sha256": target["project_config_sha256"],
                 "cache_format": target["cache_format"]}
-    mismatch = bool(reuse_requested and prev_key is not None and
-                    prev_key != target["cache_key"])
-    if (session_dir / "source" / ".godot").exists():
-        shutil.rmtree(session_dir / "source" / ".godot", ignore_errors=True)
-    for p in (cache_root / "godot_cache", cache_root / "identity.json"):
-        if p.is_dir():
-            _unseal_and_remove(p)
-        elif p.exists():
-            try:
-                p.unlink()
-            except OSError:
-                pass
+    _unseal_and_remove(session_dir / "source" / ".godot")
+    _unseal_and_remove(cache_root / "godot_cache")
+    try:
+        ip = cache_root / "identity.json"
+        if os.path.lexists(ip):
+            os.unlink(ip)
+    except OSError:
+        pass
     import_session(cfg, session_dir, 0)
     populate_cache(cfg, session_dir, target)
     return {"cache_key": target["cache_key"], "reused": False,
             "fresh_import": True, "import_ran": True,
             "requested_reuse": bool(reuse_requested),
-            "identity_mismatch": mismatch,
-            "code": "cache_identity_mismatch" if mismatch else None,
+            "identity_mismatch": False, "code": None,
             "previous_cache_key": prev_key,
             "engine_version": target["engine_version"],
             "engine_digest": target["engine_digest"],
@@ -785,29 +953,29 @@ def prepare_candidate_cache(cfg: Config, session_dir: Path, manifest: Manifest,
                             cache_new_dir: Path, *, reuse_requested: bool) -> dict:
     """Resolve + refresh the cache for a staged candidate tree.
 
-    Never mutates committed session source/cache: the sealed new cache entry
-    is built in `cache_new_dir`, and import always runs on the candidate tree
-    after a manifest change so changed imported assets are refreshed even when
-    project.godot/engine identity is unchanged.
+    Explicit reuse with a differing key refuses before any copy/import/cache
+    build.  Otherwise candidate import always runs after a manifest change so
+    changed imported assets refresh even when identity is unchanged.
     """
     target = cache_identity(cfg, manifest.project_config_sha256)
     prev = read_cache_identity(session_dir)
     prev_key = prev.get("cache_key") if isinstance(prev, dict) else None
+    if reuse_requested and prev_key is not None and \
+            prev_key != target["cache_key"]:
+        raise _cache_mismatch_error(target, prev_key)
     old_entry = session_dir / "cache" / "godot_cache"
-    reuse = bool(prev_key and prev_key == target["cache_key"] and old_entry.is_dir())
+    reuse = bool(prev_key and prev_key == target["cache_key"] and
+                 old_entry.is_dir() and not old_entry.is_symlink())
     if reuse:
         _copy_cache_tree(old_entry, run_tree_root / ".godot")
-    elif (run_tree_root / ".godot").exists():
-        shutil.rmtree(run_tree_root / ".godot", ignore_errors=True)
+    else:
+        _unseal_and_remove(run_tree_root / ".godot")
     import_tree(cfg, run_tree_root, stage_dir, stage_dir / "home")
     populate_cache_tree(cache_new_dir, run_tree_root, target)
-    mismatch = bool(reuse_requested and prev_key is not None and
-                    prev_key != target["cache_key"])
     return {"cache_key": target["cache_key"], "reused": reuse,
             "fresh_import": not reuse, "import_ran": True,
             "requested_reuse": bool(reuse_requested),
-            "identity_mismatch": mismatch,
-            "code": "cache_identity_mismatch" if mismatch else None,
+            "identity_mismatch": False, "code": None,
             "previous_cache_key": prev_key,
             "engine_version": target["engine_version"],
             "engine_digest": target["engine_digest"],
@@ -816,17 +984,40 @@ def prepare_candidate_cache(cfg: Config, session_dir: Path, manifest: Manifest,
 
 
 def prepare_web_templates(cfg: Config, home: Path) -> str | None:
-    """Expose installed read-only Web export templates inside private HOME."""
-    source = Path(cfg.export_templates_dir) if cfg.export_templates_dir else None
-    if source is None or not source.is_dir():
+    """Copy installed read-only Web export templates into private HOME.
+
+    Never symlinks to the shared template directory (which is recursively
+    writable in the image); the private copy is read-only and session-local.
+    """
+    raw = cfg.export_templates_dir
+    if not raw:
+        return None
+    source = Path(raw)
+    try:
+        src_st = os.lstat(source)
+    except OSError:
+        return None
+    if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISDIR(src_st.st_mode):
         return None
     target = home / ".local" / "share" / "godot" / "export_templates"
-    write_private_dir(target.parent)
-    if target.is_symlink() or target.exists():
-        return str(target)
     try:
-        os.symlink(str(source), str(target))
-    except OSError:
+        write_private_dir(target.parent)
+        _unseal_and_remove(target)
+        _copy_regular_tree(source, target)
+        # Seal the private copy read-only (dirs 0555 after contents).
+        def seal(p: Path) -> None:
+            for entry in os.scandir(p):
+                child = Path(entry.path)
+                st = os.lstat(child)
+                if stat.S_ISDIR(st.st_mode):
+                    seal(child)
+                    os.chmod(child, 0o555)
+                elif stat.S_ISREG(st.st_mode):
+                    os.chmod(child, 0o555 if (st.st_mode & 0o111) else 0o444)
+        seal(target)
+        os.chmod(target, 0o555)
+    except (OSError, PreviewError):
+        _unseal_and_remove(target)
         return None
     return str(target)
 
@@ -863,17 +1054,31 @@ def _terminate_own_child(proc: subprocess.Popen) -> None:
             pass
 
 
+def _slot_lost_error() -> PreviewError:
+    return PreviewError(
+        "slot_lost", "preview slot lease is no longer owned",
+        blocked_by="preview_render_slot", status="refused",
+        error="preview slot lease lost")
+
+
 def run_web_export(cfg: Config, session_dir: Path, proj_root: Path,
-                   stage_home: Path, *, cancel=None, formal_check=None) -> dict:
+                   stage_home: Path, *, cancel=None, formal_check=None,
+                   lease_check=None) -> dict:
+    timeout = _validate_timeout(
+        getattr(cfg, "web_timeout_sec",
+                os.environ.get("AITELIER_DEV_PREVIEW_WEB_TIMEOUT_SEC", "180")),
+        "web timeout")
+    if lease_check is not None and not lease_check():
+        raise _slot_lost_error()
     out_dir = session_dir / "evidence" / "web"
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
+    if lease_check is not None and not lease_check():
+        raise _slot_lost_error()
+    _unseal_and_remove(out_dir)
     write_private_dir(out_dir)
     templates = prepare_web_templates(cfg, stage_home)
     env = private_session_env(cfg, session_dir)
     env.update(_private_home_env(stage_home))
     env.pop("DISPLAY", None)
-    timeout = float(os.environ.get("AITELIER_DEV_PREVIEW_WEB_TIMEOUT_SEC", "180"))
     out_file = out_dir / "index.html"
     tmp = session_dir / "tmp"
     write_private_dir(tmp)
@@ -883,33 +1088,40 @@ def run_web_export(cfg: Config, session_dir: Path, proj_root: Path,
            "--export-release", "Web", str(out_file)]
     started = time.monotonic()
     last_formal = 0.0
+    if lease_check is not None and not lease_check():
+        _unseal_and_remove(out_dir)
+        raise _slot_lost_error()
     with out_path.open("wb") as fout, err_path.open("wb") as ferr:
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=fout,
                                     stderr=ferr, process_group=0, close_fds=True,
                                     env=env)
         except FileNotFoundError as exc:
-            shutil.rmtree(out_dir, ignore_errors=True)
+            _unseal_and_remove(out_dir)
             raise PreviewError("runtime_absent", "GODOT_BIN is not available",
                                status="failed", blocked_by="runtime_absent") from exc
     try:
         while proc.poll() is None:
             now = time.monotonic()
+            if lease_check is not None and not lease_check():
+                _terminate_own_child(proc)
+                _unseal_and_remove(out_dir)
+                raise _slot_lost_error()
             if cancel is not None and cancel.is_set():
                 _terminate_own_child(proc)
-                shutil.rmtree(out_dir, ignore_errors=True)
+                _unseal_and_remove(out_dir)
                 raise RequestCancelled()
             if formal_check is not None and now - last_formal >= cfg.formal_poll_sec:
                 last_formal = now
                 formal = formal_check()
                 if formal.get("formal_demand"):
                     _terminate_own_child(proc)
-                    shutil.rmtree(out_dir, ignore_errors=True)
+                    _unseal_and_remove(out_dir)
                     raise FormalPark(formal, waited_sec=now - started,
                                      wait_timeout_sec=timeout)
             if now - started >= timeout:
                 _terminate_own_child(proc)
-                shutil.rmtree(out_dir, ignore_errors=True)
+                _unseal_and_remove(out_dir)
                 raise PreviewError(
                     "web_export_timeout",
                     f"Web export timed out after {timeout}s",
@@ -919,18 +1131,29 @@ def run_web_export(cfg: Config, session_dir: Path, proj_root: Path,
     finally:
         if proc.poll() is None:
             _terminate_own_child(proc)
+    if lease_check is not None and not lease_check():
+        _unseal_and_remove(out_dir)
+        raise _slot_lost_error()
     err = err_path.read_text(encoding="utf-8", errors="replace") if err_path.is_file() else ""
     files = []
     total_files = 0
     if out_dir.is_dir():
         for p in sorted(out_dir.rglob("*")):
-            if p.is_file() and not p.is_symlink():
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
                 total_files += 1
                 if len(files) < 16:
                     rel = p.relative_to(out_dir).as_posix()
-                    files.append({"name": rel, "bytes": p.stat().st_size,
+                    files.append({"name": rel, "bytes": st.st_size,
                                   "sha256": sha256_file(p)})
-    exported = returncode == 0 and out_file.is_file() and not out_file.is_symlink()
+    exported = (returncode == 0 and out_file.is_file() and
+                not out_file.is_symlink())
+    if lease_check is not None and not lease_check():
+        _unseal_and_remove(out_dir)
+        raise _slot_lost_error()
     result = {"exported": exported, "returncode": returncode,
               "dir": str(out_dir), "files": files, "published": False,
               "templates_visible": bool(templates),
@@ -1013,10 +1236,43 @@ def _proc_cmdline(pid: int) -> list[str] | None:
     return parts
 
 
-def verify_process_record(record) -> dict:
-    """Prove a recorded process is OUR live process before ever signalling it."""
+def process_expected_markers(record, cfg, session_dir, session_id, *,
+                             display=None) -> list[str] | None:
+    """Independently derive ownership markers from session/expected executable."""
+    if not isinstance(record, dict):
+        return None
+    role = record.get("role")
+    if role == "godot":
+        if cfg is None or not getattr(cfg, "godot_bin", None) or session_dir is None:
+            return None
+        return [str(cfg.godot_bin), "--path", str(Path(session_dir) / "source")]
+    if role == "xvfb":
+        if cfg is None or not getattr(cfg, "xvfb_bin", None):
+            return None
+        if not isinstance(display, str) or not re.match(r"^:\d+$", display):
+            return None
+        return [str(cfg.xvfb_bin), display]
+    if role == "watcher":
+        if not session_id:
+            return None
+        return [sys.executable, "aitelier.dev_preview", "_watch", str(session_id)]
+    return None
+
+
+def verify_process_record(record, cfg=None, session_dir=None, session_id=None, *,
+                          display=None, runtime=None) -> dict:
+    """Prove a recorded process is OUR live process before ever signalling it.
+
+    Expected cmdline markers are derived from the session id/source path and
+    configured executables, never from the mutable process record itself.
+    """
     if not isinstance(record, dict):
         return {"status": "unknown", "reason": "invalid process record"}
+    role = record.get("role")
+    if role not in ("godot", "xvfb", "watcher"):
+        return {"status": "unknown", "reason": "unknown recorded role"}
+    if role == "xvfb" and display is None and isinstance(runtime, dict):
+        display = runtime.get("display")
     pid = record.get("pid")
     pgid = record.get("pgid")
     ticks = record.get("process_start_ticks")
@@ -1063,47 +1319,69 @@ def verify_process_record(record) -> dict:
                 break
         if not cmd:
             return {"status": "unknown", "reason": "cmdline empty while exiting"}
-    markers = record.get("cmd_markers")
-    if not isinstance(markers, list) or not markers or \
-            not all(isinstance(m, str) and m for m in markers):
-        return {"status": "unknown", "reason": "missing expected cmdline markers"}
+    markers = process_expected_markers(record, cfg, session_dir, session_id,
+                                       display=display)
+    if not markers or any(not isinstance(m, str) or not m for m in markers):
+        return {"status": "unknown", "reason": "missing independent ownership context"}
     if any(m not in cmd for m in markers):
         return {"status": "unknown", "reason": "cmdline does not match expected role"}
-    role = record.get("role")
-    if role not in ("godot", "xvfb", "watcher"):
-        return {"status": "unknown", "reason": "unknown recorded role"}
     return {"status": "live", "reason": ""}
 
 
-def _record_process(role: str, proc: subprocess.Popen, pgid: int,
-                    markers: list[str]) -> dict:
+def _record_process(role: str, proc: subprocess.Popen, pgid: int) -> dict:
     info = proc_identity(proc.pid)
     return {"role": role, "pid": proc.pid, "pgid": pgid,
             "boot_id": boot_id(),
-            "process_start_ticks": info["start_ticks"] if info else None,
-            "cmd_markers": [str(m) for m in markers if str(m)]}
+            "process_start_ticks": info["start_ticks"] if info else None}
 
 
-def _signal_verified(verified: list[dict], sig: int) -> bool:
+def _proc_group_members(pgid: int) -> list[int]:
+    """Non-zombie pids currently in process group `pgid` (read-only scan)."""
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1 or \
+            pgid == os.getpgrp():
+        return []
+    members = []
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid == os.getpid():
+            continue
+        info = _proc_stat(pid)
+        if info and info["state"] != "Z" and info["pgrp"] == pgid:
+            members.append(pid)
+    return sorted(members)
+
+
+def _signal_authorized(cfg, procs, statuses, authorized_groups, sig,
+                       session_dir, session_id, display) -> bool:
     killed = False
-    groups: set[int] = set()
-    for p in verified:
-        pid, pgid = p.get("pid"), p.get("pgid")
-        if isinstance(pgid, int) and isinstance(pid, int) and pid == pgid and \
-                pgid > 1 and pgid != os.getpgrp():
-            groups.add(pgid)
-    for pgid in groups:
+    # Re-verify immediately before signalling; any unknown member cancels all
+    # group-wide signals (never signal an unverified group target).
+    current = {}
+    for i, p in enumerate(procs):
+        current[i] = verify_process_record(
+            p, cfg, session_dir, session_id, display=display)
+    any_unknown = any(v["status"] == "unknown" for v in current.values())
+    groups_now = set(authorized_groups) if not any_unknown else set()
+    for pgid in sorted(groups_now):
         try:
             os.killpg(pgid, sig)
             killed = True
         except OSError:
             pass
-    for p in verified:
-        pid = p.get("pid")
-        if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+    for i, p in enumerate(procs):
+        if current[i]["status"] != "live":
             continue
-        # A verified group leader already received the group signal.
-        if p.get("pid") == p.get("pgid") and p.get("pgid") in groups:
+        pid = p.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or \
+                pid == os.getpid():
+            continue
+        if p.get("pid") == p.get("pgid") and p.get("pgid") in groups_now:
             continue
         try:
             os.kill(pid, sig)
@@ -1113,28 +1391,132 @@ def _signal_verified(verified: list[dict], sig: int) -> bool:
     return killed
 
 
-def _cleanup_spawned(procs: list[dict]) -> None:
-    def any_live() -> bool:
-        return any(verify_process_record(p)["status"] == "live" for p in procs)
+def _stop_records(cfg, procs, session_dir, session_id, reason, *,
+                  display=None, extra_pgids=None) -> dict:
+    """Stop only independently-verified own processes and confirm groups empty."""
+    if not isinstance(procs, list):
+        procs = []
+    procs = [p for p in procs if isinstance(p, dict)]
+    extra_pgids = [g for g in (extra_pgids or []) if isinstance(g, int) and
+                   not isinstance(g, bool) and g > 1 and g != os.getpgrp()]
+    if not procs and not extra_pgids:
+        return {"stopped": True, "residual_processes": [], "residual_records": [],
+                "residual_groups": [], "killed": False}
+    if session_dir is None or session_id is None or cfg is None:
+        residual_records = []
+        residual = []
+        for p in procs:
+            rec = dict(p)
+            rec["status"] = "unknown"
+            rec["reason"] = "missing session verification context"
+            residual_records.append(rec)
+            residual.append({"pid": p.get("pid"), "role": p.get("role"),
+                             "status": "unknown",
+                             "reason": "missing session verification context"})
+        return {"stopped": not residual,
+                "residual_processes": residual,
+                "residual_records": residual_records,
+                "residual_groups": [], "killed": False}
 
-    live = [p for p in procs if verify_process_record(p)["status"] == "live"]
-    _signal_verified(live, signal.SIGTERM)
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and any_live():
+    def verify_all():
+        return [verify_process_record(p, cfg, session_dir, session_id,
+                                      display=display) for p in procs]
+
+    initial = verify_all()
+    any_unknown = any(v["status"] == "unknown" for v in initial)
+    recorded_pgids = set(extra_pgids)
+    for p in procs:
+        pgid = p.get("pgid")
+        if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 1 and \
+                pgid != os.getpgrp():
+            recorded_pgids.add(pgid)
+    authorized_groups: set[int] = set()
+    if not any_unknown:
+        for pgid in recorded_pgids:
+            leaders = [i for i, p in enumerate(procs)
+                       if initial[i]["status"] == "live" and
+                       p.get("pid") == pgid and p.get("pgid") == pgid and
+                       p.get("role") in ("xvfb", "godot", "watcher")]
+            if leaders:
+                authorized_groups.add(pgid)
+
+    def any_live() -> bool:
+        return any(v["status"] == "live" for v in verify_all())
+
+    def any_group_members() -> bool:
+        if not authorized_groups:
+            return False
+        return any(_proc_group_members(g) for g in authorized_groups)
+
+    killed = _signal_authorized(cfg, procs, initial, authorized_groups,
+                                signal.SIGTERM, session_dir, session_id, display)
+    deadline = time.monotonic() + cfg.stop_wait_sec
+    while time.monotonic() < deadline and (any_live() or any_group_members()):
         time.sleep(0.05)
-    live = [p for p in procs if verify_process_record(p)["status"] == "live"]
-    if live:
-        _signal_verified(live, signal.SIGKILL)
+    if any_live() or any_group_members():
+        killed = _signal_authorized(cfg, procs, verify_all(), authorized_groups,
+                                    signal.SIGKILL, session_dir, session_id,
+                                    display) or killed
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and any_live():
+        while time.monotonic() < deadline and (any_live() or any_group_members()):
             time.sleep(0.05)
 
+    final = verify_all()
+    residual_records = []
+    residual = []
+    residual_pgids = set()
+    for i, p in enumerate(procs):
+        v = final[i]
+        if v["status"] == "gone":
+            continue
+        rec = dict(p)
+        rec["status"] = v["status"]
+        rec["reason"] = v["reason"]
+        residual_records.append(rec)
+        residual.append({"pid": p.get("pid"), "role": p.get("role"),
+                         "status": v["status"], "reason": v["reason"]})
+        pgid = p.get("pgid")
+        if isinstance(pgid, int) and not isinstance(pgid, bool):
+            residual_pgids.add(pgid)
+    residual_groups = []
+    # Confirm no remaining group descendants even when every recorded leader
+    # disappeared; otherwise a hidden child could outlive a reported success.
+    for pgid in sorted(recorded_pgids):
+        members = _proc_group_members(pgid)
+        if members:
+            residual_groups.append({"pgid": pgid, "members": members[:16]})
+            if pgid not in residual_pgids:
+                rec = {"role": "process_group", "pid": pgid, "pgid": pgid,
+                       "boot_id": boot_id(), "process_start_ticks": None,
+                       "status": "unknown",
+                       "reason": "group descendants remain",
+                       "members": members[:16]}
+                residual_records.append(rec)
+                residual.append({"pid": pgid, "role": "process_group",
+                                 "status": "unknown",
+                                 "reason": "group descendants remain",
+                                 "members": members[:16]})
+    return {"stopped": not residual, "residual_processes": residual,
+            "residual_records": residual_records,
+            "residual_groups": residual_groups, "killed": killed}
 
-def _watcher_command(session_dir: Path, cfg: Config) -> list[str]:
-    return [sys.executable, "-m", "aitelier.dev_preview", "_watch",
-            str(session_dir), str(cfg.state_root),
-            str(cfg.formal_owners_db), str(cfg.deployment_lock),
-            str(cfg.formal_poll_sec), str(cfg.stop_wait_sec)]
+
+def _cleanup_spawned(cfg, procs: list[dict], session_dir: Path,
+                     session_id: str, *, display=None) -> dict:
+    return _stop_records(cfg, procs, session_dir, session_id, "startup_cleanup",
+                         display=display)
+
+
+def _watcher_command(cfg: Config, session_id: str) -> list[str]:
+    return [sys.executable, "-m", "aitelier.dev_preview", "_watch", session_id]
+
+
+def _attach_residual(exc: BaseException, stop_res: dict) -> None:
+    if isinstance(exc, PreviewError):
+        if not stop_res.get("stopped"):
+            exc.extra["residual_processes"] = stop_res.get("residual_processes") or []
+            exc.extra["residual_records"] = stop_res.get("residual_records") or []
+            exc.needs_reconciliation = True
 
 
 def start_runtime(cfg: Config, session_dir: Path, session_id: str,
@@ -1147,24 +1529,31 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
     create_session_layout(session_dir)
     control_dir = session_dir / "tmp" / "control"
     write_private_dir(control_dir)
-    for old in control_dir.iterdir():
-        if old.is_file():
-            try:
-                old.unlink()
-            except OSError:
-                pass
+    for entry in list(os.scandir(control_dir)):
+        try:
+            st = os.lstat(entry.path)
+            if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                os.unlink(entry.path)
+        except OSError:
+            pass
     env = private_session_env(cfg, session_dir)
     env["AITELIER_DEV_PREVIEW_CONTROL_DIR"] = str(control_dir)
     env["AITELIER_DEV_PREVIEW_GENERATION"] = str(generation)
     logs = session_dir / "logs"
+    write_private_dir(logs)
     procs: list[dict] = []
     display = None
     xvfb = None
-    godot = None
+    stderr_offset = 0
     try:
         if mode == "windowed":
             display = _choose_display(session_id)
-            disp_log = (logs / "display.log").open("ab", buffering=0)
+            try:
+                disp_log = (logs / "display.log").open("ab", buffering=0)
+            except OSError as exc:
+                raise PreviewError("runtime_start_failed",
+                                   f"display log unavailable: {exc}",
+                                   status="failed", blocked_by="runtime_absent") from exc
             try:
                 xvfb = subprocess.Popen(
                     [cfg.xvfb_bin, display, "-screen", "0", f"{cfg.resolution}x24",
@@ -1172,23 +1561,35 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
                     stdin=subprocess.DEVNULL, stdout=disp_log,
                     stderr=subprocess.STDOUT, process_group=0, close_fds=True,
                     env=env)
-            except FileNotFoundError as exc:
-                raise PreviewError("runtime_absent",
+            except OSError as exc:
+                raise PreviewError("runtime_start_failed",
                                    "Xvfb display helper is not available",
                                    status="failed", blocked_by="runtime_absent") from exc
             finally:
                 disp_log.close()
-            procs.append(_record_process("xvfb", xvfb, xvfb.pid, [display]))
+            xvfb_rec = _record_process("xvfb", xvfb, xvfb.pid)
+            procs.append(xvfb_rec)
             n = display.lstrip(":")
             deadline = time.monotonic() + cfg.display_ready_sec
+            ready_display = False
             while time.monotonic() < deadline:
                 if xvfb.poll() is not None:
-                    raise PreviewError("runtime_absent",
+                    raise PreviewError("runtime_start_failed",
                                        "Xvfb display helper exited during startup",
                                        status="failed", blocked_by="runtime_absent")
                 if Path(f"/tmp/.X11-unix/X{n}").exists():
+                    ready_display = True
                     break
                 time.sleep(0.02)
+            if not ready_display:
+                raise PreviewError("runtime_start_failed",
+                                   "Xvfb display did not become ready",
+                                   status="failed", blocked_by="runtime_absent")
+            if verify_process_record(xvfb_rec, cfg, session_dir, session_id,
+                                     display=display)["status"] != "live":
+                raise PreviewError("runtime_start_failed",
+                                   "Xvfb process identity could not be verified",
+                                   status="failed", blocked_by="runtime_absent")
             env["DISPLAY"] = display
         else:
             env.pop("DISPLAY", None)
@@ -1200,20 +1601,32 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
         else:
             cmd = [cfg.godot_bin, "--headless", "--path", str(source),
                    "--resolution", cfg.resolution]
-        out_log = (logs / "stdout.log").open("ab", buffering=0)
-        err_log = (logs / "stderr.log").open("ab", buffering=0)
+        stderr_path = logs / "stderr.log"
+        try:
+            st_stderr = os.lstat(stderr_path)
+            stderr_offset = st_stderr.st_size if stat.S_ISREG(st_stderr.st_mode) else 0
+        except OSError:
+            stderr_offset = 0
+        try:
+            out_log = (logs / "stdout.log").open("ab", buffering=0)
+            err_log = (logs / "stderr.log").open("ab", buffering=0)
+        except OSError as exc:
+            raise PreviewError("runtime_start_failed",
+                               f"runtime log unavailable: {exc}",
+                               status="failed", blocked_by="runtime_absent") from exc
         try:
             godot = subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL, stdout=out_log, stderr=err_log,
                 process_group=pgid if pgid else 0, close_fds=True, env=env)
-        except FileNotFoundError as exc:
-            raise PreviewError("runtime_absent", "GODOT_BIN is not available",
+        except OSError as exc:
+            raise PreviewError("runtime_start_failed", "GODOT_BIN is not available",
                                status="failed", blocked_by="runtime_absent") from exc
         finally:
             out_log.close()
             err_log.close()
         actual_pgid = pgid if pgid else godot.pid
-        procs.append(_record_process("godot", godot, actual_pgid, [str(source)]))
+        godot_rec = _record_process("godot", godot, actual_pgid)
+        procs.append(godot_rec)
         ready_path = control_dir / "ready.json"
         deadline = time.monotonic() + cfg.start_wait_sec
         ready = False
@@ -1222,31 +1635,75 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
                 break
             if ready_path.is_file():
                 try:
-                    json.loads(ready_path.read_text(encoding="utf-8"))
+                    ready_data = json.loads(ready_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    ready_data = None
+                if isinstance(ready_data, dict):
+                    rpid = ready_data.get("pid")
+                    rgen = ready_data.get("generation")
+                    if not isinstance(rpid, int) or isinstance(rpid, bool) or \
+                            rpid != godot.pid:
+                        raise PreviewError(
+                            "runtime_start_failed",
+                            "runtime readiness pid mismatch",
+                            status="failed", blocked_by="runtime_absent")
+                    if not isinstance(rgen, int) or isinstance(rgen, bool) or \
+                            rgen != generation:
+                        raise PreviewError(
+                            "runtime_start_failed",
+                            "runtime readiness generation mismatch",
+                            status="failed", blocked_by="runtime_absent")
                     ready = True
                     break
-                except (OSError, json.JSONDecodeError):
-                    pass
             time.sleep(0.02)
         if not ready:
             tail = ""
             try:
-                tail = bounded_text((logs / "stderr.log").read_text(encoding="utf-8",
-                                                                   errors="replace"), 512)
+                st = os.lstat(stderr_path)
+                if stat.S_ISREG(st.st_mode):
+                    tail = bounded_text(
+                        stderr_path.read_text(encoding="utf-8", errors="replace"), 512)
             except OSError:
                 pass
             raise PreviewError("runtime_start_failed",
                                "runtime did not become ready: " + (tail or "no ready signal"),
                                status="failed", blocked_by="runtime_absent")
-    except BaseException:
-        _cleanup_spawned(procs)
+        if verify_process_record(godot_rec, cfg, session_dir, session_id,
+                                 display=display)["status"] != "live":
+            raise PreviewError("runtime_start_failed",
+                               "runtime process identity could not be verified",
+                               status="failed", blocked_by="runtime_absent")
+        if xvfb is not None and verify_process_record(
+                procs[0], cfg, session_dir, session_id,
+                display=display)["status"] != "live":
+            raise PreviewError("runtime_start_failed",
+                               "Xvfb process exited during engine startup",
+                               status="failed", blocked_by="runtime_absent")
+    except BaseException as exc:
+        cleanup = _cleanup_spawned(cfg, procs, session_dir, session_id,
+                                   display=display)
+        _attach_residual(exc, cleanup)
+        if isinstance(exc, PreviewError):
+            raise
+        if isinstance(exc, Exception):
+            wrapped = PreviewError(
+                "runtime_start_failed", f"runtime start failed: {exc}",
+                status="failed", blocked_by="runtime_absent")
+            _attach_residual(wrapped, cleanup)
+            raise wrapped from exc
         raise
     gl_device = None
     try:
-        recent = (logs / "stderr.log").read_text(encoding="utf-8", errors="replace")[-8192:]
-        m = _GL_DEVICE_RE.search(recent)
-        if m:
-            gl_device = m.group(1).strip()[:80]
+        st_stderr = os.lstat(stderr_path)
+        if stat.S_ISREG(st_stderr.st_mode):
+            with stderr_path.open("rb") as fh:
+                if stderr_offset > st_stderr.st_size:
+                    stderr_offset = 0
+                fh.seek(stderr_offset)
+                current_stderr = fh.read().decode("utf-8", "replace")
+            matches = _GL_DEVICE_RE.findall(current_stderr)
+            if matches:
+                gl_device = matches[-1].strip()[:80]
     except OSError:
         pass
     godot_proc = next(p for p in procs if p["role"] == "godot")
@@ -1268,20 +1725,43 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
 def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
     """Start the per-session resident formal-demand watcher (own process group).
 
-    Minimal env, no render slot/GPU/formal lock. The caller records it in the
-    session runtime processes so stop/park kills it and saves state while
-    holding the session lock (the watcher blocks on that lock to park).
+    Minimal allowlisted env + verified identity + one-session watcher token;
+    no render slot/GPU/formal lock. Caller records/authorizes it in session state.
     """
     logs = session_dir / "logs"
+    write_private_dir(logs)
+    token = secrets.token_hex(16)
     wenv = minimal_base_env()
-    wenv.update({"PYTHONPATH": str(REPO_ROOT),
-                 "HOME": str(session_dir / "home"),
-                 "TMPDIR": str(session_dir / "tmp"),
-                 "PYTHONDONTWRITEBYTECODE": "1"})
-    wlog = (logs / "watcher.log").open("ab", buffering=0)
+    wenv.update({
+        "AITELIER_DEV_PREVIEW_OWNER": cfg.owner,
+        "AITELIER_DEV_PREVIEW_WORKER_ID": cfg.worker_id,
+        "AITELIER_DEV_PREVIEW_PROJECT": cfg.project_id,
+        "AITELIER_DEV_PREVIEW_ATTEMPT": cfg.attempt_id,
+        "AITELIER_DEV_PREVIEW_WATCH_TOKEN": token,
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(cfg.state_root),
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(cfg.formal_owners_db),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(cfg.deployment_lock),
+        "AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC": str(cfg.formal_poll_sec),
+        "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC": str(cfg.stop_wait_sec),
+        "AITELIER_PREVIEW_SLOTS": str(cfg.slots),
+        "AITELIER_PREVIEW_LEASE_SEC": str(cfg.lease_sec),
+        "AITELIER_PREVIEW_HEARTBEAT_SEC": str(cfg.heartbeat_sec),
+        "GODOT_BIN": str(cfg.godot_bin),
+        "AITELIER_DEV_PREVIEW_XVFB_BIN": str(cfg.xvfb_bin),
+        "PYTHONPATH": str(REPO_ROOT),
+        "HOME": str(session_dir / "home"),
+        "TMPDIR": str(session_dir / "tmp"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    })
+    try:
+        wlog = (logs / "watcher.log").open("ab", buffering=0)
+    except OSError as exc:
+        raise PreviewError("runtime_start_failed",
+                           f"watcher log unavailable: {exc}",
+                           status="failed", blocked_by="runtime_absent") from exc
     try:
         watcher = subprocess.Popen(
-            _watcher_command(session_dir, cfg), stdin=subprocess.DEVNULL,
+            _watcher_command(cfg, session_id), stdin=subprocess.DEVNULL,
             stdout=wlog, stderr=subprocess.STDOUT, process_group=0,
             close_fds=True, env=wenv, cwd=str(session_dir / "tmp"))
     except OSError as exc:
@@ -1290,71 +1770,59 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
                            status="failed", blocked_by="runtime_absent") from exc
     finally:
         wlog.close()
-    return _record_process("watcher", watcher, watcher.pid,
-                           ["_watch", str(session_dir)])
+    rec = _record_process("watcher", watcher, watcher.pid)
+    rec["watcher_token"] = token
+    return rec
 
 
-def runtime_alive(runtime: dict | None) -> bool:
+def runtime_alive(runtime: dict | None, cfg=None, session_dir: Path | None = None,
+                  session_id: str | None = None) -> bool:
     if not isinstance(runtime, dict) or runtime.get("state") != "running":
         return False
     procs = runtime.get("processes") or []
     godot = next((p for p in procs if isinstance(p, dict) and p.get("role") == "godot"), None)
     if godot is None:
         return False
-    return verify_process_record(godot)["status"] == "live"
+    return verify_process_record(
+        godot, cfg, session_dir, session_id,
+        display=runtime.get("display"))["status"] == "live"
 
 
-def watcher_alive(runtime: dict | None) -> bool:
+def watcher_alive(runtime: dict | None, cfg=None, session_dir: Path | None = None,
+                  session_id: str | None = None) -> bool:
     if not isinstance(runtime, dict):
         return False
     procs = runtime.get("processes") or []
     watcher = next((p for p in procs if isinstance(p, dict) and p.get("role") == "watcher"), None)
-    return watcher is not None and verify_process_record(watcher)["status"] == "live"
+    return watcher is not None and verify_process_record(
+        watcher, cfg, session_dir, session_id,
+        display=runtime.get("display"))["status"] == "live"
 
 
-def stop_runtime(cfg: Config, runtime: dict | None, reason: str = "stopped") -> dict:
-    """Stop only verified own processes; never trust stored pgid alone."""
+def stop_runtime(cfg: Config, runtime: dict | None, reason: str = "stopped", *,
+                 session_dir: Path | None = None,
+                 session_id: str | None = None,
+                 display: str | None = None) -> dict:
+    """Stop only independently-verified own processes; confirm group emptiness."""
     if not isinstance(runtime, dict):
         return {"stopped": True, "residual_processes": [], "residual_records": [],
-                "killed": False}
+                "residual_groups": [], "killed": False}
     procs = [p for p in (runtime.get("processes") or []) if isinstance(p, dict)]
     if not procs and runtime.get("pid"):
-        # Incomplete/tampered fallback record carries no proof -> unknown residual.
         procs = [{"role": "godot", "pid": runtime.get("pid"),
                   "pgid": runtime.get("pgid"),
                   "boot_id": runtime.get("boot_id"),
-                  "process_start_ticks": runtime.get("process_start_ticks"),
-                  "cmd_markers": runtime.get("cmd_markers")}]
-    if not procs:
+                  "process_start_ticks": runtime.get("process_start_ticks")}]
+    if display is None:
+        display = runtime.get("display")
+    extra_pgids = []
+    if not procs and isinstance(runtime.get("pgid"), int):
+        extra_pgids.append(runtime.get("pgid"))
+    if not procs and not extra_pgids:
         return {"stopped": True, "residual_processes": [], "residual_records": [],
-                "killed": False}
-
-    def verified() -> list[dict]:
-        return [p for p in procs if verify_process_record(p)["status"] == "live"]
-
-    killed = _signal_verified(verified(), signal.SIGTERM)
-    deadline = time.monotonic() + cfg.stop_wait_sec
-    while time.monotonic() < deadline and verified():
-        time.sleep(0.05)
-    if verified():
-        killed = _signal_verified(verified(), signal.SIGKILL) or killed
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and verified():
-            time.sleep(0.05)
-    residual_records = []
-    residual = []
-    for p in procs:
-        v = verify_process_record(p)
-        if v["status"] == "gone":
-            continue
-        rec = dict(p)
-        rec["status"] = v["status"]
-        rec["reason"] = v["reason"]
-        residual_records.append(rec)
-        residual.append({"pid": p.get("pid"), "role": p.get("role"),
-                         "status": v["status"], "reason": v["reason"]})
-    return {"stopped": not residual, "residual_processes": residual,
-            "residual_records": residual_records, "killed": killed}
+                "residual_groups": [], "killed": False}
+    return _stop_records(cfg, procs, session_dir, session_id, reason,
+                         display=display, extra_pgids=extra_pgids)
 
 
 def apply_stop_result(runtime: dict | None, stop_res: dict, reason: str,
@@ -1374,13 +1842,23 @@ def apply_stop_result(runtime: dict | None, stop_res: dict, reason: str,
             rt["stopped_utc"] = utc_iso(None)
     else:
         keep_pids = {x.get("pid") for x in stop_res.get("residual_processes") or []}
-        kept = [p for p in (rt.get("processes") or [])
-                if isinstance(p, dict) and p.get("pid") in keep_pids]
-        if not kept:
-            kept = list(stop_res.get("residual_records") or [])
+        kept = []
+        seen = set()
+        for p in (rt.get("processes") or []):
+            if isinstance(p, dict) and p.get("pid") in keep_pids:
+                key = (p.get("role"), p.get("pid"), p.get("pgid"))
+                if key not in seen:
+                    kept.append(p)
+                    seen.add(key)
+        for rec in (stop_res.get("residual_records") or []):
+            if isinstance(rec, dict):
+                key = (rec.get("role"), rec.get("pid"), rec.get("pgid"))
+                if key not in seen:
+                    kept.append(rec)
+                    seen.add(key)
         rt.update({"state": "failed", "processes": kept,
                    "residual_processes": stop_res.get("residual_processes") or [],
-                   "residual_records": stop_res.get("residual_records") or kept,
+                   "residual_records": kept,
                    "residual_unconfirmed": True,
                    "failed_reason": "residual_processes",
                    "residual_reason": reason, "last_stop_ok": False})
@@ -1390,7 +1868,8 @@ def apply_stop_result(runtime: dict | None, stop_res: dict, reason: str,
 def has_residual_records(runtime: dict | None) -> bool:
     if not isinstance(runtime, dict):
         return False
-    if runtime.get("residual_unconfirmed") or runtime.get("residual_processes"):
+    if runtime.get("residual_unconfirmed") or runtime.get("residual_processes") or \
+            runtime.get("residual_records"):
         return True
     if runtime.get("state") in ("failed", "residual") and runtime.get("processes"):
         return True
@@ -1402,26 +1881,89 @@ class RequestCancelled(Exception):
     pass
 
 
-def parse_png_size(path: Path) -> tuple[int, int] | None:
+def parse_png_size_bytes(data: bytes) -> tuple[int, int] | None:
+    """Validate full PNG structure/CRC/IDAT/IEND (and zlib row size)."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 33:
+        return None
+    if len(data) > 64 * 1024 * 1024:
+        return None
+    if bytes(data[:8]) != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    width = height = None
+    bit_depth = color_type = interlace = None
+    idat = bytearray()
+    seen_ihdr = seen_idat = seen_iend = False
+    channels_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    total = len(data)
+    while pos + 8 <= total:
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        typ = bytes(data[pos + 4:pos + 8])
+        pos += 8
+        if length > 64 * 1024 * 1024 or pos + length + 4 > total:
+            return None
+        chunk = data[pos:pos + length]
+        crc_stored = struct.unpack(">I", data[pos + length:pos + length + 4])[0]
+        pos += length + 4
+        if (zlib.crc32(typ + bytes(chunk)) & 0xffffffff) != crc_stored:
+            return None
+        if not seen_ihdr:
+            if typ != b"IHDR" or length != 13:
+                return None
+            width, height, bit_depth, color_type, comp, flt, interlace = \
+                struct.unpack(">IIBBBBB", chunk)
+            if width <= 0 or height <= 0 or width > 16384 or height > 16384:
+                return None
+            if comp != 0 or flt != 0 or interlace != 0:
+                return None
+            if bit_depth not in (8, 16) or color_type not in channels_map:
+                return None
+            seen_ihdr = True
+        elif typ == b"IHDR":
+            return None
+        elif typ == b"IDAT":
+            if not seen_ihdr:
+                return None
+            seen_idat = True
+            idat.extend(chunk)
+        elif typ == b"IEND":
+            if length != 0:
+                return None
+            seen_iend = True
+            if pos != total:
+                return None
+            break
+        pos_after = pos
+    if not (seen_ihdr and seen_idat and seen_iend and idat):
+        return None
+    channels = channels_map[color_type]
+    bits_per_pixel = channels * bit_depth
+    stride = (int(width) * bits_per_pixel + 7) // 8
+    expected = int(height) * (stride + 1)
+    if expected <= 0 or expected > 64 * 1024 * 1024:
+        return None
     try:
-        with path.open("rb") as fh:
-            data = fh.read(64)
-            total = path.stat().st_size
-    except OSError:
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error:
         return None
-    if total < 33 or len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or \
-            data[12:16] != b"IHDR":
-        return None
-    width, height = struct.unpack(">II", data[16:24])
-    if width <= 0 or height <= 0 or width > 16384 or height > 16384:
+    if len(raw) != expected:
         return None
     return int(width), int(height)
 
 
-def make_request(cfg: Config, session_dir: Path, runtime: dict, generation: int,
+def parse_png_size(path: Path) -> tuple[int, int] | None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return parse_png_size_bytes(data)
+
+
+def make_request(cfg: Config, session_dir: Path, session_id: str,
+                 runtime: dict, generation: int,
                  runtime_actions: list[dict], cancel, formal_check) -> tuple[dict, str]:
     """Send one declarative action batch to the session's own runtime."""
-    control = Path(runtime.get("control_dir") or (session_dir / "tmp" / "control"))
+    control = session_dir / "tmp" / "control"
     write_private_dir(control)
     req_id = uuid.uuid4().hex[:16]
     request = {"id": req_id, "generation": generation,
@@ -1453,7 +1995,7 @@ def make_request(cfg: Config, session_dir: Path, runtime: dict, generation: int,
                     return reply, req_id
             if now - last_alive >= 0.2:
                 last_alive = now
-                if not runtime_alive(runtime):
+                if not runtime_alive(runtime, cfg, session_dir, session_id):
                     raise PreviewError("runtime_absent",
                                        "runtime process exited during action",
                                        status="failed", blocked_by="runtime_absent")

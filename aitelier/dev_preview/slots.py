@@ -20,8 +20,33 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-from .config import Config, PreviewError
+from .config import (Config, MAX_LEASE_SEC, MAX_TIMEOUT_SEC, PreviewError)
 from .envelope import utc_iso, write_private_dir
+
+
+def _safe_iso(value) -> str | None:
+    if value is None:
+        return None
+    try:
+        if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            return None
+        return utc_iso(float(value))
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _validate_lease_bounds(cfg) -> None:
+    lease = cfg.lease_sec
+    if not isinstance(lease, (int, float)) or isinstance(lease, bool) or \
+            not math.isfinite(float(lease)) or not (0 < float(lease) <= MAX_LEASE_SEC):
+        raise PreviewError("config_invalid",
+                           f"lease must be finite in (0, {MAX_LEASE_SEC}]",
+                           blocked_by="not_authorized")
+    slots = cfg.slots
+    if not isinstance(slots, int) or isinstance(slots, bool) or slots < 1 or slots > 2:
+        raise PreviewError("invalid_slot_capacity",
+                           f"preview slot capacity must be 1..2, got {slots}",
+                           blocked_by="preview_render_slot")
 
 
 class FormalPark(Exception):
@@ -310,7 +335,12 @@ class SlotLedger:
     def _reap_locked(self, conn: sqlite3.Connection, now: float) -> None:
         rows = conn.execute("SELECT * FROM slots WHERE status='active'").fetchall()
         for row in rows:
-            if row["lease_expires_at"] is not None and row["lease_expires_at"] > now:
+            lease = row["lease_expires_at"]
+            valid_future = (isinstance(lease, (int, float)) and
+                            not isinstance(lease, bool) and
+                            math.isfinite(float(lease)) and
+                            now < float(lease) <= now + MAX_LEASE_SEC)
+            if valid_future:
                 continue
             status = recorded_process_status(row["pid"], row["process_start_ticks"],
                                              row["boot_id"])
@@ -330,8 +360,18 @@ class SlotLedger:
     def _claim_locked(self, conn: sqlite3.Connection, slot_id: int, cfg: Config,
                       session_id: str, generation: int, owner_id: str,
                       operation_id: str, action: str, now: float) -> dict:
+        _validate_lease_bounds(cfg)
+        if not math.isfinite(now) or now > 1e12:
+            raise PreviewError("config_invalid", "invalid clock value for lease",
+                               blocked_by="not_authorized")
         me = live_process_identity()
-        lease_expires = now + cfg.lease_sec
+        lease_expires = now + float(cfg.lease_sec)
+        if not math.isfinite(lease_expires) or lease_expires > now + MAX_LEASE_SEC:
+            raise PreviewError("config_invalid", "lease expiry must be finite bounded",
+                               blocked_by="not_authorized")
+        # Compute timestamp before inserting the row so a conversion error can
+        # never commit an active row with an unusable permanent expiry.
+        lease_expires_utc = utc_iso(lease_expires)
         row = {
             "slot_id": slot_id, "status": "active", "owner_id": owner_id,
             "worker_id": cfg.worker_id, "session_id": session_id,
@@ -359,10 +399,14 @@ class SlotLedger:
         conn.commit()
         return {
             "slot_id": slot_id, "slot_capacity": cfg.slots, "backend": "cpu",
-            "lease_expires_utc": utc_iso(lease_expires),
+            "lease_expires_utc": lease_expires_utc,
             "queue_position": None, "owner_id": owner_id,
             "operation_id": operation_id, "lease_expires_at": lease_expires,
             "action": action, "generation": generation,
+            "session_id": session_id, "worker_id": cfg.worker_id,
+            "boot_id": me["boot_id"],
+            "process_start_ticks": me["process_start_ticks"],
+            "pid": me["pid"],
         }
 
     def _owner_lost_refusal(self, rows: list, timeout: float) -> PreviewError:
@@ -381,8 +425,8 @@ class SlotLedger:
         """Reap expired, NULL or non-finite/out-of-range queue rows."""
         cur = conn.execute(
             "DELETE FROM queue WHERE expires_at IS NULL OR expires_at <= ? "
-            "OR expires_at > 1e15 OR expires_at != expires_at",
-            (now,))
+            "OR expires_at > ? OR expires_at != expires_at",
+            (now, now + MAX_TIMEOUT_SEC))
         if cur.rowcount:
             conn.commit()
         return cur.rowcount
@@ -405,11 +449,21 @@ class SlotLedger:
                 timeout: float | None, cancel_check, formal_check,
                 operation_id: str | None = None) -> dict:
         cfg = self.cfg
-        timeout = cfg.queue_wait_sec if timeout is None else float(timeout)
-        if not isinstance(timeout, float) or not math.isfinite(timeout):
+        _validate_lease_bounds(cfg)
+        try:
+            timeout = cfg.queue_wait_sec if timeout is None else float(timeout)
+        except (TypeError, ValueError) as exc:
             raise PreviewError(
                 "invalid_argument", "timeout must be finite",
+                blocked_by="not_authorized", status="refused", exit_code=2) from exc
+        if not math.isfinite(timeout) or timeout > MAX_TIMEOUT_SEC:
+            raise PreviewError(
+                "invalid_argument",
+                f"timeout must be finite and <= {int(MAX_TIMEOUT_SEC)}",
                 blocked_by="not_authorized", status="refused", exit_code=2)
+        if not isinstance(cfg.queue_max, int) or cfg.queue_max < 0 or cfg.queue_max > 64:
+            raise PreviewError("config_invalid", "queue_max must be 0..64",
+                               blocked_by="not_authorized")
         operation_id = operation_id or ("preview-op-" + uuid.uuid4().hex[:16])
         owner_id = f"dp-slot-{uuid.uuid4().hex[:16]}"
         waiter_id = f"dp-wait-{uuid.uuid4().hex[:16]}"
@@ -461,9 +515,10 @@ class SlotLedger:
                         blocking_owner_ids=blocking, queue_allowed=False,
                         waited_sec=0.0, wait_timeout_sec=timeout)
                 expires_at = now + timeout
-                if not math.isfinite(expires_at) or expires_at > 1e15:
+                if not math.isfinite(expires_at) or \
+                        expires_at > now + MAX_TIMEOUT_SEC:
                     raise PreviewError(
-                        "invalid_argument", "queue expiry must be finite",
+                        "invalid_argument", "queue expiry must be finite bounded",
                         blocked_by="not_authorized", status="refused", exit_code=2)
                 my_expires_at = expires_at
                 conn.execute(
@@ -558,22 +613,53 @@ class SlotLedger:
             finally:
                 conn.close()
 
-    def heartbeat(self, lease: dict) -> None:
+    def lease_owned(self, lease: dict) -> bool:
+        """True only while this exact lease owner still holds the active row."""
+        if not isinstance(lease, dict):
+            return False
+        try:
+            with self._fence():
+                conn = self._connect()
+                try:
+                    self._init_locked(conn)
+                    row = conn.execute(
+                        "SELECT * FROM slots WHERE slot_id=? AND status='active' "
+                        "AND owner_id=? AND session_id=? AND generation=?",
+                        (lease.get("slot_id"), lease.get("owner_id"),
+                         lease.get("session_id"), lease.get("generation"))).fetchone()
+                    return row is not None
+                finally:
+                    conn.close()
+        except (OSError, sqlite3.Error, PreviewError):
+            return False
+
+    def heartbeat(self, lease: dict) -> bool:
+        _validate_lease_bounds(self.cfg)
         now = time.time()
-        lease_expires = now + self.cfg.lease_sec
+        lease_expires = now + float(self.cfg.lease_sec)
+        if not math.isfinite(lease_expires) or \
+                lease_expires > now + MAX_LEASE_SEC:
+            raise PreviewError("config_invalid", "lease expiry must be finite bounded",
+                               blocked_by="not_authorized")
+        lease_expires_utc = utc_iso(lease_expires)
         with self._fence():
             conn = self._connect()
             try:
                 self._init_locked(conn)
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE slots SET heartbeat_at=?, lease_expires_at=? "
-                    "WHERE slot_id=? AND owner_id=? AND status='active'",
-                    (now, lease_expires, lease["slot_id"], lease["owner_id"]))
+                    "WHERE slot_id=? AND owner_id=? AND session_id=? AND "
+                    "generation=? AND status='active'",
+                    (now, lease_expires, lease["slot_id"], lease["owner_id"],
+                     lease.get("session_id"), lease.get("generation")))
                 conn.commit()
+                owned = cur.rowcount > 0
             finally:
                 conn.close()
-        lease["lease_expires_at"] = lease_expires
-        lease["lease_expires_utc"] = utc_iso(lease_expires)
+        if owned:
+            lease["lease_expires_at"] = lease_expires
+            lease["lease_expires_utc"] = lease_expires_utc
+        return owned
 
     def release(self, lease: dict, reason: str) -> None:
         now = time.time()
@@ -583,8 +669,10 @@ class SlotLedger:
                 self._init_locked(conn)
                 conn.execute(
                     "UPDATE slots SET status='released', reason=?, ended_at=?, "
-                    "lease_expires_at=? WHERE slot_id=? AND owner_id=? AND status='active'",
-                    (reason, now, now, lease["slot_id"], lease["owner_id"]))
+                    "lease_expires_at=? WHERE slot_id=? AND owner_id=? AND "
+                    "session_id=? AND generation=? AND status='active'",
+                    (reason, now, now, lease["slot_id"], lease["owner_id"],
+                     lease.get("session_id"), lease.get("generation")))
                 conn.commit()
             finally:
                 conn.close()
@@ -647,10 +735,13 @@ class SlotLedger:
                 "owner_id": row["owner_id"], "worker_id": row["worker_id"],
                 "session_id": row["session_id"], "generation": row["generation"],
                 "action": row["action"], "reason": row["reason"],
-                "lease_expires_utc": utc_iso(row["lease_expires_at"])
-                if row["lease_expires_at"] else None,
-                "lease_expired": bool(row["lease_expires_at"] and row["lease_expires_at"] <= now),
-                "heartbeat_utc": utc_iso(row["heartbeat_at"]) if row["heartbeat_at"] else None,
+                "lease_expires_utc": _safe_iso(row["lease_expires_at"]),
+                "lease_expired": bool(
+                    row["lease_expires_at"] is None or
+                    not isinstance(row["lease_expires_at"], (int, float)) or
+                    not math.isfinite(float(row["lease_expires_at"])) or
+                    row["lease_expires_at"] <= now),
+                "heartbeat_utc": _safe_iso(row["heartbeat_at"]),
             }
             out["slots"].append(entry)
             if row["status"] == "active":
@@ -659,7 +750,7 @@ class SlotLedger:
                 out["owner_lost"] += 1
         out["queue_count"] = len(qrows)
         out["queue"] = [{"session_id": r["session_id"], "action": r["action"],
-                         "created_utc": utc_iso(r["created_at"])} for r in qrows]
+                         "created_utc": _safe_iso(r["created_at"])} for r in qrows]
         return out
 
 
@@ -667,6 +758,7 @@ class HeartbeatThread:
     def __init__(self, ledger: SlotLedger, lease: dict):
         self.ledger = ledger
         self.lease = lease
+        self.lost = threading.Event()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -678,9 +770,14 @@ class HeartbeatThread:
         interval = self.ledger.cfg.heartbeat_sec
         while not self._stop.wait(interval):
             try:
-                self.ledger.heartbeat(self.lease)
+                owned = self.ledger.heartbeat(self.lease)
             except Exception:
-                pass
+                self.lost.set()
+                return
+            if not owned:
+                # Zero affected rows: another actor released/reclaimed the slot.
+                self.lost.set()
+                return
 
     def stop(self) -> None:
         self._stop.set()

@@ -68,6 +68,8 @@ def _lstat_regular(path: Path, rel: str) -> os.stat_result:
         raise _refuse("symlink_refused", f"symlink refused: {rel}")
     if not stat.S_ISREG(st.st_mode):
         raise _refuse("symlink_refused", f"non-regular file refused: {rel}")
+    if st.st_nlink != 1:
+        raise _refuse("symlink_refused", f"hard-linked file refused: {rel}")
     return st
 
 
@@ -109,11 +111,21 @@ def _check_arg_symlinks(raw: str) -> None:
             raise _refuse("symlink_refused", "symlink ancestor refused in worktree path")
 
 
+def _git_env() -> dict:
+    """Minimal allowlisted Git environment; never inherit worker secrets."""
+    return {
+        "PATH": os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin",
+        "LC_ALL": "C",
+        "LANG": "C",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+
 def git_run(worktree: Path, args: list[str], *, timeout: float = 60.0,
             check: bool = True) -> bytes:
-    env = dict(os.environ)
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    env["LC_ALL"] = "C"
+    env = _git_env()
     try:
         cp = subprocess.run(["git", "-C", str(worktree), *args],
                             capture_output=True, timeout=timeout, env=env)
@@ -222,6 +234,8 @@ def _nested_project_boundary(worktree: Path) -> None:
                     raise _refuse("symlink_refused", f"symlink refused: {rel}")
                 if not stat.S_ISREG(st.st_mode):
                     raise _refuse("symlink_refused", f"non-regular file refused: {rel}")
+                if st.st_nlink != 1:
+                    raise _refuse("symlink_refused", f"hard-linked file refused: {rel}")
     except OSError as exc:
         raise _refuse("source_boundary", f"cannot walk source worktree: {exc.strerror}") from exc
 
@@ -235,13 +249,17 @@ def _read_stable(path: Path, rel: str) -> bytes:
         raise _refuse("symlink_refused", f"symlink refused: {rel}")
     if not stat.S_ISREG(before.st_mode):
         raise _refuse("symlink_refused", f"non-regular file refused: {rel}")
+    if before.st_nlink != 1:
+        raise _refuse("symlink_refused", f"hard-linked file refused: {rel}")
     try:
         data = path.read_bytes()
         after = os.lstat(path)
     except OSError as exc:
         raise _refuse("source_changed", f"source changed while reading {rel}") from exc
-    if (before.st_size, before.st_mtime_ns, before.st_ino, before.st_mode) != \
-            (after.st_size, after.st_mtime_ns, after.st_ino, after.st_mode) or \
+    if (before.st_size, before.st_mtime_ns, before.st_ino, before.st_mode,
+        before.st_nlink) != \
+            (after.st_size, after.st_mtime_ns, after.st_ino, after.st_mode,
+             after.st_nlink) or \
             len(data) != before.st_size:
         raise _refuse("source_changed", f"source changed while reading {rel}")
     return data

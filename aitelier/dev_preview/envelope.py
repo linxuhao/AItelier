@@ -4,11 +4,22 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import RESPONSE_BYTES_LIMIT, SCHEMA
 
+
+def sanitize_text(value, limit: int | None = None) -> str | None:
+    """Make arbitrary strings (including surrogateescape argv) UTF-8 safe."""
+    if value is None:
+        return None
+    text = value if isinstance(value, str) else str(value)
+    text = text.encode("utf-8", errors="replace").decode("utf-8")
+    if limit is not None and len(text) > limit:
+        text = text[:limit]
+    return text
 
 def utc_now() -> str:
     return utc_iso(None)
@@ -33,7 +44,7 @@ def sha256_file(path: Path) -> str:
 
 def json_bytes(value) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=False).encode("utf-8")
+                      ensure_ascii=True).encode("ascii")
 
 
 def bounded_text(value: str, limit: int) -> str:
@@ -60,20 +71,20 @@ def identity_block(cfg, operation_id: str, session: dict | None = None,
                    requested_session: str | None = None) -> dict:
     if session:
         return {
-            "session_id": session.get("session_id"),
-            "worker_id": session.get("worker_id"),
-            "attempt_id": session.get("attempt_id"),
-            "project_id": session.get("project_id"),
-            "owner": session.get("owner"),
-            "operation_id": operation_id,
+            "session_id": sanitize_text(session.get("session_id")),
+            "worker_id": sanitize_text(session.get("worker_id")),
+            "attempt_id": sanitize_text(session.get("attempt_id")),
+            "project_id": sanitize_text(session.get("project_id")),
+            "owner": sanitize_text(session.get("owner")),
+            "operation_id": sanitize_text(operation_id),
         }
     return {
-        "session_id": requested_session,
-        "worker_id": cfg.worker_id,
-        "attempt_id": cfg.attempt_id,
-        "project_id": cfg.project_id,
-        "owner": cfg.owner,
-        "operation_id": operation_id,
+        "session_id": sanitize_text(requested_session),
+        "worker_id": sanitize_text(cfg.worker_id),
+        "attempt_id": sanitize_text(cfg.attempt_id),
+        "project_id": sanitize_text(cfg.project_id),
+        "owner": sanitize_text(cfg.owner),
+        "operation_id": sanitize_text(operation_id),
     }
 
 
@@ -92,19 +103,28 @@ def source_block(session: dict | None) -> dict | None:
     }
 
 
-def runtime_block(session: dict | None) -> dict | None:
+def runtime_block(cfg, session: dict | None) -> dict | None:
     if not session:
         return None
     rt = session.get("runtime") or {}
+    verified = False
+    if rt.get("state") == "running" and rt.get("pid"):
+        try:
+            from .runtime import runtime_alive
+            sid = session.get("session_id")
+            sdir = cfg.sessions_dir / sid
+            verified = bool(runtime_alive(rt, cfg, sdir, sid))
+        except Exception:
+            verified = False
     return {
         "state": rt.get("state") or "stopped",
-        "verified": rt.get("state") == "running" and bool(rt.get("pid")),
+        "verified": verified,
         "pid": rt.get("pid"),
         "started_utc": rt.get("started_utc"),
         "render_backend": rt.get("render_backend") or "cpu",
-        "render_gl_device": rt.get("render_gl_device"),
+        "render_gl_device": sanitize_text(rt.get("render_gl_device")),
         "mode": rt.get("mode") or session.get("runtime_mode"),
-        "display": rt.get("display"),
+        "display": sanitize_text(rt.get("display")),
     }
 
 
@@ -113,14 +133,14 @@ def base_envelope(cfg, command: str, operation_id: str, *, session: dict | None 
                   ok: bool = True) -> dict:
     return {
         "schema": SCHEMA,
-        "command": str(command)[:64],
+        "command": sanitize_text(command, 64) or "unknown",
         "ok": ok,
         "status": status,
         "timestamp_utc": utc_now(),
         "identity": identity_block(cfg, operation_id, session, requested_session),
         "source": source_block(session),
         "slot": None,
-        "runtime": runtime_block(session),
+        "runtime": runtime_block(cfg, session),
         "result": {},
         "evidence": {"screenshots": [], "logs": [], "state_snapshot": {}},
         "refusal": None,
@@ -219,7 +239,7 @@ def _shrink(env: dict) -> bool:
 def _hard_minimal(env: dict, limit: int) -> str:
     """Last-resort bounded envelope: identity/evidence refs preserved, bounded."""
     def _short(v, n=128):
-        s = str(v) if v is not None else None
+        s = sanitize_text(v) if v is not None else None
         return s[:n] if isinstance(s, str) else s
     ident = env.get("identity") if isinstance(env.get("identity"), dict) else {}
     src = env.get("source") if isinstance(env.get("source"), dict) else None
@@ -275,7 +295,7 @@ def _hard_minimal(env: dict, limit: int) -> str:
             "needs_reconciliation": bool(ref.get("needs_reconciliation")),
             "queue_allowed": bool(ref.get("queue_allowed")),
         }
-    payload = json.dumps(minimal, separators=(",", ":"), ensure_ascii=False)
+    payload = json.dumps(minimal, separators=(",", ":"), ensure_ascii=True)
     while len(payload.encode("utf-8")) > limit:
         # Shrink the few variable strings further; still valid JSON.
         ident = minimal["identity"]
@@ -304,22 +324,51 @@ def _hard_minimal(env: dict, limit: int) -> str:
             changed = True
         if not changed:
             break
-        payload = json.dumps(minimal, separators=(",", ":"), ensure_ascii=False)
+        payload = json.dumps(minimal, separators=(",", ":"), ensure_ascii=True)
     return payload
 
 
 def render_envelope(env: dict, limit: int = RESPONSE_BYTES_LIMIT) -> str:
     """Serialize one bounded JSON object <= limit in every path."""
-    payload = json.dumps(env, separators=(",", ":"), ensure_ascii=False)
+    payload = json.dumps(env, separators=(",", ":"), ensure_ascii=True)
     for _ in range(128):
         if len(payload.encode("utf-8")) <= limit:
             return payload
         if not _shrink(env):
             break
-        payload = json.dumps(env, separators=(",", ":"), ensure_ascii=False)
+        payload = json.dumps(env, separators=(",", ":"), ensure_ascii=True)
     if len(payload.encode("utf-8")) > limit:
         return _hard_minimal(env, limit)
     return payload
+
+
+def envelope_line_bytes(env: dict, limit: int = RESPONSE_BYTES_LIMIT) -> bytes:
+    """Serialize one JSON line whose bytes INCLUDING newline are <= limit."""
+    payload_limit = max(32, int(limit) - 1)
+    payload = render_envelope(env, limit=payload_limit)
+    line = payload.encode("ascii", errors="strict") + b"\n"
+    if len(line) > limit:
+        # Defensive last resort: hard-minimal already bounded, but never emit
+        # more than the contract limit.
+        minimal = env.get("refusal") or {}
+        line = (json.dumps({"schema": SCHEMA, "ok": False,
+                            "status": "failed", "command": "unknown",
+                            "limits": {"truncated": True},
+                            "refusal": {"code": sanitize_text(minimal.get("code"), 64)}},
+                           separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    return line
+
+
+def emit_envelope(env: dict, limit: int = RESPONSE_BYTES_LIMIT) -> bytes:
+    data = envelope_line_bytes(env, limit)
+    stream = getattr(sys.stdout, "buffer", None)
+    if stream is not None:
+        stream.write(data)
+        stream.flush()
+    else:
+        sys.stdout.write(data.decode("ascii"))
+        sys.stdout.flush()
+    return data
 
 
 def write_private_dir(path: Path) -> None:

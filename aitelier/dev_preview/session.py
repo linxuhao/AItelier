@@ -1,13 +1,16 @@
 """Preview session commands: start/check/reload/look/play/logs/stop/health."""
 from __future__ import annotations
 
+import copy
 import fcntl
+import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -16,19 +19,22 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import (PROBE_FILENAME, SCHEMA)
-from .config import Config, PreviewError
-from .envelope import (base_envelope, bounded_state, bounded_text, json_bytes,
-                       sha256_bytes, sha256_file, utc_iso, write_exclusive_file,
-                       write_private_dir, write_private_file)
+from .config import Config, PreviewError, load_config
+from .envelope import (base_envelope, bounded_state, bounded_text,
+                       emit_envelope, envelope_line_bytes, json_bytes,
+                       sanitize_text, sha256_bytes, sha256_file, utc_iso,
+                       write_exclusive_file, write_private_dir,
+                       write_private_file)
 from .runtime import (RequestCancelled, _unseal_and_remove, apply_stop_result,
                       cache_identity, compile_staged, has_residual_records,
                       install_probe, make_request, parse_png_size,
-                      prepare_candidate_cache, read_cache_identity,
-                      resolve_session_cache, run_web_export, runtime_alive,
-                      start_runtime, start_watcher, stop_runtime,
+                      parse_png_size_bytes, prepare_candidate_cache,
+                      read_cache_identity, resolve_session_cache,
+                      run_web_export, runtime_alive, start_runtime,
+                      start_watcher, stop_runtime, verify_process_record,
                       watcher_alive)
 from .slots import (FormalPark, HeartbeatThread, SlotLedger, boot_id,
-                    check_formal_demand)
+                    check_formal_demand, proc_identity)
 from .source import (Manifest, apply_sync, authorize_worktree, build_manifest,
                      check_manifest_change, load_manifest_entries,
                      restore_snapshot, save_manifest_entries, stage_manifest)
@@ -109,6 +115,14 @@ def load_session(cfg: Config, sid: str) -> tuple[dict, Path]:
         raise PreviewError("unknown_session", "unknown preview session",
                            blocked_by="not_authorized")
     sdir = _session_dir(cfg, sid)
+    try:
+        sst = os.lstat(sdir)
+        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+            raise PreviewError("unknown_session", "unknown preview session",
+                               blocked_by="not_authorized")
+    except OSError:
+        raise PreviewError("unknown_session", "unknown preview session",
+                           blocked_by="not_authorized")
     state_path = sdir / "state.json"
     try:
         st = os.lstat(state_path)
@@ -186,35 +200,141 @@ def _require_residual_clear(session: dict, action: str) -> None:
         raise _residual_error(session, action)
 
 
+def _expected_runtime_identity(rt: dict) -> dict | None:
+    if not isinstance(rt, dict):
+        return None
+    godot = next((p for p in (rt.get("processes") or [])
+                  if isinstance(p, dict) and p.get("role") == "godot"), None)
+    if godot is None:
+        return None
+    return {
+        "generation": None,
+        "pid": rt.get("pid"),
+        "display": rt.get("display"),
+        "godot": {k: godot.get(k) for k in
+                  ("role", "pid", "pgid", "boot_id", "process_start_ticks")},
+    }
+
+
+def _runtime_matches_identity(fresh_rt: dict, expected: dict) -> bool:
+    if not isinstance(fresh_rt, dict) or not isinstance(expected, dict):
+        return False
+    if fresh_rt.get("state") != "running":
+        return False
+    if fresh_rt.get("pid") != expected.get("pid"):
+        return False
+    godot = next((p for p in (fresh_rt.get("processes") or [])
+                  if isinstance(p, dict) and p.get("role") == "godot"), None)
+    if godot is None:
+        return False
+    return all(godot.get(k) == expected["godot"].get(k)
+               for k in ("role", "pid", "pgid", "boot_id", "process_start_ticks"))
+
+
+def _failed_runtime_from_exc(exc: BaseException, mode: str) -> dict:
+    extra = getattr(exc, "extra", {}) or {}
+    res_records = list(extra.get("residual_records") or [])
+    res_procs = list(extra.get("residual_processes") or [])
+    if res_records or res_procs:
+        if not res_records:
+            res_records = [{"role": "godot", "status": "unknown",
+                            "reason": "unconfirmed cleanup"}]
+        return {
+            "state": "failed", "mode": mode, "processes": res_records,
+            "residual_processes": res_procs,
+            "residual_records": res_records,
+            "residual_unconfirmed": True,
+            "failed_reason": "residual_processes",
+            "reason": getattr(exc, "code", "runtime_start_failed"),
+            "stopped_utc": utc_iso(None),
+        }
+    return {"state": "failed", "mode": mode, "processes": [],
+            "reason": getattr(exc, "code", "runtime_start_failed"),
+            "stopped_utc": utc_iso(None)}
+
+
 def _launch_runtime(cfg: Config, sdir: Path, session_id: str, generation: int,
                     mode: str) -> dict:
-    """Start runtime + resident formal-demand watcher (caller holds lock)."""
+    """Start runtime + registered resident watcher; verify all live identities."""
     runtime = start_runtime(cfg, sdir, session_id, generation, mode)
     try:
         watcher = start_watcher(cfg, sdir, session_id)
-    except PreviewError:
-        stop_runtime(cfg, runtime, "runtime_start_failed")
-        raise
+    except BaseException as exc:
+        stop_res = stop_runtime(cfg, runtime, "runtime_start_failed",
+                                session_dir=sdir, session_id=session_id,
+                                display=runtime.get("display"))
+        if isinstance(exc, PreviewError):
+            if not stop_res.get("stopped"):
+                exc.extra["residual_processes"] = stop_res.get("residual_processes") or []
+                exc.extra["residual_records"] = stop_res.get("residual_records") or []
+                exc.needs_reconciliation = True
+            raise
+        wrapped = PreviewError("runtime_start_failed",
+                               f"watcher start failed: {exc}",
+                               status="failed", blocked_by="runtime_absent")
+        if not stop_res.get("stopped"):
+            wrapped.extra["residual_processes"] = stop_res.get("residual_processes") or []
+            wrapped.extra["residual_records"] = stop_res.get("residual_records") or []
+            wrapped.needs_reconciliation = True
+        raise wrapped from exc
     procs = list(runtime.get("processes") or [])
     procs.append(watcher)
     runtime["processes"] = procs
+    godot_live = runtime_alive(runtime, cfg, sdir, session_id)
+    watch_live = watcher_alive(runtime, cfg, sdir, session_id)
+    xvfb_live = True
+    if mode == "windowed":
+        xvfb = next((p for p in procs if p.get("role") == "xvfb"), None)
+        xvfb_live = xvfb is not None and verify_process_record(
+            xvfb, cfg, sdir, session_id,
+            display=runtime.get("display"))["status"] == "live"
+    if not (godot_live and watch_live and xvfb_live):
+        stop_res = stop_runtime(cfg, runtime, "runtime_start_failed",
+                                session_dir=sdir, session_id=session_id,
+                                display=runtime.get("display"))
+        err = PreviewError("runtime_start_failed",
+                           "runtime/watcher readiness verification failed",
+                           status="failed", blocked_by="runtime_absent")
+        if not stop_res.get("stopped"):
+            err.extra["residual_processes"] = stop_res.get("residual_processes") or []
+            err.extra["residual_records"] = stop_res.get("residual_records") or []
+            err.needs_reconciliation = True
+        raise err
     return runtime
 
 
 def park_session(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
                  formal: dict, reason: str = "formal_demand_parked") -> dict:
-    """Stop own processes, release slots, keep workspace; preserve residuals."""
+    """Park a running session under formal demand; never resurrect stopped."""
     with session_lock(sdir):
         _fresh_state(sdir, session)
         rt = session.get("runtime") or {}
-        stop_res = stop_runtime(cfg, rt, "formal_demand_parked")
-        ledger.release_session_slots(session["session_id"], "formal_demand_parked")
-        ledger.clear_session_queue(session["session_id"])
+        state = rt.get("state")
+        sid = session["session_id"]
+        # A stopped/failed or already-parked-empty session must not be converted
+        # to parked or rewritten; formal demand is a refusal with no revival.
+        if state in ("stopped", "failed") or (
+                state == "parked" and not rt.get("processes") and
+                not has_residual_records(rt)):
+            ledger.release_session_slots(sid, "formal_demand_parked")
+            ledger.clear_session_queue(sid)
+            return {"stopped": not has_residual_records(rt),
+                    "residual_processes": rt.get("residual_processes") or [],
+                    "residual_records": rt.get("residual_records") or [],
+                    "residual_groups": rt.get("residual_groups") or [],
+                    "killed": False, "state_unchanged": True}
+        stop_res = stop_runtime(cfg, rt, "formal_demand_parked",
+                                session_dir=sdir, session_id=sid,
+                                display=rt.get("display"))
+        ledger.release_session_slots(sid, "formal_demand_parked")
+        ledger.clear_session_queue(sid)
         park_reason = formal.get("blocked_by") or "formal_demand"
         new_rt = apply_stop_result(rt, stop_res, park_reason, "parked")
         new_rt["mode"] = rt.get("mode") or session.get("runtime_mode") or "windowed"
         if not stop_res.get("stopped"):
             new_rt["parked_reason"] = park_reason
+            new_rt["parked_owner_kind"] = formal.get("owner_kind")
+            new_rt["parked_owner_id"] = formal.get("owner_id")
         session["runtime"] = new_rt
         save_state(sdir, session)
         return stop_res
@@ -227,7 +347,9 @@ def _stop_and_record(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
     with session_lock(sdir):
         _fresh_state(sdir, session)
         rt = session.get("runtime") or {}
-        stop_res = stop_runtime(cfg, rt, reason)
+        stop_res = stop_runtime(cfg, rt, reason, session_dir=sdir,
+                                session_id=session["session_id"],
+                                display=rt.get("display"))
         if release_slots:
             ledger.release_session_slots(session["session_id"], reason)
             ledger.clear_session_queue(session["session_id"])
@@ -247,6 +369,41 @@ def _ensure_formal_clear(ctx: CommandContext, session: dict, sdir: Path) -> dict
     return formal
 
 
+def _open_log_fd(sdir: Path, name: str) -> int | None:
+    """Open a session log without following symlinks/hardlinks in any component."""
+    def _real_dir(p: Path) -> bool:
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+    if not _real_dir(sdir):
+        return None
+    logs = sdir / "logs"
+    if not _real_dir(logs):
+        return None
+    path = logs / f"{name}.log"
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
+        return None
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fst = os.fstat(fd)
+    except OSError:
+        return None
+    if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1 or \
+            (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    return fd
+
+
 def _log_entries(sdir: Path, cfg: Config, streams: str = "all",
                  tail_bytes: int | None = None) -> list[dict]:
     tail_max = cfg.log_tail_bytes if tail_bytes is None else max(
@@ -258,23 +415,36 @@ def _log_entries(sdir: Path, cfg: Config, streams: str = "all",
         entry = {"stream": name, "path": str(path), "bytes": 0, "tail": "",
                  "truncated": False, "sha256": None,
                  "tail_sha256": sha256_bytes(b"")}
-        try:
-            st = os.lstat(path)
-            if stat.S_ISREG(st.st_mode):
-                total = st.st_size
-                entry["bytes"] = total
-                entry["sha256"] = sha256_file(path)
-                with path.open("rb") as fh:
+        fd = _open_log_fd(sdir, name)
+        if fd is not None:
+            try:
+                h = hashlib.sha256()
+                tail_buf = bytearray()
+                total = 0
+                while True:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    h.update(chunk)
                     if tail_max > 0:
-                        fh.seek(max(0, total - tail_max))
-                        data = fh.read(tail_max)
-                    else:
-                        data = b""
-                entry["tail_sha256"] = sha256_bytes(data)
-                entry["tail"] = data.decode("utf-8", errors="replace")
-                entry["truncated"] = total > len(data)
-        except OSError:
-            pass
+                        tail_buf.extend(chunk)
+                        if len(tail_buf) > tail_max:
+                            del tail_buf[:len(tail_buf) - tail_max]
+                tail_data = bytes(tail_buf[-tail_max:]) if tail_max and total else b""
+                entry["bytes"] = total
+                entry["sha256"] = h.hexdigest()
+                entry["tail_sha256"] = sha256_bytes(tail_data)
+                entry["tail"] = tail_data.decode("utf-8", errors="replace")
+                entry["truncated"] = total > len(tail_data)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         entries.append(entry)
     return entries
 
@@ -393,8 +563,7 @@ def cmd_start(ctx: CommandContext, args) -> dict:
         try:
             runtime = _launch_runtime(cfg, sdir, sid, 1, mode)
         except PreviewError as exc:
-            session["runtime"] = {"state": "failed", "mode": mode, "processes": [],
-                                  "reason": exc.code}
+            session["runtime"] = _failed_runtime_from_exc(exc, mode)
             save_state(sdir, session)
             ctx.session = session
             raise
@@ -444,8 +613,13 @@ def cmd_check(ctx: CommandContext, args) -> dict:
                 park_session(cfg, ctx.ledger, session, sdir, formal)
                 ctx.session = session
                 raise _formal_error(formal)
+            with session_lock(sdir):
+                _fresh_state(sdir, session)
+                ctx.session = session
+                lease_gen = int(session.get("generation") or 0)
             lease = _acquire_slot(ctx, session, sdir, "check_web",
-                                  getattr(args, "timeout", None))
+                                  getattr(args, "timeout", None),
+                                  generation=lease_gen)
             with session_lock(sdir):
                 _fresh_state(sdir, session)
                 ctx.session = session
@@ -456,14 +630,36 @@ def cmd_check(ctx: CommandContext, args) -> dict:
                     park_session(cfg, ctx.ledger, session, sdir, formal)
                     ctx.session = session
                     raise _formal_error(formal)
+                if int(session.get("generation") or 0) != lease.get("generation"):
+                    ctx.ledger.release(lease, "stale_generation/not rendered")
+                    lease = None
+                    raise PreviewError(
+                        "stale_generation",
+                        "session generation changed before Web export",
+                        blocked_by="stale_generation", status="refused",
+                        error="preview source is stale")
+                if not ctx.ledger.lease_owned(lease):
+                    lease = None
+                    raise PreviewError(
+                        "slot_lost", "preview slot lease is no longer owned",
+                        blocked_by="preview_render_slot", status="refused",
+                        error="preview slot lease lost")
                 hb = HeartbeatThread(ctx.ledger, lease).start()
                 released = False
                 try:
+                    lease_check = lambda: (not hb.lost.is_set() and
+                                           ctx.ledger.lease_owned(lease))
+                    if not lease_check():
+                        raise PreviewError(
+                            "slot_lost", "preview slot lease is no longer owned",
+                            blocked_by="preview_render_slot", status="refused",
+                            error="preview slot lease lost")
                     try:
                         web_res = run_web_export(
                             cfg, sdir, proj, stage / "home",
                             cancel=ctx.cancel,
-                            formal_check=lambda: check_formal_demand(cfg))
+                            formal_check=lambda: check_formal_demand(cfg),
+                            lease_check=lease_check)
                     except RequestCancelled:
                         hb.stop()
                         ctx.ledger.release(lease, "cancelled/not rendered")
@@ -489,6 +685,16 @@ def cmd_check(ctx: CommandContext, args) -> dict:
                         raise
                     else:
                         hb.stop()
+                        if not (not hb.lost.is_set() and
+                                ctx.ledger.lease_owned(lease)):
+                            _unseal_and_remove(sdir / "evidence" / "web")
+                            released = True
+                            raise PreviewError(
+                                "slot_lost",
+                                "preview slot lease lost before Web result commit",
+                                blocked_by="preview_render_slot",
+                                status="refused",
+                                error="preview slot lease lost")
                         ctx.ledger.release(lease, "completed")
                         released = True
                 finally:
@@ -534,27 +740,386 @@ def cmd_check(ctx: CommandContext, args) -> dict:
 
 
 # ── reload (transactional) ──────────────────────────────────────────────────
-def _perform_reload(ctx: CommandContext, session: dict, sdir: Path,
-                    manifest: Manifest, mode: str, *, bump_generation: bool,
-                    reuse_requested: bool) -> dict:
-    """Stage compile/import/cache first, then stop/apply/start/commit with rollback."""
-    cfg = ctx.cfg
-    old_gen = int(session.get("generation") or 0)
-    old_runtime = dict(session.get("runtime") or {})
-    _require_residual_clear(session, "reload restart")
-    target_gen = old_gen + 1 if bump_generation else old_gen
-    old_entries = load_manifest_entries(sdir)
-    stage = sdir / "tmp" / ("reload-" + uuid.uuid4().hex[:10])
-    write_private_dir(stage)
-    write_private_dir(stage / "tmp")
-    backups: list = []
-    old_stopped = False
-    applied = False
-    new_runtime = None
-    old_godot_moved = None
-    old_cache_moved = None
-    cache_swapped = False
+class _ReloadFormal(Exception):
+    def __init__(self, formal: dict):
+        super().__init__("formal demand")
+        self.formal = formal
+
+
+def _file_snapshot(path: Path):
     try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        return (path.read_bytes(), stat.S_IMODE(st.st_mode))
+    except OSError:
+        return None
+
+
+def _restore_file_snapshot(path: Path, snap, errors: list, label: str) -> None:
+    try:
+        if snap is None:
+            if os.path.lexists(path):
+                if os.path.islink(path) or not os.path.isdir(path):
+                    os.unlink(path)
+        else:
+            data, mode = snap
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            write_private_file(path, data, mode)
+    except OSError as exc:
+        errors.append(f"{label}: {exc}")
+
+
+def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
+                           manifest: Manifest, mode: str, *, old_gen: int,
+                           target_gen: int, bump_generation: bool,
+                           reuse_requested: bool, old_entries: list[dict],
+                           raw_root: Path, run_root: Path,
+                           cache_new_dir: Path, cache_report: dict,
+                           stage: Path) -> dict:
+    """Apply/stop/swap/start/commit inside the session lock with full rollback."""
+    cfg = ctx.cfg
+    sid = session["session_id"]
+    old_state = json.loads(json.dumps(session))
+    old_runtime = copy.deepcopy(session.get("runtime") or {})
+    manifest_path = sdir / "manifest.json"
+    old_manifest = _file_snapshot(manifest_path)
+    source_dir = sdir / "source"
+    probe_path = source_dir / PROBE_FILENAME
+    project_path = source_dir / "project.godot"
+    probe_snap = _file_snapshot(probe_path)
+    project_snap = _file_snapshot(project_path)
+    backups: list = []
+    applied = False
+    probe_installed = False
+    mutated = False
+    old_stop_attempted = False
+    old_stopped = False
+    old_stop_res = None
+    old_godot_moved = None
+    old_godot_path = stage / "rollback_godot"
+    new_godot_installed = False
+    old_cache_moved = None
+    old_cache_path = stage / "rollback_cache"
+    new_cache_installed = False
+    new_runtime = None
+    manifest_written_holder = {"v": False}
+
+    def rollback(reason_code: str, *, formal: dict | None = None) -> list[str]:
+        errors: list[str] = []
+        residual_records: list = []
+        residual_procs: list = []
+        if new_runtime is not None:
+            sr = stop_runtime(cfg, new_runtime, reason_code, session_dir=sdir,
+                              session_id=sid, display=new_runtime.get("display"))
+            if not sr.get("stopped"):
+                residual_records.extend(sr.get("residual_records") or [])
+                residual_procs.extend(sr.get("residual_processes") or [])
+        # Restore source/.godot only when we actually moved/replaced it.
+        source_godot = source_dir / ".godot"
+        try:
+            if new_godot_installed and os.path.lexists(source_godot):
+                _unseal_and_remove(source_godot)
+            if old_godot_moved is not None and os.path.lexists(old_godot_moved):
+                if os.path.lexists(source_godot):
+                    _unseal_and_remove(source_godot)
+                shutil.move(str(old_godot_moved), str(source_godot))
+        except Exception as exc:
+            errors.append(f"godot rollback: {exc}")
+        # Restore cache only when we moved/replaced it.
+        cache_dir = sdir / "cache"
+        try:
+            if new_cache_installed and os.path.lexists(cache_dir):
+                _unseal_and_remove(cache_dir)
+            if old_cache_moved is not None and os.path.lexists(old_cache_moved):
+                if os.path.lexists(cache_dir):
+                    _unseal_and_remove(cache_dir)
+                shutil.move(str(old_cache_moved), str(cache_dir))
+        except Exception as exc:
+            errors.append(f"cache rollback: {exc}")
+        if applied:
+            if backups:
+                errors.extend(restore_snapshot(backups))
+            _restore_file_snapshot(probe_path, probe_snap, errors, "probe rollback")
+            _restore_file_snapshot(project_path, project_snap, errors,
+                                   "project.godot rollback")
+        elif probe_installed:
+            _restore_file_snapshot(probe_path, probe_snap, errors, "probe rollback")
+            _restore_file_snapshot(project_path, project_snap, errors,
+                                   "project.godot rollback")
+        if mutated:
+            _restore_file_snapshot(manifest_path, old_manifest, errors,
+                                   "manifest rollback")
+        if not mutated:
+            return errors
+        # Restore the complete old session record, then set truthful runtime.
+        session.clear()
+        session.update(json.loads(json.dumps(old_state)))
+        old_rt_state = (old_state.get("runtime") or {}).get("state")
+        if residual_records or residual_procs:
+            merged = apply_stop_result(
+                {"state": "failed", "processes": []},
+                {"stopped": False,
+                 "residual_processes": residual_procs,
+                 "residual_records": residual_records},
+                reason_code, "failed")
+            merged["mode"] = old_runtime.get("mode") or session.get("runtime_mode") or mode
+            session["runtime"] = merged
+        elif old_stop_attempted and not old_stopped:
+            merged = apply_stop_result(old_runtime, old_stop_res or {},
+                                       reason_code, "failed")
+            merged["mode"] = old_runtime.get("mode") or session.get("runtime_mode") or mode
+            session["runtime"] = merged
+        elif formal is not None:
+            park_reason = formal.get("blocked_by") or "formal_demand"
+            if old_rt_state in ("running", "parked"):
+                if old_rt_state == "running" and not old_stopped:
+                    sr = stop_runtime(cfg, old_runtime, "formal_demand_parked",
+                                      session_dir=sdir, session_id=sid,
+                                      display=old_runtime.get("display"))
+                    nrt = apply_stop_result(old_runtime, sr, park_reason, "parked")
+                    if not sr.get("stopped"):
+                        nrt["parked_reason"] = park_reason
+                else:
+                    nrt = dict(old_state.get("runtime") or {})
+                    nrt.update({"state": "parked", "pid": None, "pgid": None,
+                                "processes": [], "residual_processes": [],
+                                "residual_records": [], "residual_unconfirmed": False,
+                                "last_stop_ok": True, "parked_reason": park_reason,
+                                "parked_utc": utc_iso(None),
+                                "parked_owner_kind": formal.get("owner_kind"),
+                                "parked_owner_id": formal.get("owner_id")})
+                nrt["mode"] = old_runtime.get("mode") or session.get("runtime_mode") or mode
+                session["runtime"] = nrt
+            else:
+                # stopped/failed stays stopped/failed; never resurrect.
+                session["runtime"] = old_state.get("runtime") or {}
+        elif old_stopped:
+            if old_rt_state in ("stopped", "failed") and \
+                    not (old_state.get("runtime") or {}).get("processes"):
+                session["runtime"] = old_state.get("runtime") or {}
+            else:
+                session["runtime"] = {
+                    "state": "failed",
+                    "mode": old_runtime.get("mode") or session.get("runtime_mode") or mode,
+                    "processes": [], "reason": reason_code,
+                    "stopped_utc": utc_iso(None),
+                }
+        else:
+            session["runtime"] = old_state.get("runtime") or {}
+        if errors:
+            rt = dict(session.get("runtime") or {})
+            rt.update({"state": "failed", "rollback_failed": True,
+                       "rollback_errors": errors[:8],
+                       "residual_unconfirmed": True,
+                       "failed_reason": "reload_rollback_failed"})
+            session["runtime"] = rt
+        if (mutated or formal is not None or errors) and not (
+                not old_stop_attempted and new_runtime is None and
+                manifest_written_holder["v"] is False and formal is None and
+                not residual_records and not residual_procs and not errors):
+            try:
+                save_state(sdir, session)
+            except OSError as exc:
+                errors.append(f"state rollback: {exc}")
+        ctx.session = session
+        return errors
+
+    try:
+        diff = apply_sync(source_dir, old_entries, manifest.entries, raw_root,
+                          backups_out=backups)
+        applied = True
+        mutated = True
+        install_probe(source_dir)
+        probe_installed = True
+        # Formal yield check before touching the old runtime.
+        formal = check_formal_demand(cfg)
+        if formal.get("formal_demand"):
+            raise _ReloadFormal(formal)
+        stop_res = stop_runtime(cfg, old_runtime, "reload",
+                                session_dir=sdir, session_id=sid,
+                                display=old_runtime.get("display"))
+        old_stop_attempted = True
+        old_stop_res = stop_res
+        if not stop_res.get("stopped"):
+            raise PreviewError(
+                "residual_processes",
+                "old runtime could not be confirmed exited before reload",
+                status="failed", blocked_by="owner_lost_requires_reconciliation",
+                needs_reconciliation=True,
+                extra={"generation": old_gen,
+                       "previous_generation_preserved": True,
+                       "residual_processes": stop_res.get("residual_processes")})
+        old_stopped = True
+        source_godot = source_dir / ".godot"
+        if os.path.lexists(source_godot):
+            shutil.move(str(source_godot), str(old_godot_path))
+            old_godot_moved = old_godot_path
+        candidate_godot = run_root / ".godot"
+        if candidate_godot.is_dir() and not candidate_godot.is_symlink():
+            shutil.move(str(candidate_godot), str(source_godot))
+        else:
+            write_private_dir(source_godot)
+        new_godot_installed = True
+        cache_dir = sdir / "cache"
+        if os.path.lexists(cache_dir):
+            shutil.move(str(cache_dir), str(old_cache_path))
+            old_cache_moved = old_cache_path
+        shutil.move(str(cache_new_dir), str(cache_dir))
+        new_cache_installed = True
+        formal = check_formal_demand(cfg)
+        if formal.get("formal_demand"):
+            raise _ReloadFormal(formal)
+        new_runtime = _launch_runtime(cfg, sdir, sid, target_gen, mode)
+        formal = check_formal_demand(cfg)
+        if formal.get("formal_demand"):
+            raise _ReloadFormal(formal)
+        save_manifest_entries(sdir, manifest.entries)
+        manifest_written_holder["v"] = True
+        session["generation"] = target_gen
+        session["source"] = manifest.source_identity()
+        session["cache"] = cache_report
+        session["runtime"] = new_runtime
+        save_state(sdir, session)
+        ctx.session = session
+        return {
+            "changed": bool(bump_generation), "restarted": True,
+            "updated": diff["updated"][:64],
+            "deleted": diff["deleted"][:64],
+            "updated_count": len(diff["updated"]),
+            "deleted_count": len(diff["deleted"]),
+            "cache": cache_report,
+            "previous_generation": old_gen,
+        }
+    except _ReloadFormal as formal_exc:
+        errors = rollback("formal_demand", formal=formal_exc.formal)
+        if errors:
+            err = PreviewError(
+                "reload_rollback_failed",
+                "reload formal rollback had errors; rollback material preserved",
+                status="failed", blocked_by="owner_lost_requires_reconciliation",
+                needs_reconciliation=True,
+                extra={"generation": old_gen,
+                       "previous_generation_preserved": False,
+                       "rollback_errors": errors[:8],
+                       "rollback_material_preserved": True})
+            setattr(err, "_keep_stage", True)
+            raise err from formal_exc
+        err = _formal_error(formal_exc.formal)
+        err.extra.setdefault("generation", old_gen)
+        err.extra.setdefault("previous_generation_preserved", True)
+        raise err from formal_exc
+    except BaseException as exc:
+        reason_code = getattr(exc, "code", "reload_failed")
+        errors = rollback(reason_code)
+        if errors:
+            if isinstance(exc, PreviewError):
+                exc.extra["rollback_errors"] = errors[:8]
+                exc.extra["rollback_material_preserved"] = True
+                exc.needs_reconciliation = True
+                setattr(exc, "_keep_stage", True)
+                raise
+            wrapped = PreviewError(
+                "reload_rollback_failed",
+                "reload rollback had errors; rollback material preserved",
+                status="failed", blocked_by="owner_lost_requires_reconciliation",
+                needs_reconciliation=True,
+                extra={"generation": old_gen,
+                       "previous_generation_preserved": False,
+                       "rollback_errors": errors[:8],
+                       "rollback_material_preserved": True})
+            setattr(wrapped, "_keep_stage", True)
+            raise wrapped from exc
+        if isinstance(exc, PreviewError):
+            exc.extra.setdefault("generation", old_gen)
+            exc.extra.setdefault("previous_generation_preserved", True)
+            raise
+        raise
+
+
+def cmd_reload(ctx: CommandContext, args) -> dict:
+    cfg = ctx.cfg
+    session, sdir = load_session(cfg, args.session_id)
+    ctx.requested_session = args.session_id
+    ctx.session = session
+    reuse = bool(getattr(args, "reuse_cache", False))
+    with session_lock(sdir):
+        _fresh_state(sdir, session)
+        ctx.session = session
+        _ensure_formal_clear(ctx, session, sdir)
+        _fresh_state(sdir, session)
+        ctx.session = session
+        _require_residual_clear(session, "reload restart")
+        worktree = authorize_worktree(session["worktree"], cfg)
+        if str(worktree) != session["worktree"]:
+            raise PreviewError("source_boundary", "session source worktree path changed",
+                               blocked_by="source_boundary")
+        manifest = build_manifest(worktree, session["untracked_policy"], cfg)
+        mode = (session.get("runtime") or {}).get("mode") or \
+            session.get("runtime_mode") or "windowed"
+        target_cache = cache_identity(cfg, manifest.project_config_sha256)
+        existing_key = (session.get("cache") or {}).get("cache_key") or \
+            (read_cache_identity(sdir) or {}).get("cache_key")
+        if reuse and existing_key is not None and \
+                existing_key != target_cache["cache_key"]:
+            raise PreviewError(
+                "cache_identity_mismatch",
+                "explicit cache reuse refused: cache identity mismatch",
+                blocked_by="cache_identity_mismatch", status="refused",
+                error="cache identity mismatch",
+                extra={"identity_mismatch": True,
+                       "code": "cache_identity_mismatch",
+                       "cache_key": target_cache["cache_key"],
+                       "previous_cache_key": existing_key,
+                       "engine_version": target_cache["engine_version"],
+                       "engine_digest": target_cache["engine_digest"],
+                       "project_config_sha256": target_cache["project_config_sha256"],
+                       "cache_format": target_cache["cache_format"]})
+        changed = check_manifest_change(session, manifest)
+        rt = session.get("runtime") or {}
+        cache_changed = existing_key != target_cache["cache_key"]
+        needs_restart = (rt.get("state") == "parked" or
+                         not runtime_alive(rt, cfg, sdir, session["session_id"]) or
+                         cache_changed)
+        if not changed and not needs_restart:
+            cache_report = dict(session.get("cache") or {})
+            cache_report.update({
+                "reused": True, "fresh_import": False, "import_ran": False,
+                "requested_reuse": reuse,
+                "identity_mismatch": False, "code": None,
+                "engine_version": target_cache["engine_version"],
+                "engine_digest": target_cache["engine_digest"],
+                "project_config_sha256": target_cache["project_config_sha256"],
+                "cache_format": target_cache["cache_format"],
+            })
+            session["cache"] = cache_report
+            save_state(sdir, session)
+            ctx.session = session
+            env = base_envelope(cfg, "reload", ctx.operation_id, session=session)
+            env["result"] = {"changed": False, "restarted": False,
+                             "generation": int(session.get("generation") or 0),
+                             "cache": cache_report}
+            return env
+        old_gen = int(session.get("generation") or 0)
+        old_source_sha = (session.get("source") or {}).get("sync_manifest_sha256")
+        old_entries = load_manifest_entries(sdir)
+        stage = sdir / "tmp" / ("reload-" + uuid.uuid4().hex[:10])
+        write_private_dir(stage)
+        write_private_dir(stage / "tmp")
+
+    keep_stage = False
+    try:
+        formal = check_formal_demand(cfg)
+        if formal.get("formal_demand"):
+            with session_lock(sdir):
+                _fresh_state(sdir, session)
+                ctx.session = session
+                park_session(cfg, ctx.ledger, session, sdir, formal)
+                ctx.session = session
+            err = _formal_error(formal)
+            err.extra.setdefault("generation", old_gen)
+            err.extra.setdefault("previous_generation_preserved", True)
+            raise err
         raw_stage = stage / "raw"
         write_private_dir(raw_stage)
         raw_root = stage_manifest(manifest, raw_stage)
@@ -578,164 +1143,61 @@ def _perform_reload(ctx: CommandContext, session: dict, sdir: Path,
         try:
             cache_report = prepare_candidate_cache(
                 cfg, sdir, manifest, run_root, stage, stage / "cache_new",
-                reuse_requested=reuse_requested)
+                reuse_requested=reuse)
         except PreviewError as exc:
             exc.extra.setdefault("generation", old_gen)
             exc.extra.setdefault("previous_generation_preserved", True)
             raise
-        # Stage succeeded; only now stop the old own runtime.
-        stop_res = stop_runtime(cfg, old_runtime, "reload")
-        old_stopped = True
-        if not stop_res.get("stopped"):
-            new_rt = apply_stop_result(old_runtime, stop_res, "reload", "stopped")
-            new_rt["mode"] = old_runtime.get("mode") or mode
-            session["runtime"] = new_rt
-            save_state(sdir, session)
+        # Watcher could park the old runtime during the slow staging above
+        # because we released the session lock; check formal demand again.
+        formal = check_formal_demand(cfg)
+        if formal.get("formal_demand"):
+            with session_lock(sdir):
+                _fresh_state(sdir, session)
+                ctx.session = session
+                park_session(cfg, ctx.ledger, session, sdir, formal)
+                ctx.session = session
+            err = _formal_error(formal)
+            err.extra.setdefault("generation", old_gen)
+            err.extra.setdefault("previous_generation_preserved", True)
+            raise err
+        with session_lock(sdir):
+            _fresh_state(sdir, session)
             ctx.session = session
-            raise PreviewError(
-                "residual_processes",
-                "old runtime could not be confirmed exited before reload",
-                status="failed", blocked_by="owner_lost_requires_reconciliation",
-                needs_reconciliation=True,
-                extra={"generation": old_gen,
-                       "previous_generation_preserved": True,
-                       "residual_processes": stop_res.get("residual_processes")})
-        diff = apply_sync(sdir / "source", old_entries, manifest.entries,
-                          raw_root, backups_out=backups)
-        applied = True
-        install_probe(sdir / "source")
-        source_godot = sdir / "source" / ".godot"
-        rollback_godot = stage / "rollback_godot"
-        if source_godot.exists():
-            shutil.move(str(source_godot), str(rollback_godot))
-            old_godot_moved = rollback_godot
-        candidate_godot = run_root / ".godot"
-        if candidate_godot.is_dir():
-            shutil.move(str(candidate_godot), str(source_godot))
-        else:
-            write_private_dir(source_godot)
-        cache_dir = sdir / "cache"
-        rollback_cache = stage / "rollback_cache"
-        if cache_dir.exists():
-            shutil.move(str(cache_dir), str(rollback_cache))
-            old_cache_moved = rollback_cache
-        shutil.move(str(stage / "cache_new"), str(cache_dir))
-        cache_swapped = True
-        new_runtime = _launch_runtime(cfg, sdir, session["session_id"],
-                                      target_gen, mode)
-        save_manifest_entries(sdir, manifest.entries)
-        session["generation"] = target_gen
-        session["source"] = manifest.source_identity()
-        session["cache"] = cache_report
-        session["runtime"] = new_runtime
-        save_state(sdir, session)
-        ctx.session = session
-        result = {
-            "changed": bool(bump_generation), "restarted": True,
-            "updated": diff["updated"][:64],
-            "deleted": diff["deleted"][:64],
-            "updated_count": len(diff["updated"]),
-            "deleted_count": len(diff["deleted"]),
-            "cache": cache_report,
-            "previous_generation": old_gen,
-        }
-        return result
-    except BaseException as exc:
-        # Roll back every mutation; keep old generation/manifest/cache truthfully.
-        if new_runtime is not None:
-            stop_runtime(cfg, new_runtime, "reload_rollback")
-        if applied:
-            try:
-                src_godot = sdir / "source" / ".godot"
-                if src_godot.exists() or src_godot.is_symlink():
-                    _unseal_and_remove(src_godot)
-                if old_godot_moved is not None and old_godot_moved.exists():
-                    shutil.move(str(old_godot_moved), str(src_godot))
-            except OSError:
-                pass
-        if cache_swapped:
-            try:
-                cache_dir = sdir / "cache"
-                if cache_dir.exists():
-                    _unseal_and_remove(cache_dir)
-                if old_cache_moved is not None and old_cache_moved.exists():
-                    shutil.move(str(old_cache_moved), str(cache_dir))
-            except OSError:
-                pass
-        if applied and backups:
-            restore_snapshot(backups)
-        if old_stopped:
-            if not has_residual_records(session.get("runtime")):
-                session["runtime"] = {
-                    "state": "failed" if new_runtime is not None or applied else "stopped",
-                    "mode": mode, "processes": [],
-                    "reason": getattr(exc, "code", "reload_failed"),
-                    "stopped_utc": utc_iso(None),
-                }
-            save_state(sdir, session)
-            ctx.session = session
-        if isinstance(exc, PreviewError):
-            exc.extra.setdefault("generation", old_gen)
-            exc.extra.setdefault("previous_generation_preserved", True)
-            raise
-        raise
-    finally:
-        _unseal_and_remove(stage)
-
-
-def cmd_reload(ctx: CommandContext, args) -> dict:
-    cfg = ctx.cfg
-    session, sdir = load_session(cfg, args.session_id)
-    ctx.requested_session = args.session_id
-    ctx.session = session
-    with session_lock(sdir):
-        _fresh_state(sdir, session)
-        ctx.session = session
-        _ensure_formal_clear(ctx, session, sdir)
-        _fresh_state(sdir, session)
-        worktree = authorize_worktree(session["worktree"], cfg)
-        if str(worktree) != session["worktree"]:
-            raise PreviewError("source_boundary", "session source worktree path changed",
-                               blocked_by="source_boundary")
-        manifest = build_manifest(worktree, session["untracked_policy"], cfg)
-        mode = (session.get("runtime") or {}).get("mode") or \
-            session.get("runtime_mode") or "windowed"
-        changed = check_manifest_change(session, manifest)
-        rt = session.get("runtime") or {}
-        target_cache = cache_identity(cfg, manifest.project_config_sha256)
-        existing_key = (session.get("cache") or {}).get("cache_key") or \
-            (read_cache_identity(sdir) or {}).get("cache_key")
-        cache_changed = existing_key != target_cache["cache_key"]
-        needs_restart = (rt.get("state") == "parked" or not runtime_alive(rt) or
-                         cache_changed)
-        if not changed and not needs_restart:
-            cache_report = dict(session.get("cache") or {})
-            cache_report.update({
-                "reused": True, "fresh_import": False, "import_ran": False,
-                "requested_reuse": bool(getattr(args, "reuse_cache", False)),
-                "identity_mismatch": False, "code": None,
-                "engine_version": target_cache["engine_version"],
-                "engine_digest": target_cache["engine_digest"],
-                "project_config_sha256": target_cache["project_config_sha256"],
-                "cache_format": target_cache["cache_format"],
-            })
-            session["cache"] = cache_report
-            save_state(sdir, session)
-            ctx.session = session
-            env = base_envelope(cfg, "reload", ctx.operation_id, session=session)
-            env["result"] = {"changed": False, "restarted": False,
-                             "generation": int(session.get("generation") or 0),
-                             "cache": cache_report}
-            return env
-        result = _perform_reload(
-            ctx, session, sdir, manifest, mode,
-            bump_generation=changed,
-            reuse_requested=bool(getattr(args, "reuse_cache", False)))
+            if int(session.get("generation") or 0) != old_gen or \
+                    (session.get("source") or {}).get("sync_manifest_sha256") != old_source_sha:
+                raise PreviewError(
+                    "stale_generation",
+                    "session changed during reload staging",
+                    blocked_by="stale_generation", status="refused",
+                    error="preview session changed during staging",
+                    extra={"generation": old_gen,
+                           "previous_generation_preserved": True})
+            formal = check_formal_demand(cfg)
+            if formal.get("formal_demand"):
+                park_session(cfg, ctx.ledger, session, sdir, formal)
+                ctx.session = session
+                err = _formal_error(formal)
+                err.extra.setdefault("generation", old_gen)
+                err.extra.setdefault("previous_generation_preserved", True)
+                raise err
+            _require_residual_clear(session, "reload restart")
+            result = _perform_reload_commit(
+                ctx, session, sdir, manifest, mode, old_gen=old_gen,
+                target_gen=old_gen + 1 if changed else old_gen,
+                bump_generation=changed, reuse_requested=reuse,
+                old_entries=old_entries, raw_root=raw_root, run_root=run_root,
+                cache_new_dir=stage / "cache_new", cache_report=cache_report,
+                stage=stage)
         env = base_envelope(cfg, "reload", ctx.operation_id, session=session)
         env["result"] = result
-        if (result.get("cache") or {}).get("identity_mismatch"):
-            env["warnings"] = ["cache_identity_mismatch"]
         return env
+    except BaseException as exc:
+        keep_stage = bool(getattr(exc, "_keep_stage", False))
+        raise
+    finally:
+        if not keep_stage:
+            _unseal_and_remove(stage)
 
 
 # ── slot/observation helpers ────────────────────────────────────────────────
@@ -752,7 +1214,7 @@ def _public_slot(lease: dict | None) -> dict | None:
 
 
 def _acquire_slot(ctx: CommandContext, session: dict, sdir: Path, action: str,
-                  timeout) -> dict:
+                  timeout, *, generation: int | None = None) -> dict:
     cfg = ctx.cfg
     formal = check_formal_demand(cfg)
     if formal.get("formal_demand"):
@@ -761,7 +1223,8 @@ def _acquire_slot(ctx: CommandContext, session: dict, sdir: Path, action: str,
         raise _formal_error(formal)
     try:
         lease = ctx.ledger.acquire(
-            session_id=session["session_id"], generation=int(session["generation"]),
+            session_id=session["session_id"],
+            generation=int(session["generation"] if generation is None else generation),
             action=action, timeout=timeout,
             cancel_check=ctx.cancel.is_set if ctx.cancel else (lambda: False),
             formal_check=lambda: check_formal_demand(cfg),
@@ -777,12 +1240,13 @@ def _acquire_slot(ctx: CommandContext, session: dict, sdir: Path, action: str,
 def _ensure_runtime_for_observation(ctx: CommandContext, session: dict,
                                     sdir: Path, manifest: Manifest) -> dict:
     cfg = ctx.cfg
+    sid = session["session_id"]
     with session_lock(sdir):
         _fresh_state(sdir, session)
         ctx.session = session
         rt = session.get("runtime") or {}
-        if runtime_alive(rt):
-            return dict(rt)
+        if runtime_alive(rt, cfg, sdir, sid):
+            return copy.deepcopy(rt)
         _require_residual_clear(session, "restoring the preview runtime")
         if rt.get("state") == "parked":
             # Re-check exact cache identity before restoring a parked runtime.
@@ -800,28 +1264,30 @@ def _ensure_runtime_for_observation(ctx: CommandContext, session: dict,
                 raise _formal_error(formal)
             mode = rt.get("mode") or session.get("runtime_mode") or "windowed"
             try:
-                restored = _launch_runtime(cfg, sdir, session["session_id"],
+                restored = _launch_runtime(cfg, sdir, sid,
                                            int(session["generation"]), mode)
-            except PreviewError:
-                session["runtime"] = {"state": "failed", "mode": mode,
-                                      "processes": [],
-                                      "reason": "runtime_start_failed"}
+            except PreviewError as exc:
+                session["runtime"] = _failed_runtime_from_exc(exc, mode)
                 save_state(sdir, session)
                 ctx.session = session
                 raise
             session["runtime"] = restored
             save_state(sdir, session)
             ctx.session = session
-            return dict(restored)
+            return copy.deepcopy(restored)
         if rt.get("state") == "running":
-            stop_res = stop_runtime(cfg, rt, "runtime_absent")
+            stop_res = stop_runtime(cfg, rt, "runtime_absent",
+                                    session_dir=sdir, session_id=sid,
+                                    display=rt.get("display"))
             new_rt = apply_stop_result(rt, stop_res, "runtime_absent", "stopped")
             new_rt["mode"] = rt.get("mode") or session.get("runtime_mode") or "windowed"
             session["runtime"] = new_rt
             save_state(sdir, session)
             ctx.session = session
             raise PreviewError("runtime_absent", "session runtime process is not running",
-                               status="failed", blocked_by="runtime_absent")
+                               status="failed", blocked_by="runtime_absent",
+                               extra={"residual_processes":
+                                      stop_res.get("residual_processes") or []})
         raise PreviewError("runtime_absent", "session runtime is not running",
                            status="failed", blocked_by="runtime_absent",
                            extra={"runtime_state": rt.get("state")})
@@ -836,11 +1302,14 @@ def _collect_captures(session: dict, sdir: Path, expected_paths: list[Path],
                       generation: int, reply: dict, operation_id: str) -> list[dict]:
     replies = reply.get("captures")
     if not isinstance(replies, list):
-        replies = []
+        raise PreviewError("capture_failed", "runtime captures is not a list",
+                           status="failed", blocked_by="runtime_absent")
     by_path = {}
     for cap in replies:
-        if isinstance(cap, dict) and cap.get("path"):
-            by_path[str(cap["path"])] = cap
+        if not isinstance(cap, dict) or not isinstance(cap.get("path"), str):
+            raise PreviewError("capture_failed", "runtime capture entry is malformed",
+                               status="failed", blocked_by="runtime_absent")
+        by_path[cap["path"]] = cap
     shots: list[dict] = []
     tmp_root = os.path.realpath(sdir / "tmp")
     evidence = sdir / "evidence"
@@ -851,25 +1320,35 @@ def _collect_captures(session: dict, sdir: Path, expected_paths: list[Path],
         if cap is None:
             raise PreviewError("capture_failed", "runtime produced no capture for expected path",
                                status="failed", blocked_by="runtime_absent")
-        if cap.get("error"):
-            raise PreviewError("capture_failed", f"runtime capture failed: {cap['error']}",
+        if "error" in cap and cap.get("error"):
+            raise PreviewError("capture_failed", "runtime capture failed",
                                status="failed", blocked_by="runtime_absent")
         try:
             st = os.lstat(tmp_path)
         except OSError:
             raise PreviewError("capture_failed", "runtime produced no fresh screenshot",
                                status="failed", blocked_by="runtime_absent")
-        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or \
+                st.st_nlink != 1 or st.st_size > 64 * 1024 * 1024:
             raise PreviewError("capture_failed", "capture path is not a regular file",
                                status="failed", blocked_by="runtime_absent")
         if os.path.commonpath([tmp_root, os.path.realpath(tmp_path)]) != tmp_root:
             raise PreviewError("capture_failed", "capture escaped session tmp",
                                status="failed", blocked_by="runtime_absent")
-        data = tmp_path.read_bytes()
+        try:
+            fd = os.open(str(tmp_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                with os.fdopen(fd, "rb") as fh:
+                    data = fh.read()
+            except BaseException:
+                raise
+        except OSError:
+            raise PreviewError("capture_failed", "capture unreadable",
+                               status="failed", blocked_by="runtime_absent")
         if not data:
             raise PreviewError("capture_failed", "empty screenshot capture",
                                status="failed", blocked_by="runtime_absent")
-        dims = parse_png_size(tmp_path)
+        dims = parse_png_size_bytes(data)
         if dims is None:
             raise PreviewError("capture_failed", "capture is not a valid PNG",
                                status="failed", blocked_by="runtime_absent")
@@ -902,12 +1381,65 @@ def _collect_captures(session: dict, sdir: Path, expected_paths: list[Path],
     return shots
 
 
+def _runtime_effective_status(session: dict, expected: dict, cfg, sdir: Path,
+                              sid: str) -> tuple[str, dict]:
+    """Classify current runtime vs the admitted observation identity."""
+    fresh_rt = session.get("runtime") or {}
+    if fresh_rt.get("state") == "parked" and \
+            fresh_rt.get("parked_reason") in ("formal_render_owner",
+                                              "deployment_fence"):
+        return "parked_formal", fresh_rt
+    if int(session.get("generation") or 0) != expected.get("generation"):
+        return "stale", fresh_rt
+    if not _runtime_matches_identity(fresh_rt, expected):
+        return "mismatch", fresh_rt
+    if not runtime_alive(fresh_rt, cfg, sdir, sid):
+        return "dead", fresh_rt
+    return "ok", fresh_rt
+
+
+def _stop_observation_runtime(ctx: CommandContext, session: dict, sdir: Path,
+                              expected: dict, reason: str):
+    """Stop only the admitted runtime identity; never a replacement."""
+    cfg = ctx.cfg
+    sid = session["session_id"]
+    with session_lock(sdir):
+        _fresh_state(sdir, session)
+        ctx.session = session
+        fresh_rt = session.get("runtime") or {}
+        if not _runtime_matches_identity(fresh_rt, expected):
+            return False, None, fresh_rt
+        stop_res = stop_runtime(cfg, fresh_rt, reason, session_dir=sdir,
+                                session_id=sid, display=fresh_rt.get("display"))
+        new_rt = apply_stop_result(fresh_rt, stop_res, reason, "stopped")
+        new_rt["mode"] = fresh_rt.get("mode") or session.get("runtime_mode") or "windowed"
+        session["runtime"] = new_rt
+        save_state(sdir, session)
+        ctx.session = session
+        return True, stop_res, new_rt
+
+
 def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str,
                      timeout, runtime_actions: list[dict],
                      expected_paths: list[Path]) -> tuple[dict, dict, list[dict]]:
-    """Acquire a preview slot, run one runtime action batch, release cleanly."""
+    """Admit, execute and commit one observation tied to runtime identity+generation."""
     cfg = ctx.cfg
-    lease = _acquire_slot(ctx, session, sdir, action, timeout)
+    sid = session["session_id"]
+    with session_lock(sdir):
+        _fresh_state(sdir, session)
+        ctx.session = session
+        rt = session.get("runtime") or {}
+        if not runtime_alive(rt, cfg, sdir, sid):
+            raise PreviewError("runtime_absent", "session runtime is not running",
+                               status="failed", blocked_by="runtime_absent")
+        expected_gen = int(session.get("generation") or 0)
+        expected = _expected_runtime_identity(rt)
+        if expected is None:
+            raise PreviewError("runtime_absent", "session runtime identity is missing",
+                               status="failed", blocked_by="runtime_absent")
+        expected["generation"] = expected_gen
+    lease = _acquire_slot(ctx, session, sdir, action, timeout,
+                          generation=expected_gen)
     hb = None
     released = False
 
@@ -923,22 +1455,43 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
         with session_lock(sdir):
             _fresh_state(sdir, session)
             ctx.session = session
-            rt = session.get("runtime") or {}
-            if not runtime_alive(rt):
+            status, fresh_rt = _runtime_effective_status(session, expected,
+                                                         cfg, sdir, sid)
+            if status == "parked_formal":
+                raise _parked_formal_error(fresh_rt)
+            if status == "stale":
+                raise PreviewError(
+                    "stale_generation",
+                    "session generation changed while waiting for a preview slot",
+                    blocked_by="stale_generation", status="refused",
+                    error="preview source is stale")
+            if status == "mismatch":
+                raise PreviewError(
+                    "runtime_mismatch",
+                    "session runtime changed while waiting for a preview slot",
+                    status="failed", blocked_by="runtime_absent")
+            if status == "dead":
                 raise PreviewError("runtime_absent", "session runtime is not running",
                                    status="failed", blocked_by="runtime_absent")
-            runtime_for_request = dict(rt)
+            if not ctx.ledger.lease_owned(lease):
+                raise PreviewError(
+                    "slot_lost", "preview slot lease is no longer owned",
+                    blocked_by="preview_render_slot", status="refused",
+                    error="preview slot lease lost")
+            runtime_for_request = copy.deepcopy(fresh_rt)
         hb = HeartbeatThread(ctx.ledger, lease).start()
-        expected_pid = runtime_for_request.get("pid")
-        gen = int(session.get("generation") or 0)
+        if hb.lost.is_set() or not ctx.ledger.lease_owned(lease):
+            raise PreviewError("slot_lost", "preview slot lease is no longer owned",
+                               blocked_by="preview_render_slot", status="refused",
+                               error="preview slot lease lost")
         try:
             reply, req_id = make_request(
-                cfg, sdir, runtime_for_request, gen, runtime_actions,
-                ctx.cancel, lambda: check_formal_demand(cfg))
+                cfg, sdir, sid, runtime_for_request, expected_gen,
+                runtime_actions, ctx.cancel, lambda: check_formal_demand(cfg))
         except RequestCancelled:
             hb.stop()
-            _stop_and_record(cfg, ctx.ledger, session, sdir, "cancelled", "stopped")
-            ctx.session = session
+            stopped, stop_res, _ = _stop_observation_runtime(
+                ctx, session, sdir, expected, "cancelled")
             ctx.ledger.release(lease, "cancelled/not rendered")
             released = True
             cleanup_tmp()
@@ -963,14 +1516,15 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                     _fresh_state(sdir, session)
                     ctx.session = session
                     parked_rt = session.get("runtime") or {}
-                if parked_rt.get("state") == "parked" and \
-                        parked_rt.get("parked_reason") in ("formal_render_owner",
-                                                           "deployment_fence"):
+                    parked_formal = (parked_rt.get("state") == "parked" and
+                                     parked_rt.get("parked_reason") in
+                                     ("formal_render_owner", "deployment_fence"))
+                if parked_formal:
                     ctx.ledger.release(lease, "formal_demand_parked")
                     released = True
                     cleanup_tmp()
                     raise _parked_formal_error(parked_rt)
-                _stop_and_record(cfg, ctx.ledger, session, sdir, exc.code, "stopped")
+                _stop_observation_runtime(ctx, session, sdir, expected, exc.code)
                 ctx.session = session
             ctx.ledger.release(lease, f"{exc.code}/not rendered")
             released = True
@@ -980,37 +1534,69 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
             if not isinstance(reply, dict):
                 raise PreviewError("runtime_action_failed", "runtime reply is not an object",
                                    status="failed", blocked_by="runtime_absent")
-            if str(reply.get("reply_id") or "") != req_id:
+            reply_id = reply.get("reply_id")
+            if not isinstance(reply_id, str) or reply_id != req_id:
                 raise PreviewError("runtime_mismatch",
                                    "runtime reply_id does not match request id",
                                    status="failed", blocked_by="runtime_absent")
-            if int(reply.get("generation", -1)) != gen:
+            reply_gen = reply.get("generation")
+            if not isinstance(reply_gen, int) or isinstance(reply_gen, bool) or \
+                    reply_gen != expected_gen:
                 raise PreviewError(
                     "runtime_mismatch",
                     "runtime reply generation does not match the session generation",
                     status="failed", blocked_by="stale_generation")
             reply_pid = reply.get("pid")
             if not isinstance(reply_pid, int) or isinstance(reply_pid, bool) or \
-                    reply_pid != expected_pid:
+                    reply_pid != expected.get("pid"):
                 raise PreviewError("runtime_mismatch",
                                    "runtime reply pid does not match the session runtime pid",
                                    status="failed", blocked_by="runtime_absent")
-            if not reply.get("ok", False):
-                detail = "runtime action failed: " + str(reply.get("error"))
+            ok_val = reply.get("ok")
+            if not isinstance(ok_val, bool):
+                raise PreviewError("runtime_mismatch",
+                                   "runtime reply ok field must be a boolean",
+                                   status="failed", blocked_by="runtime_absent")
+            if ok_val is False:
+                detail = "runtime action failed: " + sanitize_text(
+                    reply.get("error"), 256)
                 raise PreviewError("runtime_action_failed", detail, status="failed",
                                    blocked_by="runtime_absent")
+            if not isinstance(reply.get("frames"), int) or \
+                    isinstance(reply.get("frames"), bool):
+                raise PreviewError("runtime_mismatch",
+                                   "runtime reply frames must be an integer",
+                                   status="failed", blocked_by="runtime_absent")
+            if not isinstance(reply.get("state"), dict):
+                raise PreviewError("runtime_mismatch",
+                                   "runtime reply state must be an object",
+                                   status="failed", blocked_by="runtime_absent")
+            if not isinstance(reply.get("captures"), list) or \
+                    not isinstance(reply.get("inputs"), list):
+                raise PreviewError("runtime_mismatch",
+                                   "runtime reply captures/inputs must be lists",
+                                   status="failed", blocked_by="runtime_absent")
             with session_lock(sdir):
                 _fresh_state(sdir, session)
                 ctx.session = session
-                fresh_rt = session.get("runtime") or {}
-                if fresh_rt.get("state") == "parked" and \
-                        fresh_rt.get("parked_reason") in ("formal_render_owner",
-                                                          "deployment_fence"):
+                status, fresh_rt = _runtime_effective_status(session, expected,
+                                                             cfg, sdir, sid)
+                if status == "parked_formal":
                     raise _parked_formal_error(fresh_rt)
-                if fresh_rt.get("state") != "running" or \
-                        not runtime_alive(fresh_rt) or \
-                        fresh_rt.get("pid") != reply_pid:
-                    stop_res = stop_runtime(cfg, fresh_rt, "runtime_absent")
+                if status == "stale":
+                    raise PreviewError(
+                        "stale_generation",
+                        "runtime reply belongs to a stale generation",
+                        status="failed", blocked_by="stale_generation")
+                if status == "mismatch":
+                    raise PreviewError(
+                        "runtime_mismatch",
+                        "session runtime changed while the request was in flight",
+                        status="failed", blocked_by="runtime_absent")
+                if status == "dead":
+                    stop_res = stop_runtime(cfg, fresh_rt, "runtime_absent",
+                                            session_dir=sdir, session_id=sid,
+                                            display=fresh_rt.get("display"))
                     new_rt = apply_stop_result(fresh_rt, stop_res,
                                                "runtime_absent", "stopped")
                     new_rt["mode"] = fresh_rt.get("mode") or \
@@ -1022,8 +1608,13 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                         "runtime_absent",
                         "runtime process exited after reply; no fresh frame",
                         status="failed", blocked_by="runtime_absent")
-                shots = _collect_captures(session, sdir, expected_paths, gen,
-                                          reply, ctx.operation_id)
+                if hb.lost.is_set() or not ctx.ledger.lease_owned(lease):
+                    raise PreviewError(
+                        "slot_lost", "preview slot lease is no longer owned",
+                        blocked_by="preview_render_slot", status="refused",
+                        error="preview slot lease lost")
+                shots = _collect_captures(session, sdir, expected_paths,
+                                          expected_gen, reply, ctx.operation_id)
                 save_state(sdir, session)
                 ctx.session = session
             hb.stop()
@@ -1265,10 +1856,13 @@ def cmd_stop(ctx: CommandContext, args) -> dict:
         ctx.session = session
         rt = session.get("runtime") or {}
         already_stopped = (not rt.get("processes") and
+                           not has_residual_records(rt) and
                            rt.get("state") in ("stopped", "parked"))
         released = ctx.ledger.release_session_slots(session["session_id"], "stopped")
         ctx.ledger.clear_session_queue(session["session_id"])
-        stop_res = stop_runtime(cfg, rt, "stopped")
+        stop_res = stop_runtime(cfg, rt, "stopped", session_dir=sdir,
+                                session_id=session["session_id"],
+                                display=rt.get("display"))
         new_rt = apply_stop_result(rt, stop_res, "stopped", "stopped")
         new_rt["mode"] = rt.get("mode") or session.get("runtime_mode") or "windowed"
         session["runtime"] = new_rt
@@ -1296,8 +1890,9 @@ def cmd_health(ctx: CommandContext, args) -> dict:
     cfg = ctx.cfg
     requested = getattr(args, "session", None)
     session = None
+    session_sdir = None
     if requested:
-        session, _sdir = load_session(cfg, requested)
+        session, session_sdir = load_session(cfg, requested)
         ctx.requested_session = requested
         ctx.session = session
     inspect = ctx.ledger.inspect()
@@ -1305,15 +1900,21 @@ def cmd_health(ctx: CommandContext, args) -> dict:
     summaries: list[dict] = []
     if session:
         own_ids.add(session["session_id"])
-        summaries.append(_session_summary(session))
+        summaries.append(_session_summary(cfg, session_sdir, session))
     elif cfg.sessions_dir.is_dir():
         for child in sorted(cfg.sessions_dir.iterdir()):
             if not SID_RE.match(child.name):
                 continue
+            try:
+                cst = os.lstat(child)
+                if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+                    continue
+            except OSError:
+                continue
             state_path = child / "state.json"
             try:
                 st = os.lstat(state_path)
-                if not stat.S_ISREG(st.st_mode):
+                if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
                     continue
                 rec = json.loads(state_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
@@ -1326,7 +1927,7 @@ def cmd_health(ctx: CommandContext, args) -> dict:
                     rec.get("project_id") != cfg.project_id:
                 continue
             own_ids.add(child.name)
-            summaries.append(_session_summary(rec))
+            summaries.append(_session_summary(cfg, child, rec))
     own_slots = [r for r in inspect["slots"] if r.get("session_id") in own_ids]
     own_queue = [r for r in inspect["queue"] if r.get("session_id") in own_ids]
     formal = check_formal_demand(cfg)
@@ -1368,10 +1969,12 @@ def cmd_health(ctx: CommandContext, args) -> dict:
     return env
 
 
-def _session_summary(rec: dict) -> dict:
+def _session_summary(cfg: Config, sdir: Path, rec: dict) -> dict:
     rt = rec.get("runtime") or {}
+    sid = rec.get("session_id")
+    live = runtime_alive(rt, cfg, sdir, sid)
     return {
-        "session_id": rec.get("session_id"),
+        "session_id": sid,
         "project_id": rec.get("project_id"),
         "attempt_id": rec.get("attempt_id"),
         "worker_id": rec.get("worker_id"),
@@ -1379,8 +1982,9 @@ def _session_summary(rec: dict) -> dict:
         "generation": rec.get("generation"),
         "runtime_state": rt.get("state"),
         "runtime_pid": rt.get("pid"),
-        "runtime_live": runtime_alive(rt),
-        "watcher_live": watcher_alive(rt),
+        "runtime_live": live,
+        "runtime_verified": live,
+        "watcher_live": watcher_alive(rt, cfg, sdir, sid),
         "residual_unconfirmed": has_residual_records(rt),
         "residual_processes": (rt.get("residual_processes") or [])[:8],
         "created_utc": rec.get("created_utc"),
@@ -1389,51 +1993,156 @@ def _session_summary(rec: dict) -> dict:
 
 
 # ── resident formal-demand watcher (internal `_watch` command) ──────────────
-def watch_main(argv: list[str]) -> int:
-    if len(argv) < 6:
-        return 2
-    try:
-        sdir = Path(argv[0])
-        state_root = Path(argv[1])
-        owners_db = Path(argv[2])
-        dep_lock = Path(argv[3])
-        poll = max(0.02, float(argv[4]))
-        stop_wait = max(0.05, float(argv[5]))
-    except (ValueError, OSError):
-        return 2
-    wcfg = SimpleNamespace(
-        state_root=state_root,
-        ledger_path=state_root / "preview-slots.sqlite3",
-        fence_path=state_root / "preview-slots.lock",
-        formal_owners_db=owners_db,
-        deployment_lock=dep_lock,
-        stop_wait_sec=stop_wait,
-        worker_id="watcher",
+def _watch_minimal_cfg():
+    return SimpleNamespace(
+        worker_id=os.environ.get("AITELIER_DEV_PREVIEW_WORKER_ID") or None,
+        owner=os.environ.get("AITELIER_DEV_PREVIEW_OWNER") or None,
+        attempt_id=os.environ.get("AITELIER_DEV_PREVIEW_ATTEMPT") or None,
+        project_id=os.environ.get("AITELIER_DEV_PREVIEW_PROJECT") or None,
+        log_tail_bytes=4096,
     )
+
+
+def _watch_emit_error(code: str, detail: str, blocked_by: str,
+                      *, exit_code: int = 1, status: str = "refused") -> int:
+    err = PreviewError(code, detail, blocked_by=blocked_by,
+                       status=status, exit_code=exit_code)
+    env = base_envelope(_watch_minimal_cfg(), "_watch",
+                        "preview-op-" + uuid.uuid4().hex[:16],
+                        status=err.status, ok=False)
+    env["refusal"] = err.refusal()
+    emit_envelope(env)
+    return int(exit_code)
+
+
+def _watch_record_matches(rec, cfg: Config, sid: str, token: str) -> bool:
+    if not isinstance(rec, dict) or rec.get("role") != "watcher":
+        return False
+    if rec.get("pid") != os.getpid() or rec.get("watcher_token") != token:
+        return False
+    b = boot_id()
+    if not b or rec.get("boot_id") != b:
+        return False
+    info = proc_identity(os.getpid())
+    if not info or rec.get("process_start_ticks") != info["start_ticks"]:
+        return False
+    if rec.get("pgid") != os.getpgrp():
+        return False
+    try:
+        raw = Path("/proc/self/cmdline").read_bytes()
+        cmd = [p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p]
+    except OSError:
+        return False
+    for marker in (sys.executable, "aitelier.dev_preview", "_watch", sid):
+        if marker not in cmd:
+            return False
+    return True
+
+
+def _watch_load_registered(cfg: Config, sid: str, token: str) -> dict | None:
+    sdir = cfg.sessions_dir / sid
+    try:
+        sst = os.lstat(sdir)
+        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+            return None
+        sp = sdir / "state.json"
+        st = os.lstat(sp)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        fresh = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(fresh, dict) or fresh.get("session_id") != sid:
+        return None
+    if fresh.get("owner") != cfg.owner or \
+            fresh.get("worker_id") != cfg.worker_id or \
+            fresh.get("attempt_id") != cfg.attempt_id or \
+            fresh.get("project_id") != cfg.project_id:
+        return None
+    rt = fresh.get("runtime") or {}
+    procs = rt.get("processes") if isinstance(rt, dict) else None
+    if not isinstance(procs, list):
+        return None
+    if not any(_watch_record_matches(p, cfg, sid, token) for p in procs):
+        return None
+    return fresh
+
+
+def watch_main(argv: list[str]) -> int:
+    """Internal registered watcher: authorized, JSON on refusal, no blind paths."""
+    try:
+        cfg = load_config()
+    except PreviewError as exc:
+        err = PreviewError(exc.code, exc.detail, blocked_by=exc.blocked_by,
+                           status=exc.status, exit_code=exc.exit_code)
+        env = base_envelope(_watch_minimal_cfg(), "_watch",
+                            "preview-op-" + uuid.uuid4().hex[:16],
+                            status=err.status, ok=False)
+        env["refusal"] = err.refusal()
+        emit_envelope(env)
+        return err.exit_code
+    if len(argv) != 1:
+        return _watch_emit_error(
+            "invalid_argument", "invalid internal watcher arguments",
+            "not_authorized", exit_code=2)
+    sid = argv[0]
+    if not isinstance(sid, str) or not SID_RE.match(sid):
+        return _watch_emit_error("not_authorized",
+                                 "watcher session registration is invalid",
+                                 "not_authorized", exit_code=1)
+    token = os.environ.get("AITELIER_DEV_PREVIEW_WATCH_TOKEN") or ""
+    if len(token) < 16:
+        return _watch_emit_error("not_authorized",
+                                 "watcher registration token is missing",
+                                 "not_authorized", exit_code=1)
+    # Wait briefly for the parent to publish our registered watcher record.
+    deadline = time.monotonic() + min(float(cfg.start_wait_sec), 1.5)
+    fresh = _watch_load_registered(cfg, sid, token)
+    while fresh is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+        fresh = _watch_load_registered(cfg, sid, token)
+    if fresh is None:
+        return _watch_emit_error(
+            "not_authorized",
+            "watcher process is not registered for this session",
+            "not_authorized", exit_code=1)
+    sdir = cfg.sessions_dir / sid
     while True:
         try:
-            formal = check_formal_demand(wcfg)
+            formal = check_formal_demand(cfg)
             if formal.get("formal_demand"):
                 with session_lock(sdir):
                     try:
                         fresh = _fresh_state(sdir)
                     except PreviewError:
                         return 0
-                    sid = fresh.get("session_id")
-                    rt = fresh.get("runtime") or {}
-                    if not isinstance(rt, dict) or not rt.get("processes"):
+                    if fresh.get("session_id") != sid or \
+                            fresh.get("owner") != cfg.owner or \
+                            fresh.get("worker_id") != cfg.worker_id or \
+                            fresh.get("attempt_id") != cfg.attempt_id or \
+                            fresh.get("project_id") != cfg.project_id:
                         return 0
-                    # Never signal our own watcher record/process group; the
-                    # watcher exits naturally after saving the parked state.
+                    rt = fresh.get("runtime") or {}
+                    procs = rt.get("processes") if isinstance(rt, dict) else None
+                    if not isinstance(procs, list) or \
+                            not any(_watch_record_matches(p, cfg, sid, token)
+                                    for p in procs):
+                        return 0
+                    # Never resurrect/convert stopped or failed sessions.
+                    if rt.get("state") not in ("running", "parked") or \
+                            not procs:
+                        return 0
                     me = os.getpid()
                     stoppable = dict(rt)
                     stoppable["processes"] = [
-                        p for p in (rt.get("processes") or [])
+                        p for p in procs
                         if not (isinstance(p, dict) and
                                 (p.get("pid") == me or p.get("role") == "watcher"))]
-                    stop_res = stop_runtime(wcfg, stoppable,
-                                            "formal_demand_parked")
-                    ledger = SlotLedger(wcfg)
+                    stop_res = stop_runtime(
+                        cfg, stoppable, "formal_demand_parked",
+                        session_dir=sdir, session_id=sid,
+                        display=rt.get("display"))
+                    ledger = SlotLedger(cfg)
                     ledger.release_session_slots(sid, "formal_demand_parked")
                     ledger.clear_session_queue(sid)
                     park_reason = formal.get("blocked_by") or "formal_demand"
@@ -1441,13 +2150,17 @@ def watch_main(argv: list[str]) -> int:
                     new_rt["mode"] = rt.get("mode") or fresh.get("runtime_mode") or "windowed"
                     if not stop_res.get("stopped"):
                         new_rt["parked_reason"] = park_reason
+                        new_rt["parked_owner_kind"] = formal.get("owner_kind")
+                        new_rt["parked_owner_id"] = formal.get("owner_id")
                     fresh["runtime"] = new_rt
                     save_state(sdir, fresh)
                 return 0
-            if not (sdir / "state.json").is_file():
+            if not os.path.lexists(sdir / "state.json"):
+                return 0
+            if _watch_load_registered(cfg, sid, token) is None:
                 return 0
         except PreviewError:
             pass
         except Exception:
             pass
-        time.sleep(poll)
+        time.sleep(cfg.formal_poll_sec)

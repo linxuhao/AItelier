@@ -1,12 +1,18 @@
 """Call-time environment configuration and refusal/error vocabulary."""
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import DEFAULT_ACTION_MAX, DEFAULT_LOG_TAIL_BYTES
+
+# Safe finite upper bounds validated before any effect.
+MAX_LEASE_SEC = 3600.0
+MAX_TIMEOUT_SEC = 3600.0
+MAX_POLL_SEC = 60.0
 
 
 class PreviewError(Exception):
@@ -40,33 +46,48 @@ class PreviewError(Exception):
 
     def refusal(self) -> dict:
         # `extra` is the bounded result payload, never duplicated into refusal.
+        def _s(v, n):
+            if v is None:
+                return None
+            t = str(v).encode("utf-8", "replace").decode("utf-8")
+            return t[:n]
         return {
-            "error": str(self.error)[:256],
+            "error": _s(self.error, 256),
             "code": self.code,
             "owner_kind": self.owner_kind,
-            "owner_id": self.owner_id,
-            "blocking_owner_ids": self.blocking_owner_ids[:16],
+            "owner_id": _s(self.owner_id, 128),
+            "blocking_owner_ids": [_s(v, 128) for v in self.blocking_owner_ids[:16]],
             "queue_allowed": self.queue_allowed,
-            "queued_for_owner_ids": self.queued_for_owner_ids[:16],
+            "queued_for_owner_ids": [_s(v, 128) for v in self.queued_for_owner_ids[:16]],
             "waited_sec": round(self.waited_sec, 3),
             "wait_timeout_sec": round(self.wait_timeout_sec, 3),
             "needs_reconciliation": self.needs_reconciliation,
             "blocked_by": self.blocked_by,
-            "detail": str(self.detail)[:512],
+            "detail": _s(self.detail, 512),
         }
 
 
-def _env_float(name: str, default: float) -> float:
+def _env_float(name: str, default: float, *, minimum: float | None = None,
+               maximum: float | None = None) -> float:
     raw = os.environ.get(name)
     if raw is None or raw.strip() == "":
-        return default
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise PreviewError("config_invalid", f"{name} must be a number",
-                           blocked_by="not_authorized") from exc
-    if value != value or value in (float("inf"), float("-inf")):
+        value = float(default)
+    else:
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise PreviewError("config_invalid", f"{name} must be a number",
+                               blocked_by="not_authorized") from exc
+    if not math.isfinite(value):
         raise PreviewError("config_invalid", f"{name} must be finite",
+                           blocked_by="not_authorized")
+    if minimum is not None and value < minimum:
+        raise PreviewError("config_invalid",
+                           f"{name} must be >= {minimum}",
+                           blocked_by="not_authorized")
+    if maximum is not None and value > maximum:
+        raise PreviewError("config_invalid",
+                           f"{name} must be <= {maximum}",
                            blocked_by="not_authorized")
     return value
 
@@ -117,6 +138,8 @@ class Config:
     slot_poll_sec: float
     formal_poll_sec: float
     action_timeout_sec: float
+    import_timeout_sec: float
+    web_timeout_sec: float
     start_wait_sec: float
     display_ready_sec: float
     stop_wait_sec: float
@@ -176,24 +199,48 @@ def load_config() -> Config:
             "invalid_slot_capacity",
             f"preview slot capacity must be 1..2, got {slots}",
             blocked_by="preview_render_slot")
-    lease = _env_float("AITELIER_PREVIEW_LEASE_SEC", 30.0)
+    lease = _env_float("AITELIER_PREVIEW_LEASE_SEC", 30.0,
+                       minimum=0.0, maximum=MAX_LEASE_SEC)
     if lease <= 0:
         raise PreviewError("config_invalid", "AITELIER_PREVIEW_LEASE_SEC must be > 0",
                            blocked_by="not_authorized")
     hb_default = min(5.0, max(0.05, lease / 3.0))
-    heartbeat = _env_float("AITELIER_PREVIEW_HEARTBEAT_SEC", hb_default)
+    heartbeat = _env_float("AITELIER_PREVIEW_HEARTBEAT_SEC", hb_default,
+                           minimum=0.0, maximum=min(lease, MAX_LEASE_SEC))
     if heartbeat <= 0:
         raise PreviewError("config_invalid", "AITELIER_PREVIEW_HEARTBEAT_SEC must be > 0",
                            blocked_by="not_authorized")
     queue_max = _env_int("AITELIER_PREVIEW_QUEUE_MAX", 4)
-    if queue_max < 0:
-        raise PreviewError("config_invalid", "AITELIER_PREVIEW_QUEUE_MAX must be >= 0",
+    if queue_max < 0 or queue_max > 64:
+        raise PreviewError("config_invalid", "AITELIER_PREVIEW_QUEUE_MAX must be 0..64",
                            blocked_by="not_authorized")
-    wait = _env_float("AITELIER_PREVIEW_QUEUE_WAIT_SEC", 10.0)
-    action_timeout = _env_float("AITELIER_DEV_PREVIEW_ACTION_TIMEOUT_SEC", 30.0)
+    wait = _env_float("AITELIER_PREVIEW_QUEUE_WAIT_SEC", 10.0,
+                      minimum=0.0, maximum=MAX_TIMEOUT_SEC)
+    action_timeout = _env_float("AITELIER_DEV_PREVIEW_ACTION_TIMEOUT_SEC", 30.0,
+                                minimum=0.0, maximum=MAX_TIMEOUT_SEC)
     if action_timeout <= 0:
         raise PreviewError("config_invalid", "action timeout must be > 0",
                            blocked_by="not_authorized")
+    import_timeout = _env_float("AITELIER_DEV_PREVIEW_IMPORT_TIMEOUT_SEC", 120.0,
+                                minimum=0.0, maximum=MAX_TIMEOUT_SEC)
+    if import_timeout <= 0:
+        raise PreviewError("config_invalid", "import timeout must be > 0",
+                           blocked_by="not_authorized")
+    web_timeout = _env_float("AITELIER_DEV_PREVIEW_WEB_TIMEOUT_SEC", 180.0,
+                             minimum=0.0, maximum=MAX_TIMEOUT_SEC)
+    if web_timeout <= 0:
+        raise PreviewError("config_invalid", "web timeout must be > 0",
+                           blocked_by="not_authorized")
+    slot_poll = _env_float("AITELIER_DEV_PREVIEW_SLOT_POLL_SEC", 0.1,
+                           minimum=0.01, maximum=MAX_POLL_SEC)
+    formal_poll = _env_float("AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC", 0.25,
+                             minimum=0.02, maximum=MAX_POLL_SEC)
+    start_wait = _env_float("AITELIER_DEV_PREVIEW_START_WAIT_SEC", 15.0,
+                            minimum=0.1, maximum=MAX_TIMEOUT_SEC)
+    display_ready = _env_float("AITELIER_DEV_PREVIEW_DISPLAY_READY_SEC", 5.0,
+                               minimum=0.0, maximum=MAX_POLL_SEC)
+    stop_wait = _env_float("AITELIER_DEV_PREVIEW_STOP_WAIT_SEC", 5.0,
+                           minimum=0.05, maximum=MAX_TIMEOUT_SEC)
     backend = (os.environ.get("AITELIER_DEV_PREVIEW_RENDER_BACKEND") or "cpu").strip().lower()
     if backend not in ("cpu", "gpu"):
         raise PreviewError("config_invalid",
@@ -222,12 +269,14 @@ def load_config() -> Config:
         heartbeat_sec=heartbeat,
         queue_max=queue_max,
         queue_wait_sec=wait,
-        slot_poll_sec=max(0.01, _env_float("AITELIER_DEV_PREVIEW_SLOT_POLL_SEC", 0.1)),
-        formal_poll_sec=max(0.02, _env_float("AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC", 0.25)),
+        slot_poll_sec=slot_poll,
+        formal_poll_sec=formal_poll,
         action_timeout_sec=action_timeout,
-        start_wait_sec=max(0.1, _env_float("AITELIER_DEV_PREVIEW_START_WAIT_SEC", 15.0)),
-        display_ready_sec=max(0.0, _env_float("AITELIER_DEV_PREVIEW_DISPLAY_READY_SEC", 5.0)),
-        stop_wait_sec=max(0.05, _env_float("AITELIER_DEV_PREVIEW_STOP_WAIT_SEC", 5.0)),
+        import_timeout_sec=import_timeout,
+        web_timeout_sec=web_timeout,
+        start_wait_sec=start_wait,
+        display_ready_sec=display_ready,
+        stop_wait_sec=stop_wait,
         resolution=os.environ.get("AITELIER_DEV_PREVIEW_RES") or "1280x720",
         render_backend=backend,
         log_tail_bytes=log_tail,

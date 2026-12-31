@@ -29,60 +29,69 @@ The light rule (owner-approved risk-tiered development gate, 2026-12-31) is
 opt-in and never inferred from ordinary code.  Light mode exclusively verifies
 Git object proofs in the repository: it resolves distinct base and tip commit
 shas, computes the complete UNFILTERED base..tip name-status scope (NUL-exact
-Git filenames, duplicates/ambiguous or non-canonical paths refused), full diff
-digest (exact SHA-256 of the diff text) and reads pre/post blobs with
-``git show``.  Caller-supplied source overrides (``old_sources``/
-``new_sources``) are ignored in light, and fabricated revisions or caller
-scope/digest/text that disagree with Git refuse; the plan only reports
-verified scope after those object reads succeed.  Declared paths must exactly
-match the complete diff: any omitted/extra path, any added/deleted/renamed
-status (including a new test file), or an affected-test outside the complete
-modified diff is refused.
+Git filenames with final NUL required, duplicates/ambiguous or non-canonical
+paths refused), full diff digest (exact SHA-256 of the diff text) and reads
+pre/post blobs with ``git show``.  Caller-supplied source overrides are ignored
+in light, and fabricated revisions or caller scope/digest/text that disagree
+with Git refuse; the plan only reports verified scope after those object reads
+succeed.  Declared paths must exactly match the complete diff: any omitted/
+extra path, any added/deleted/renamed status (including a new test file), or an
+affected-test outside the complete modified diff is refused.
 
-The caller must name one concrete low-risk class in ``LOW_RISK_CLASSES``:
-``provider-error-classification`` (named pure provider-error classification
-functions and regex constants in ``core/ai_router.py`` and
-``core/llm_quota.py``; imports, retry/failover policy, routing, cooldowns, auth
-and ``AIGateway`` are outside), ``presentational-ui-text`` (only static
-presentational stylesheets ``web/src/app.css`` and ``cli/tui/styles.tcss``) or
-``local-non-shared-state-edit`` (only the named local completion-display
-function in ``cli/completer.py``).  Python changes must stay inside those
-symbols' line coverage AND the changed function's new AST must pass a strict
-side-effect-free subset: only local-name assignments, allowlisted pure
-builtins/helpers/constructors and pure string/regex/dict methods, plus
-list/set mutation only on locally constructed containers; imports, global/
-nonlocal, nested defs/classes/lambdas, attribute/subscript writes or deletes,
-unknown helper calls and unknown method calls (such as ``clear()`` or
-``reset_endpoint_cooldowns()``) refuse.  Allowed module constants must stay
-string literals or ``re.compile(string[, flags])``.  Globs are path-component
-safe and never cross ``/``.  Auxiliary paths are existing modified pytest
-files and a non-executable documentation allowlist (``docs/*.md``,
-``design/*.md``, ``tests/README.md``, ``README.md``) -- never prompt templates,
-``AGENTS.md`` or app configs.  Every changed path must be a modification (git
-status ``M``), the path count stays within ``MAX_LIGHT_PATHS``, and the plan
-fails closed on any missing proof.
+The caller must name one explicit low-risk class in ``LOW_RISK_CLASSES``:
+``provider-error-classification`` accepts ONLY changes to named module-level
+declarative constant/regex assignments in ``core/llm_quota.py`` whose RHS is
+pure literal data or ``re.compile(literal string[, flags])``; every import,
+function, class and other statement must be AST-identical, and each symbol's
+kind must stay the same (function/PR logic changes always take the full gate).
+``presentational-ui-text`` accepts only static stylesheet text in
+``web/src/app.css`` and ``cli/tui/styles.tcss`` with token bans;
+``local-non-shared-state-edit`` accepts only static non-executable local TUI
+stylesheet text in ``cli/tui/styles.tcss`` (no Python/local-state function
+bodies anywhere).  Globs are path-component safe and never cross ``/``.
+Auxiliary paths are existing modified pytest files and a non-executable
+documentation allowlist (``docs/*.md``, ``design/*.md``, ``tests/README.md``,
+``README.md``) -- never prompt templates, ``AGENTS.md`` or app configs.  Every
+changed path must be a modification (git status ``M``), the path count stays
+within ``MAX_LIGHT_PATHS``, and the plan fails closed on any missing proof.
 
-Evidence must be distinct retained structured JSON records, each bound to the
-reviewed ``diff_id``/``traceability.diff_identity`` and carrying ``role``,
-``diff_id``, ``outcome`` and a retained ``reference``: ``failure_reproduction``
-(`reproduced_before_fix`), ``smoke_verification`` (`passed`), ``review``
-(`approved`, with meaningful distinct ``author``/``reviewer``),
-``rollback_plan`` (`available`) and ``full_regression_record`` (`recorded` or
-`deferred` with ``binding`` equal to the diff_id).  Reusing one file for two
-roles, non-JSON/README files and nonexistent references refuse; ``affected_tests``
-must list existing modified pytest files from the complete diff.  Optional
-mirror author/reviewer/verdict/reviewed-diff-id fields, when supplied, must
-agree with the review record.  Emergency service recovery uses the same short
-gate and evidence bar, adds a post-recovery full regression requirement, and if
-that regression is red the change is diagnosed or rolled back.
+Evidence must be distinct retained structured JSON records in the evidence
+mapping, each bound to the reviewed ``diff_id``/``traceability.diff_identity``
+and ``tip`` commit and carrying ``role``, ``diff_id``, ``tip``, ``outcome`` and
+``reference``: ``failure_reproduction`` (``reproduced_before_fix``),
+``smoke_verification`` (``passed``), ``review`` (``approved`` with meaningful
+distinct ``author``/``reviewer``, ``reviewed_diff_id`` and ``reviewed_commit``),
+``rollback_plan`` (``available``) and ``full_regression_record`` (``recorded``
+or ``deferred`` with ``binding`` equal to the reviewed diff_id in BOTH outcomes).
+Each record's ``reference`` must name a distinct existing non-empty retained
+JSON or Markdown supporting artifact (not another evidence record) that is
+itself bound to the reviewed diff_id and tip commit and demonstrates the same
+role/outcome (JSON artifacts carry role/diff_id/tip/outcome, plus review
+identity/verdict and full-regression binding; Markdown reports must contain
+the diff_id, tip, role/outcome markers and review identities).  Reusing one
+file for two roles, non-JSON/README files and nonexistent references refuse;
+``affected_tests`` must list existing modified pytest files from the complete
+diff.  Optional mirror author/reviewer/verdict/reviewed-diff-id fields, when
+supplied, must agree with the review record.  Emergency service recovery uses
+the same short gate and evidence bar, adds a post-recovery full regression
+requirement, and if that regression is red the change is diagnosed or rolled
+back.
+
+Trust boundary: the planner verifies that files exist, parse as JSON/Markdown,
+carry consistent role/diff_id/tip/outcome/binding/identity fields and are
+distinct; it does NOT cryptographically prove that external events happened or
+that a reviewer identity is unforgeable -- forgery resistance still requires a
+trusted review/evidence source outside this planner.
 
 High-risk changes -- State data writes, auth/security/permission, persistence
 migrations, cross-project concurrency/scheduling, deployment mechanisms, or any
 unknown/unbounded/scope-expanding diff -- refuse the light mode by name and
-prescribe the full strict gate.  ``merge``/``full`` remain the whole-tree
-python gate and keep the existing real quiescence, owner, identity and resource
-protections unchanged; existing targeted/merge/full behaviour and guards are
-untouched, and missing git never raises for merge/full planning.
+prescribe the full strict gate.  Arbitrary code changes always take the full
+gate; ordinary/unknown code is never automatically low-risk.  ``merge``/``full``
+remain the whole-tree python gate and keep the existing real quiescence, owner,
+identity and resource protections unchanged; existing targeted/merge/full
+behaviour and guards are untouched, and missing git never raises for merge/full
+planning.
 """
 
 from __future__ import annotations
@@ -115,57 +124,22 @@ ALLOWED_TREE_PREFIXES = ("tests/", "docs/", "design/")
 MAX_LIGHT_PATHS = 8
 LOW_RISK_CLASSES: dict[str, dict] = {
     "provider-error-classification": {
-        "kind": "python-symbols",
+        "kind": "declarative-python",
         "files": {
-            "core/ai_router.py": (
-                "_raise_if_empty_native",
-                "_raise_if_refused",
-                "_is_spent_credit",
-                "_is_retired_model",
-                "is_provider_failure",
-                "_is_request_shaped",
-            ),
             "core/llm_quota.py": (
                 "_QUOTA_RESET_RE",
                 "_SPENT_WINDOW_RE",
                 "_QUOTA_RESET_IN_RE",
                 "_SPEND_LIMIT_RE",
                 "_REGAIN_ACCESS_RE",
-                "is_quota_exhausted",
-                "is_spend_limit_refusal",
             ),
         },
-        "forbidden_added": (
-            "import ",
-            "__import__",
-            "open(",
-            "exec(",
-            "eval(",
-            "subprocess",
-            "sqlite",
-            "socket",
-            "requests",
-            "httpx",
-            "urllib",
-            "os.system",
-            "sys.modules",
-            "path(",
-            ".write(",
-            ".unlink(",
-            "os.remove",
-            "shutil",
-            "aigateway",
-            "failover_exceptions",
-            "retryable_exceptions",
-            "service_tier",
-            "_failover",
-            "_fallback",
-            "scheduler",
-        ),
         "what": (
-            "Explicit provider/endpoint error classification inside the named pure "
-            "symbols only; imports, retry/failover policy, routing, cooldowns, auth "
-            "and AIGateway are outside the class."
+            "Only the named module-level declarative constant/regex assignments "
+            "in core/llm_quota.py (literal string data or re.compile of literal "
+            "string constants); imports, functions, classes and every other "
+            "statement must be AST-identical. Function/PR logic changes take the "
+            "full gate."
         ),
     },
     "presentational-ui-text": {
@@ -188,35 +162,21 @@ LOW_RISK_CLASSES: dict[str, dict] = {
         ),
     },
     "local-non-shared-state-edit": {
-        "kind": "python-symbols",
+        "kind": "static-text",
         "files": {
-            "cli/completer.py": ("_get_bottom_toolbar",),
+            "cli/tui/styles.tcss": None,
         },
         "forbidden_added": (
-            "import ",
-            "__import__",
-            "open(",
-            "exec(",
-            "eval(",
-            "subprocess",
-            "sqlite",
-            "socket",
-            "requests",
-            "httpx",
-            "os.system",
-            "sys.modules",
-            "path(",
-            ".write(",
-            ".unlink(",
-            "os.remove",
-            "shutil",
-            "state_database",
-            "state_service",
-            "scheduler",
+            "@import",
+            "javascript:",
+            "expression(",
+            "<script",
+            "</style",
+            "url(",
         ),
         "what": (
-            "Local CLI completion display helpers inside the named symbols only; "
-            "module-level shared state, sessions and imports are outside the class."
+            "Explicitly safe non-executable local TUI stylesheet text only; "
+            "Python/function/local-state code changes always take the full gate."
         ),
     },
 }
@@ -325,76 +285,6 @@ LIGHT_RECORD_ROLES: dict[str, tuple[str, ...]] = {
     "full_regression_record": ("recorded", "deferred"),
 }
 
-# Strict side-effect-free Python subset for light code functions.
-PURE_CALL_NAMES = frozenset(
-    {
-        "str",
-        "int",
-        "float",
-        "bool",
-        "len",
-        "isinstance",
-        "getattr",
-        "hasattr",
-        "any",
-        "all",
-        "min",
-        "max",
-        "sorted",
-        "set",
-        "list",
-        "tuple",
-        "dict",
-        "id",
-        "range",
-        "enumerate",
-        "zip",
-        "repr",
-        "format",
-        "EmptyProviderResponse",
-        "ProviderRefusal",
-        "HTML",
-        "is_spend_limit_refusal",
-        "is_quota_exhausted",
-        "_is_spent_credit",
-        "_is_retired_model",
-    }
-)
-PURE_METHOD_NAMES = frozenset(
-    {
-        "strip",
-        "lstrip",
-        "rstrip",
-        "lower",
-        "upper",
-        "casefold",
-        "startswith",
-        "endswith",
-        "replace",
-        "split",
-        "rsplit",
-        "join",
-        "find",
-        "rfind",
-        "count",
-        "index",
-        "format",
-        "get",
-        "items",
-        "keys",
-        "values",
-        "copy",
-        "groups",
-        "group",
-        "groupdict",
-        "search",
-        "match",
-        "fullmatch",
-        "sub",
-    }
-)
-LOCAL_CONTAINER_METHODS = frozenset({"append", "add", "extend", "discard"})
-PURE_CONTAINER_CONSTRUCTORS = frozenset({"list", "set", "dict", "tuple"})
 REGEX_FLAG_NAMES = frozenset(
     {"IGNORECASE", "I", "MULTILINE", "M", "DOTALL", "S", "VERBOSE", "X", "ASCII", "A"}
 )
@@ -784,159 +674,6 @@ def parse_unified_diff(diff_text: str) -> dict[str, dict]:
     return changes
 
 
-def _allowed_symbol_nodes(
-    tree: ast.Module, allowed_names: Iterable[str]
-) -> dict[str, list[ast.AST]]:
-    names = set(allowed_names)
-    found: dict[str, list[ast.AST]] = {}
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if node.name in names:
-                found.setdefault(node.name, []).append(node)
-        elif isinstance(node, ast.Assign):
-            targets = [
-                target.id for target in node.targets if isinstance(target, ast.Name)
-            ]
-            for name in targets:
-                if name in names:
-                    found.setdefault(name, []).append(node)
-        elif isinstance(node, ast.AnnAssign):
-            target = node.target
-            if isinstance(target, ast.Name) and target.id in names:
-                found.setdefault(target.id, []).append(node)
-    return found
-
-
-def _node_line_span(node: ast.AST) -> tuple[int, int]:
-    start = getattr(node, "lineno", 1)
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        decorators = getattr(node, "decorator_list", [])
-        if decorators:
-            start = min([start] + [item.lineno for item in decorators])
-    end = getattr(node, "end_lineno", start) or start
-    return start, end
-
-
-def _pure_function_problems(node: ast.AST) -> list[str]:
-    """Strict side-effect-free AST subset for a light-editable function."""
-    problems: list[str] = []
-    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return ["allowed Python symbol is not a function"]
-    if getattr(node, "decorator_list", []):
-        problems.append("decorators are not part of the pure light subset")
-    args = node.args
-    params = {
-        arg.arg
-        for arg in (
-            list(args.posonlyargs)
-            + list(args.args)
-            + list(args.kwonlyargs)
-            + ([args.vararg] if args.vararg else [])
-            + ([args.kwarg] if args.kwarg else [])
-        )
-    }
-
-    def is_local_container_value(value: ast.AST) -> bool:
-        if isinstance(value, (ast.List, ast.Set, ast.Dict)):
-            return True
-        return (
-            isinstance(value, ast.Call)
-            and isinstance(value.func, ast.Name)
-            and value.func.id in PURE_CONTAINER_CONSTRUCTORS
-        )
-
-    assignments_by_name: dict[str, list[ast.AST]] = {}
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Assign) and len(sub.targets) == 1:
-            target = sub.targets[0]
-            if isinstance(target, ast.Name):
-                assignments_by_name.setdefault(target.id, []).append(sub.value)
-    local_containers = {
-        name
-        for name, values in assignments_by_name.items()
-        if name not in params
-        and values
-        and all(is_local_container_value(value) for value in values)
-    }
-    if any(name in PURE_CALL_NAMES for name in params):
-        problems.append(
-            "function parameter shadows an allowlisted pure call name"
-        )
-
-    forbidden_types = (
-        ast.Import,
-        ast.ImportFrom,
-        ast.Global,
-        ast.Nonlocal,
-        ast.ClassDef,
-        ast.FunctionDef,
-        ast.AsyncFunctionDef,
-        ast.Lambda,
-        ast.Await,
-        ast.AsyncFor,
-        ast.AsyncWith,
-        ast.With,
-        ast.Yield,
-        ast.YieldFrom,
-        ast.Delete,
-        ast.NamedExpr,
-        ast.AugAssign,
-    )
-    for sub in ast.walk(node):
-        if sub is node:
-            continue
-        if isinstance(sub, forbidden_types):
-            problems.append(
-                f"disallowed AST construct {type(sub).__name__} in light function"
-            )
-            break
-        if isinstance(sub, ast.Assign):
-            if len(sub.targets) != 1 or not isinstance(sub.targets[0], ast.Name):
-                problems.append(
-                    "only local variable assignments are allowed (no attribute/"
-                    "subscript/global/tuple writes)"
-                )
-                break
-            if sub.targets[0].id in PURE_CALL_NAMES:
-                problems.append(
-                    "local assignment cannot shadow an allowlisted pure call name"
-                )
-                break
-        if isinstance(sub, ast.AnnAssign):
-            if not isinstance(sub.target, ast.Name):
-                problems.append("annotated assignment target must be a local name")
-                break
-        if isinstance(sub, (ast.Attribute, ast.Subscript)):
-            if isinstance(sub.ctx, (ast.Store, ast.Del)):
-                problems.append(
-                    "attribute/subscript assignment or deletion is not allowed"
-                )
-                break
-        if isinstance(sub, ast.Call):
-            func = sub.func
-            if isinstance(func, ast.Name):
-                if func.id not in PURE_CALL_NAMES:
-                    problems.append(f"call to non-pure helper {func.id!r} refused")
-                    break
-            elif isinstance(func, ast.Attribute):
-                if func.attr in PURE_METHOD_NAMES:
-                    continue
-                if (
-                    func.attr in LOCAL_CONTAINER_METHODS
-                    and isinstance(func.value, ast.Name)
-                    and func.value.id in local_containers
-                ):
-                    continue
-                problems.append(
-                    f"call to non-pure method/attribute {func.attr!r} refused"
-                )
-                break
-            else:
-                problems.append("dynamic/indirect call target refused")
-                break
-    return problems
-
-
 def _is_regex_flag_expr(node: ast.AST) -> bool:
     if isinstance(node, ast.Constant) and isinstance(node.value, int):
         return not isinstance(node.value, bool)
@@ -952,34 +689,78 @@ def _is_regex_flag_expr(node: ast.AST) -> bool:
     return False
 
 
-def _regex_constant_problems(node: ast.AST) -> list[str]:
-    problems: list[str] = []
-    if not isinstance(node, ast.Assign):
-        return ["allowed module constant must be a plain assignment"]
-    if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
-        return ["allowed module constant must assign one local name"]
-    value = node.value
-    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+def _is_literal_data(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return node.value is not Ellipsis
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        return isinstance(node.operand, ast.Constant) and isinstance(
+            node.operand.value, (int, float)
+        )
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_literal_data(item) for item in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            (key is None or _is_literal_data(key)) and _is_literal_data(value)
+            for key, value in zip(node.keys, node.values)
+        )
+    return False
+
+
+def _declarative_rhs_problems(node: ast.AST) -> list[str]:
+    if _is_literal_data(node):
         return []
     if (
-        isinstance(value, ast.Call)
-        and isinstance(value.func, ast.Attribute)
-        and isinstance(value.func.value, ast.Name)
-        and value.func.value.id == "re"
-        and value.func.attr == "compile"
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "re"
+        and node.func.attr == "compile"
     ):
-        if not value.args or not (
-            isinstance(value.args[0], ast.Constant)
-            and isinstance(value.args[0].value, str)
+        problems: list[str] = []
+        if node.keywords:
+            problems.append("re.compile keywords are not literal declarative data")
+        if not node.args or not (
+            isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
         ):
-            problems.append("re.compile first argument must be a string literal")
-        for extra in list(value.args[1:]) + [kw.value for kw in value.keywords]:
+            problems.append("re.compile first argument must be a literal string")
+        for extra in node.args[1:]:
             if not _is_regex_flag_expr(extra):
                 problems.append("re.compile flags must be literal flag expressions")
         return problems
     return [
-        "allowed module constant must be a string or re.compile(string[, flags])"
+        "RHS must be pure literal data or re.compile(literal string[, flags])"
     ]
+
+
+def _declarative_ast_view(
+    source: str, allowed_names: Iterable[str]
+) -> tuple[str, dict[str, str], dict[str, tuple[int, int]], list[str]]:
+    """Canonical AST with allowed constant values masked; all else exact."""
+    problems: list[str] = []
+    values: dict[str, str] = {}
+    spans: dict[str, tuple[int, int]] = {}
+    allowed = set(allowed_names)
+    tree = ast.parse(source)
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in allowed
+        ):
+            name = node.targets[0].id
+            if name in values:
+                problems.append(f"duplicate declarative constant assignment {name!r}")
+            problems.extend(
+                f"{name}: {problem}"
+                for problem in _declarative_rhs_problems(node.value)
+            )
+            values[name] = ast.dump(node.value, include_attributes=False)
+            end = node.end_lineno or node.lineno
+            spans[name] = (node.lineno, end)
+            node.value = ast.Constant(value="__LIGHT_ALLOWED_CONSTANT__")
+    return ast.dump(tree, include_attributes=False), values, spans, problems
 
 
 def validate_light_behavior(
@@ -989,7 +770,7 @@ def validate_light_behavior(
     new_source: Optional[str],
     entry: Optional[Mapping[str, object]],
 ) -> list[str]:
-    """Prove the diff stays inside the class's bounded symbols/text rules."""
+    """Prove the diff stays inside the class's declarative/static rules."""
     problems: list[str] = []
     if not entry:
         return [f"{path}: no unified diff section in the complete diff"]
@@ -1012,7 +793,7 @@ def validate_light_behavior(
                     f"{path}: added line carries disallowed token {token!r}"
                 )
         return problems
-    if spec.get("kind") != "python-symbols":
+    if spec.get("kind") != "declarative-python":
         return [f"{path}: unknown light class kind"]
     if old_source is None or new_source is None:
         return [
@@ -1020,66 +801,43 @@ def validate_light_behavior(
         ]
     allowed_names = list(spec["files"][path])  # type: ignore[index]
     try:
-        old_tree = ast.parse(old_source)
-        new_tree = ast.parse(new_source)
+        old_dump, old_values, old_spans, old_problems = _declarative_ast_view(
+            old_source, allowed_names
+        )
+        new_dump, new_values, new_spans, new_problems = _declarative_ast_view(
+            new_source, allowed_names
+        )
     except (SyntaxError, ValueError) as exc:
         return [f"{path}: unparsable Python blob ({exc.__class__.__name__})"]
-    old_nodes = _allowed_symbol_nodes(old_tree, allowed_names)
-    new_nodes = _allowed_symbol_nodes(new_tree, allowed_names)
+    for problem in [*old_problems, *new_problems]:
+        problems.append(f"{path}: {problem}")
+    if old_dump != new_dump:
+        problems.append(
+            f"{path}: executable AST statements differ or symbol kinds changed "
+            "outside the allowed declarative constants"
+        )
     old_covered: set[int] = set()
     new_covered: set[int] = set()
-    for node_list in old_nodes.values():
-        for node in node_list:
-            start, end = _node_line_span(node)
-            old_covered.update(range(start, end + 1))
-    for node_list in new_nodes.values():
-        for node in node_list:
-            start, end = _node_line_span(node)
-            new_covered.update(range(start, end + 1))
+    for start, end in old_spans.values():
+        old_covered.update(range(start, end + 1))
+    for start, end in new_spans.values():
+        new_covered.update(range(start, end + 1))
     for lineno, _ in removed:
         if lineno not in old_covered:
             problems.append(
-                f"{path}: removed line {lineno} is outside the allowed symbols"
+                f"{path}: removed line {lineno} is outside allowed declarative "
+                "constant assignments"
             )
             break
     for lineno, _ in added:
         if lineno not in new_covered:
             problems.append(
-                f"{path}: added line {lineno} is outside the allowed symbols"
+                f"{path}: added line {lineno} is outside allowed declarative "
+                "constant assignments"
             )
             break
-    if problems:
-        return problems
-    touched: set[str] = set()
-    for name, node_list in old_nodes.items():
-        for node in node_list:
-            start, end = _node_line_span(node)
-            if any(start <= line <= end for line, _ in removed):
-                touched.add(name)
-    for name, node_list in new_nodes.items():
-        for node in node_list:
-            start, end = _node_line_span(node)
-            if any(start <= line <= end for line, _ in added):
-                touched.add(name)
-    if not touched:
-        problems.append(f"{path}: no allowed symbol was changed")
-        return problems
-    for name in sorted(touched):
-        nodes = new_nodes.get(name)
-        if not nodes or len(nodes) != 1:
-            problems.append(
-                f"{path}: allowed symbol {name} must still exist exactly once"
-            )
-            continue
-        node = nodes[0]
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for problem in _pure_function_problems(node):
-                problems.append(f"{path}.{name}: {problem}")
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            for problem in _regex_constant_problems(node):
-                problems.append(f"{path}.{name}: {problem}")
-        else:
-            problems.append(f"{path}.{name}: unsupported allowed symbol kind")
+    if old_values == new_values:
+        problems.append(f"{path}: no declarative constant value changed")
     return problems
 
 
@@ -1123,15 +881,145 @@ def _file_exists_at_tip(path: str, *, tip: str, root: Path) -> bool:
     return git_source(path, tip, root) is not None
 
 
+def _record_bound_to_tip(record: Mapping[str, object], tip: str) -> bool:
+    value = record.get("tip", record.get("commit"))
+    return isinstance(value, str) and value.strip() == tip
+
+
+def _record_outcome_value(record: Mapping[str, object]) -> object:
+    value = record.get("outcome")
+    if value is None:
+        value = record.get("status")
+    return value
+
+
+def _validate_supporting_artifact(
+    role: str,
+    record: Mapping[str, object],
+    record_outcome: str,
+    reference: object,
+    *,
+    expected_diff_id: str,
+    expected_tip: str,
+    root: Path,
+    used_support_paths: dict[Path, str],
+    record_paths: set[Path],
+) -> tuple[Optional[Path], list[str]]:
+    problems: list[str] = []
+    resolved = _resolve_existing_file(reference, root)
+    if resolved is None:
+        return None, [
+            f"{role}.reference must name an existing non-empty retained JSON/MD "
+            "supporting artifact"
+        ]
+    if resolved.suffix.lower() not in (".json", ".md"):
+        return None, [f"{role}: supporting artifact must be a .json or .md record"]
+    if resolved in record_paths:
+        return None, [f"{role}: supporting artifact cannot reuse an evidence record"]
+    if resolved in used_support_paths:
+        return None, [
+            f"{role}: supporting artifact is reused from role "
+            f"{used_support_paths[resolved]!r}; distinct artifacts are required"
+        ]
+    used_support_paths[resolved] = role
+    if resolved.suffix.lower() == ".json":
+        try:
+            artifact = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return resolved, [f"{role}: supporting JSON artifact is not valid JSON"]
+        if not isinstance(artifact, dict):
+            return resolved, [f"{role}: supporting JSON artifact must be an object"]
+        if artifact.get("role") != role:
+            problems.append(f"{role}: supporting artifact role mismatch")
+        if artifact.get("diff_id") != expected_diff_id:
+            problems.append(
+                f"{role}: supporting artifact is not bound to reviewed diff_id"
+            )
+        if not _record_bound_to_tip(artifact, expected_tip):
+            problems.append(
+                f"{role}: supporting artifact is not bound to reviewed tip commit"
+            )
+        artifact_outcome = _record_outcome_value(artifact)
+        if (
+            not isinstance(artifact_outcome, str)
+            or artifact_outcome.strip().casefold() != record_outcome
+        ):
+            problems.append(
+                f"{role}: supporting artifact outcome does not match record outcome"
+            )
+        if role == "full_regression_record" and artifact.get("binding") != expected_diff_id:
+            problems.append(
+                f"{role}: supporting artifact binding must equal reviewed diff_id"
+            )
+        if role == "review":
+            author = artifact.get("author")
+            reviewer = artifact.get("reviewer")
+            if not _is_meaningful_text(author) or not _is_meaningful_text(reviewer):
+                problems.append(
+                    f"{role}: supporting review artifact needs author and reviewer"
+                )
+            elif str(author).strip().casefold() == str(reviewer).strip().casefold():
+                problems.append(
+                    f"{role}: supporting review artifact reviewer must differ from author"
+                )
+            elif (
+                str(author).strip() != str(record.get("author", "")).strip()
+                or str(reviewer).strip() != str(record.get("reviewer", "")).strip()
+            ):
+                problems.append(
+                    f"{role}: supporting review artifact identities disagree with record"
+                )
+            verdict = artifact.get("verdict", artifact.get("outcome"))
+            if not isinstance(verdict, str) or verdict.strip().casefold() != "approved":
+                problems.append(
+                    f"{role}: supporting review artifact verdict must be approved"
+                )
+        return resolved, problems
+    # Markdown supporting report: non-empty and carries the bound markers.
+    try:
+        text = resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return resolved, [f"{role}: supporting Markdown artifact is unreadable"]
+    if not text.strip():
+        return resolved, [f"{role}: supporting Markdown artifact is empty"]
+    lowered = text.casefold()
+    if expected_diff_id not in text:
+        problems.append(f"{role}: supporting Markdown artifact lacks reviewed diff_id")
+    if expected_tip not in text:
+        problems.append(f"{role}: supporting Markdown artifact lacks reviewed tip commit")
+    if role.casefold() not in lowered:
+        problems.append(f"{role}: supporting Markdown artifact lacks role marker")
+    if record_outcome not in lowered:
+        problems.append(f"{role}: supporting Markdown artifact lacks outcome marker")
+    if role == "review":
+        author = str(record.get("author", "")).strip()
+        reviewer = str(record.get("reviewer", "")).strip()
+        if author and author not in text:
+            problems.append(f"{role}: supporting Markdown artifact lacks author identity")
+        if reviewer and reviewer not in text:
+            problems.append(
+                f"{role}: supporting Markdown artifact lacks reviewer identity"
+            )
+        if "approved" not in lowered:
+            problems.append(f"{role}: supporting Markdown artifact lacks approval")
+    if role == "full_regression_record":
+        if f"binding: {expected_diff_id}" not in text and expected_diff_id not in text:
+            problems.append(
+                f"{role}: supporting Markdown artifact lacks binding to diff_id"
+            )
+    return resolved, problems
+
+
 def validate_light_evidence(
     evidence: Optional[Mapping[str, object]],
     *,
     expected_diff_id: str,
+    expected_tip: str,
     changed_status: Mapping[str, str],
     tip: str,
     root: Path,
 ) -> tuple[dict, list[str], list[str]]:
-    """Validate bound structured records and independent review verdicts."""
+    """Validate bound structured records, supporting artifacts and review."""
     problems: list[str] = []
     missing: list[str] = []
     normalised: dict = {}
@@ -1179,15 +1067,16 @@ def validate_light_evidence(
             tests.append(path)
     normalised["affected_tests"] = sorted(set(tests))
 
+    record_paths: dict[str, tuple[Path, dict, str]] = {}
     used_record_paths: dict[Path, str] = {}
-    review_record: Optional[dict] = None
+    # Phase 1: load every role record and prove distinct JSON record files.
     for role, allowed_outcomes in LIGHT_RECORD_ROLES.items():
         value = evidence.get(role)
         if not isinstance(value, Mapping):
             fail(role, f"{role} must reference a structured JSON record")
             normalised[role] = {}
             continue
-        outcome = value.get("outcome", value.get("status"))
+        outcome = _record_outcome_value(value)
         if not isinstance(outcome, str) or outcome.strip().casefold() not in allowed_outcomes:
             fail(role, f"{role}.outcome must be one of {allowed_outcomes}")
             normalised[role] = {}
@@ -1195,7 +1084,7 @@ def validate_light_evidence(
         outcome = outcome.strip().casefold()
         reference = value.get("reference")
         resolved = _resolve_existing_file(reference, root)
-        if resolved is None:
+        if resolved is None or resolved.suffix.lower() != ".json":
             fail(
                 role,
                 f"{role}.reference must name an existing non-empty retained JSON record",
@@ -1225,7 +1114,9 @@ def validate_light_evidence(
             fail(role, f"{role} record role does not match {role!r}")
         if record.get("diff_id") != expected_diff_id:
             fail(role, f"{role} record is not bound to this reviewed diff_id")
-        record_outcome = record.get("outcome")
+        if not _record_bound_to_tip(record, expected_tip):
+            fail(role, f"{role} record is not bound to reviewed tip commit {expected_tip}")
+        record_outcome = _record_outcome_value(record)
         if (
             not isinstance(record_outcome, str)
             or record_outcome.strip().casefold() not in allowed_outcomes
@@ -1233,8 +1124,12 @@ def validate_light_evidence(
             fail(role, f"{role} record outcome must be one of {allowed_outcomes}")
         elif record_outcome.strip().casefold() != outcome:
             fail(role, f"{role} record outcome does not match evidence outcome")
-        if not _is_meaningful_text(record.get("reference")):
-            fail(role, f"{role} record lacks a retained reference")
+        if role == "full_regression_record" and record.get("binding") != expected_diff_id:
+            fail(
+                role,
+                "full-regression record binding must equal the reviewed diff_id "
+                "for both recorded and deferred outcomes",
+            )
         if role == "review":
             author = record.get("author")
             reviewer = record.get("reviewer")
@@ -1242,17 +1137,46 @@ def validate_light_evidence(
                 fail(role, "review record needs meaningful author and reviewer")
             elif str(author).strip().casefold() == str(reviewer).strip().casefold():
                 fail(role, "review record reviewer must be independent of author")
-            if isinstance(record, dict):
-                review_record = record
-        if role == "full_regression_record" and outcome == "deferred":
-            if record.get("binding") != expected_diff_id:
-                fail(role, "deferred full-regression record must bind diff_id")
+            if record.get("reviewed_diff_id") != expected_diff_id:
+                fail(role, "review record must bind reviewed_diff_id to reviewed diff")
+            reviewed_commit = record.get("reviewed_commit", record.get("reviewed_tip"))
+            if not isinstance(reviewed_commit, str) or reviewed_commit.strip() != expected_tip:
+                fail(role, "review record must bind reviewed_commit to reviewed tip")
+        record_paths[role] = (resolved, record, outcome)
+
+    # Phase 2: validate each referenced supporting artifact and distinctness.
+    used_support_paths: dict[Path, str] = {}
+    for role, allowed_outcomes in LIGHT_RECORD_ROLES.items():
+        if role not in record_paths:
+            continue
+        resolved, record, outcome = record_paths[role]
+        problems_before = len(problems)
+        reference = record.get("reference")
+        support_path, support_problems = _validate_supporting_artifact(
+            role,
+            record,
+            outcome,
+            reference,
+            expected_diff_id=expected_diff_id,
+            expected_tip=expected_tip,
+            root=root,
+            used_support_paths=used_support_paths,
+            record_paths=set(used_record_paths),
+        )
+        for problem in support_problems:
+            fail(role, problem)
+        if support_problems:
+            normalised[role] = {}
+            continue
+        if len(problems) != problems_before and role not in missing:
+            fail(role, f"{role}: bound evidence validation failed")
         normalised[role] = {
-            "reference": str(reference).strip(),
+            "reference": str(evidence[role].get("reference", "")).strip(),  # type: ignore[union-attr]
             "outcome": outcome,
+            "supporting": str(support_path) if support_path else "",
         }
 
-    # Optional legacy/mirror review fields, when supplied, must agree.
+    review_record = record_paths.get("review", (None, None, None))[1]
     top_author = evidence.get("author")
     top_reviewer = evidence.get("reviewer")
     top_verdict = evidence.get("review_verdict")
@@ -1853,6 +1777,7 @@ def _build_light_plan(
     normalised_evidence, problems, missing = validate_light_evidence(
         evidence,
         expected_diff_id=verified_identity,
+        expected_tip=scope_tip,
         changed_status=scope_status,
         tip=scope_tip,
         root=tree,
@@ -1957,6 +1882,27 @@ def resolve_commit(rev: str, root: Optional[Path] = None) -> Optional[str]:
     return sha if _is_commit_id(sha) and len(sha) >= 40 else None
 
 
+def parse_name_status_z(raw: bytes) -> Optional[dict[str, str]]:
+    """Parse `git diff --name-status -z`; NUL-terminated exact paths only."""
+    if not raw or not raw.endswith(b"\0"):
+        return None
+    tokens = raw[:-1].split(b"\0")
+    if not tokens or len(tokens) % 2:
+        return None
+    status: dict[str, str] = {}
+    for index in range(0, len(tokens), 2):
+        try:
+            code = tokens[index].decode("utf-8")
+            raw_path = tokens[index + 1].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        path = strict_path(raw_path)
+        if not code or path is None or path in status:
+            return None
+        status[path] = code
+    return status
+
+
 def git_light_scope(
     base_rev: str, tip_rev: str, root: Optional[Path] = None
 ) -> Optional[dict]:
@@ -1978,22 +1924,9 @@ def git_light_scope(
     )
     if status_proc is None or status_proc.returncode:
         return None
-    tokens = status_proc.stdout.split(b"\0")
-    if tokens and tokens[-1] == b"":
-        tokens = tokens[:-1]
-    if len(tokens) % 2:
+    status = parse_name_status_z(status_proc.stdout)
+    if status is None:
         return None
-    status: dict[str, str] = {}
-    for index in range(0, len(tokens), 2):
-        try:
-            code = tokens[index].decode("utf-8")
-            raw_path = tokens[index + 1].decode("utf-8")
-        except UnicodeDecodeError:
-            return None
-        path = strict_path(raw_path)
-        if not code or path is None or path in status:
-            return None
-        status[path] = code
     diff_proc = _run_git(
         [
             "diff",

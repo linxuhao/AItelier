@@ -15,24 +15,34 @@ Development uses targeted fast checks and an independent workspace/visual previe
 completion, and the full suite is not paid at every step. The light path is narrow, opt-in and
 conservative — ordinary code is never automatically low-risk.
 
-A change may use `--mode light` only when the caller names one explicit low-risk class:
-`provider-error-classification` (explicit provider/endpoint error classification only),
-`presentational-ui-text` (presentational UI markup/copy/CSS/text only), or
-`local-non-shared-state-edit` (local tool/view state not shared across projects, processes or
-persistence). It must also stay a bounded modification (`M`) of existing files inside that class's
-allowlist plus auxiliary existing pytest/Markdown files, with same-diff traceability
-(`traceability.diff_identity`), and carry: a precise diff, real reproduced failure→fix evidence,
-affected regression test paths, an independent non-author review, short merge smoke/health
-verification, a rollback plan, and a recorded full-regression obligation to be batched later. Merge
-is rollback-ready. The full regression is concentrated later by time or accumulated change.
+A change may use `--mode light` only with two resolved, distinct base and tip commits, the complete
+unfiltered base..tip status and full diff digest, and exact agreement with the declared changed
+paths (omitted/extra paths, added/deleted/renamed files including new tests, and affected-test
+bypasses are refused). It must stay a bounded modification (`M`) of existing files inside one
+explicit low-risk class: `provider-error-classification` (only named pure classification symbols in
+`core/ai_router.py` and `core/llm_quota.py`; retry/failover policy, routing, imports and
+`AIGateway` are outside), `presentational-ui-text` (only static stylesheets `web/src/app.css` and
+`cli/tui/styles.tcss`), or `local-non-shared-state-edit` (only named local completion-display
+symbols in `cli/completer.py`). Auxiliary paths are existing modified pytest files and
+non-executable documentation (`docs/*.md`, `design/*.md`, `tests/README.md`, `README.md`);
+prompt templates and `AGENTS.md` are excluded. Globs are path-component-safe.
+
+Same-diff evidence binds `diff_id` and `reviewed_diff_id` to
+`traceability.diff_identity`: a `failure_reproduction` outcome `reproduced_before_fix` and a
+`smoke_verification` outcome `passed` each referencing an existing non-empty retained file,
+affected modified pytest files from the complete diff, meaningful distinct `author`/`reviewer` with
+`review_verdict` `approved`, `rollback_plan` status `available`, and `full_regression_record`
+status `recorded`. Negative placeholders, failed outcomes and nonexistent references are refused.
+Merge keeps short smoke/health verification and is rollback-ready; the full regression is
+concentrated later by time or accumulated change.
 
 High-risk changes always keep the full strict gate: State data writes, auth/security/permission,
 persistence migrations, cross-project concurrency/scheduling, deployment mechanisms, and any scope
-that is unknown, unbounded or expanding (including added, deleted or renamed files, such as a new
-test file). The existing real quiescence, owner, identity and resource protections are unchanged.
+that is unknown, unbounded or expanding. The existing real quiescence, owner, identity and resource
+protections are unchanged.
 
-Emergency service recovery may use the same short gate and must record the full regression
-afterward; if that regression is red, diagnose the failure or roll back.
+Emergency service recovery may use the same short gate with the same evidence bar; it must record
+the full regression afterward, and if that regression is red, diagnose the failure or roll back.
 - A change to `integrations/aitelier-driver` needs `npm test` in that folder as well, on a machine
   with Claude Code: the image has no `claude`.
 - Take top-level `final/`, `logs/` and `reports/` out of a candidate branch before it is merged.

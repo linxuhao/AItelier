@@ -171,25 +171,68 @@ def preview_ledger_path(state_root: Path) -> Path:
     return Path(state_root) / "preview-slots.sqlite3"
 
 
+def preview_fence_path(state_root: Path) -> Path:
+    return Path(state_root) / "preview-slots.lock"
+
+
+def _preview_alias_error(preview_path: Path, formals: list[tuple[str, Path]],
+                         preview_label: str) -> None:
+    """Refuse preview path aliases of formal files by text/path/inode."""
+    preview_pairs = (
+        str(preview_path),
+        os.path.abspath(str(preview_path)),
+        os.path.realpath(str(preview_path)),
+    )
+    try:
+        pst = os.stat(preview_path)
+    except OSError:
+        pst = None
+    for formal_label, formal_path in formals:
+        formal = Path(formal_path)
+        formal_pairs = (
+            str(formal),
+            os.path.abspath(str(formal)),
+            os.path.realpath(str(formal)),
+        )
+        if any(a == b for a, b in zip(preview_pairs, formal_pairs)):
+            raise PreviewError(
+                "config_invalid",
+                f"preview {preview_label} path aliases {formal_label}",
+                blocked_by="not_authorized")
+        if pst is not None:
+            try:
+                fst = os.stat(formal)
+            except OSError:
+                fst = None
+            if fst is not None and (fst.st_dev, fst.st_ino) == \
+                    (pst.st_dev, pst.st_ino):
+                raise PreviewError(
+                    "config_invalid",
+                    f"preview {preview_label} aliases {formal_label} by identity",
+                    blocked_by="not_authorized")
+
+
 def validate_preview_ledger_isolation(state_root: Path,
-                                      formal_owners_db: Path | None) -> Path:
-    """Validate preview SQLite ledger path before any preview DB effect."""
-    ledger = preview_ledger_path(state_root)
+                                      formal_owners_db: Path | None,
+                                      deployment_lock: Path | None = None,
+                                      fence_path: Path | None = None,
+                                      ledger_path: Path | None = None) -> Path:
+    """Validate preview ledger/fence paths before any preview open/lock."""
+    ledger = (Path(ledger_path) if ledger_path is not None
+              else preview_ledger_path(state_root))
+    fence = (Path(fence_path) if fence_path is not None
+             else preview_fence_path(state_root))
+    formals: list[tuple[str, Path]] = []
+    if formal_owners_db is not None:
+        formals.append(("formal owners database", Path(formal_owners_db)))
+    if deployment_lock is not None:
+        formals.append(("formal deployment lock", Path(deployment_lock)))
     try:
         from .envelope import validate_no_symlink_ancestors
         validate_no_symlink_ancestors(ledger, include_self=False)
-        if formal_owners_db is not None:
-            formal = Path(formal_owners_db)
-            path_pairs = (
-                (str(ledger), str(formal)),
-                (os.path.abspath(str(ledger)), os.path.abspath(str(formal))),
-                (os.path.realpath(str(ledger)), os.path.realpath(str(formal))),
-            )
-            if any(a == b for a, b in path_pairs):
-                raise PreviewError(
-                    "config_invalid",
-                    "preview slot ledger path aliases formal owners database",
-                    blocked_by="not_authorized")
+        validate_no_symlink_ancestors(fence, include_self=False)
+        _preview_alias_error(ledger, formals, "slot ledger")
+        _preview_alias_error(fence, formals, "slot fence")
         try:
             lst = os.lstat(ledger)
         except FileNotFoundError:
@@ -355,7 +398,8 @@ def load_config() -> Config:
         raise PreviewError("config_invalid", "log tail bytes must be >= 0",
                            blocked_by="not_authorized")
     deployment_lock = _formal_path(lock, "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK")
-    validate_preview_ledger_isolation(state_root, formal_owners_db)
+    validate_preview_ledger_isolation(state_root, formal_owners_db,
+                                      deployment_lock)
     return Config(
         state_root=state_root,
         authorized_roots=roots,

@@ -308,17 +308,75 @@ CREATE TABLE IF NOT EXISTS queue (
 """
 
 
+def _has_formal_owners_table(conn: sqlite3.Connection) -> bool:
+    """SQLite table identifiers are case-insensitive; detect any casing."""
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    for row in rows:
+        name = row[0]
+        if isinstance(name, str) and name.casefold() == "render_owners":
+            return True
+    return False
+
+
 class SlotLedger:
     def __init__(self, cfg: Config):
         self.cfg = cfg
 
     def _validate_ledger_isolation(self) -> None:
         validate_preview_ledger_isolation(
-            self.cfg.state_root, getattr(self.cfg, "formal_owners_db", None))
+            self.cfg.state_root,
+            getattr(self.cfg, "formal_owners_db", None),
+            getattr(self.cfg, "deployment_lock", None),
+            fence_path=Path(self.cfg.fence_path),
+            ledger_path=Path(self.cfg.ledger_path))
 
     def _ensure_root(self) -> None:
         self._validate_ledger_isolation()
         write_private_dir(self.cfg.state_root)
+
+    def _reject_formal_owners_schema_file(self) -> None:
+        """Read-only schema check before any rw open/chmod of the ledger."""
+        ledger = Path(self.cfg.ledger_path)
+        try:
+            lst = os.lstat(ledger)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise PreviewError(
+                "config_invalid",
+                f"preview slot ledger path is unsafe: {exc.strerror or exc}",
+                blocked_by="not_authorized") from exc
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or \
+                lst.st_nlink != 1:
+            raise PreviewError(
+                "config_invalid",
+                "preview slot ledger path must be a private regular file",
+                blocked_by="not_authorized")
+        if lst.st_size == 0:
+            return
+        uri = "file:" + urllib.parse.quote(str(ledger)) + "?mode=ro"
+        conn = None
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+            if _has_formal_owners_table(conn):
+                raise PreviewError(
+                    "config_invalid",
+                    "preview slot ledger contains formal render_owners table; refusing alias",
+                    blocked_by="not_authorized")
+        except PreviewError:
+            raise
+        except sqlite3.Error as exc:
+            raise PreviewError(
+                "config_invalid",
+                f"preview slot ledger is not a valid SQLite database: {exc}",
+                blocked_by="not_authorized") from exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _prepare_ledger_file(self) -> None:
         ledger = Path(self.cfg.ledger_path)
@@ -385,6 +443,7 @@ class SlotLedger:
 
     def _connect(self) -> sqlite3.Connection:
         self._validate_ledger_isolation()
+        self._reject_formal_owners_schema_file()
         self._prepare_ledger_file()
         try:
             conn = sqlite3.connect(self.cfg.ledger_path, timeout=5.0)
@@ -423,10 +482,7 @@ class SlotLedger:
     def _init_locked(self, conn: sqlite3.Connection) -> None:
         # Never create preview tables in a DB that already carries the formal
         # owners ledger schema (alias/identity safety even via hardlinks/binds).
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' "
-            "AND name='render_owners' LIMIT 1").fetchone()
-        if row is not None:
+        if _has_formal_owners_table(conn):
             raise PreviewError(
                 "config_invalid",
                 "preview slot ledger contains formal render_owners table; refusing alias",
@@ -902,6 +958,7 @@ class SlotLedger:
 
     def release_session_slots(self, session_id: str, reason: str) -> int:
         self._validate_ledger_isolation()
+        self._reject_formal_owners_schema_file()
         if not self.cfg.ledger_path.exists():
             return 0
         with self._fence():
@@ -931,6 +988,7 @@ class SlotLedger:
 
     def clear_session_queue(self, session_id: str) -> None:
         self._validate_ledger_isolation()
+        self._reject_formal_owners_schema_file()
         if not self.cfg.ledger_path.exists():
             return
         with self._fence():

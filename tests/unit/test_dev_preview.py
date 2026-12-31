@@ -7348,3 +7348,481 @@ def test_rollback_material_failure_message_says_not_preserved(harness, monkeypat
     assert ei3.value.extra.get("rollback_material_preserved") is False
     assert "rollback material not preserved" in ei3.value.detail
     assert "rollback material not preserved" in str(ei3.value)
+
+
+def test_formal_yield_rollback_running_source_failure_has_no_process_residual(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "formal-yield-rollback",
+                     {"label.txt": "old"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    st0 = read_state(harness, sid)
+    old_pids = [p["pid"] for p in st0["runtime"]["processes"]]
+    assert old_pids and all(pid_alive(p) for p in old_pids)
+    (repo / "label.txt").write_text("new")
+    real_apply = sess.apply_sync
+    real_formal = sess.check_formal_demand
+    real_restore = sess.restore_snapshot
+    armed = {"formal": False}
+
+    def apply_then_arm_formal(*a, **kw):
+        out = real_apply(*a, **kw)
+        armed["formal"] = True
+        return out
+
+    def formal_after_apply(cfg_):
+        if armed["formal"]:
+            return {"formal_demand": True,
+                    "blocked_by": "formal_render_owner",
+                    "owner_kind": "active", "owner_id": "formal-yield",
+                    "detail": "formal demand immediately after source apply"}
+        return real_formal(cfg_)
+
+    def fail_restore(backups):
+        return ["injected source restore failure"]
+
+    monkeypatch.setattr(sess, "apply_sync", apply_then_arm_formal)
+    monkeypatch.setattr(sess, "check_formal_demand", formal_after_apply)
+    monkeypatch.setattr(sess, "restore_snapshot", fail_restore)
+    ctx = sess.CommandContext(cfg, "reload")
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_reload(ctx, SimpleNamespace(session_id=sid,
+                                             reuse_cache=False))
+    monkeypatch.setattr(sess, "apply_sync", real_apply)
+    monkeypatch.setattr(sess, "check_formal_demand", real_formal)
+    monkeypatch.setattr(sess, "restore_snapshot", real_restore)
+    assert ei.value.code == "reload_rollback_failed"
+    assert ei.value.extra.get("rollback_material_preserved") is True
+    assert ei.value.needs_reconciliation is True
+    assert all(not pid_alive(p) for p in old_pids)
+    st = read_state(harness, sid)
+    assert st["generation"] == 1
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("rollback_failed") is True
+    assert st["runtime"].get("last_stop_ok") is True
+    assert not st["runtime"].get("residual_unconfirmed")
+    assert not st["runtime"].get("residual_processes")
+    assert not st["runtime"].get("residual_records")
+    marker = st.get("rollback_reconciliation")
+    assert marker and marker.get("rollback_material_preserved") is True
+    assert (sd / "source" / "label.txt").read_text() == "new"
+    for _ in range(2):
+        cp = cli(harness, "stop", sid)
+        stop_env = parse_single(cp)
+        assert cp.returncode == 0 and stop_env["ok"] is True
+        assert stop_env["result"]["stopped"] is True
+        assert stop_env["result"]["residual_processes"] == []
+    cp = cli(harness, "reload", sid)
+    blocked = parse_single(cp)
+    assert cp.returncode != 0 and blocked["ok"] is False
+    assert blocked["refusal"]["code"] == "source_reconciliation_required"
+    assert blocked["refusal"]["blocked_by"] == "owner_lost_requires_reconciliation"
+    assert "residual" not in blocked["refusal"]["detail"]
+    assert read_state(harness, sid)["generation"] == 1
+    mat = Path(marker["rollback_material"]) / "rollback_material"
+    meta = json.loads((mat / "backups.json").read_text())
+    for entry in meta["backups"]:
+        if entry.get("had_prev") and entry.get("file"):
+            Path(entry["dest"]).write_bytes((mat / entry["file"]).read_bytes())
+    assert (sd / "source" / "label.txt").read_text() == "old"
+    cp = cli(harness, "reload", sid)
+    env = parse_single(cp)
+    assert cp.returncode == 0 and env["ok"] is True
+    assert env["source"]["generation"] == 2
+    assert "rollback_reconciliation" not in read_state(harness, sid)
+    assert read_state(harness, sid)["runtime"]["state"] == "running"
+
+
+def test_preview_paths_never_alias_formal_owners_or_deployment_lock(
+        harness, monkeypatch, tmp_path):
+    from dataclasses import replace
+    from aitelier.dev_preview import config as cfgmod
+    from aitelier.dev_preview.config import PreviewError
+    from aitelier.dev_preview.slots import SlotLedger
+
+    base = _inproc_cfg(monkeypatch, harness)
+
+    def assert_unchanged(path: Path, data: bytes, mode: int) -> None:
+        assert path.read_bytes() == data
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+
+    def direct_fence_refuses(cfg_bad, targets):
+        opened = []
+        real_open = os.open
+
+        def spy_open(path, flags, *a, **kw):
+            if any(os.path.abspath(str(path)) == os.path.abspath(str(t))
+                   for t in targets):
+                opened.append(str(path))
+            return real_open(path, flags, *a, **kw)
+
+        monkeypatch.setattr(os, "open", spy_open)
+        try:
+            with pytest.raises(PreviewError) as ei:
+                with SlotLedger(cfg_bad)._fence():
+                    pass
+        finally:
+            monkeypatch.setattr(os, "open", real_open)
+        assert ei.value.code == "config_invalid"
+        assert ei.value.blocked_by == "not_authorized"
+        assert opened == []
+
+    # 1) Explicit deployment lock used as preview fence path.
+    fence_root = tmp_path / "dep-lock-as-fence"
+    fence_root.mkdir()
+    fence = fence_root / "preview-slots.lock"
+    fence.write_bytes(b"FORMAL-DEPLOYMENT-LOCK\n")
+    fence.chmod(0o644)
+    fdata, fmode = fence.read_bytes(), stat.S_IMODE(fence.stat().st_mode)
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_STATE_ROOT", str(fence_root))
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK", str(fence))
+    opened = []
+    real_open = os.open
+
+    def spy_load_open(path, flags, *a, **kw):
+        if os.path.abspath(str(path)) in (os.path.abspath(str(fence)),
+                                          os.path.abspath(str(fence))):
+            opened.append(str(path))
+        return real_open(path, flags, *a, **kw)
+
+    monkeypatch.setattr(os, "open", spy_load_open)
+    try:
+        with pytest.raises(PreviewError) as eil:
+            cfgmod.load_config()
+    finally:
+        monkeypatch.setattr(os, "open", real_open)
+    assert eil.value.code == "config_invalid"
+    assert opened == []
+    assert_unchanged(fence, fdata, fmode)
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(fence_root),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(fence)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert_unchanged(fence, fdata, fmode)
+    direct_fence_refuses(
+        replace(base, state_root=fence_root, deployment_lock=fence), [fence])
+    assert_unchanged(fence, fdata, fmode)
+
+    # 2) Explicit deployment lock used as preview ledger path.
+    ledger_root = tmp_path / "dep-lock-as-ledger"
+    ledger_root.mkdir()
+    dep_ledger = ledger_root / "preview-slots.sqlite3"
+    dep_ledger.write_bytes(b"FORMAL-DEPLOYMENT-LOCK-LEDGER\n")
+    dep_ledger.chmod(0o644)
+    ldata, lmode = dep_ledger.read_bytes(), stat.S_IMODE(dep_ledger.stat().st_mode)
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(ledger_root),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(dep_ledger)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert_unchanged(dep_ledger, ldata, lmode)
+    assert not (ledger_root / "preview-slots.lock").exists()
+    cfg_bad = replace(base, state_root=ledger_root, deployment_lock=dep_ledger)
+    with pytest.raises(PreviewError) as eid:
+        SlotLedger(cfg_bad).acquire(
+            session_id="dp_" + "5" * 16, generation=1, action="look",
+            timeout=1, cancel_check=lambda: False,
+            formal_check=lambda: {"formal_demand": False})
+    assert eid.value.code == "config_invalid"
+    assert_unchanged(dep_ledger, ldata, lmode)
+    assert not (ledger_root / "preview-slots.lock").exists()
+
+    # 3) Formal owners database used as preview fence path.
+    owners_root = tmp_path / "owners-as-fence"
+    owners_root.mkdir()
+    owners_lock = owners_root / "deployment-admission.lock"
+    owners_lock.write_bytes(b"DERIVED-LOCK")
+    owners_fence_db = owners_root / "preview-slots.lock"
+    create_formal_db(owners_fence_db)
+    owners_fence_db.chmod(0o644)
+    odata, omode = (owners_fence_db.read_bytes(),
+                    stat.S_IMODE(owners_fence_db.stat().st_mode))
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(owners_root),
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(owners_fence_db),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(owners_lock)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert_unchanged(owners_fence_db, odata, omode)
+    assert "slots" not in {
+        r[0] for r in sqlite3.connect(owners_fence_db).execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    direct_fence_refuses(
+        replace(base, state_root=owners_root, formal_owners_db=owners_fence_db,
+                deployment_lock=owners_lock), [owners_fence_db])
+    assert_unchanged(owners_fence_db, odata, omode)
+
+    # 4) Symlinked preview fence target is the formal deployment lock.
+    sym_root = tmp_path / "sym-fence-formal-lock"
+    sym_root.mkdir()
+    sym_lock = sym_root / "deployment-admission.lock"
+    sym_lock.write_bytes(b"SYMLINK-FORMAL-LOCK\n")
+    sym_lock.chmod(0o644)
+    sdata, smode = sym_lock.read_bytes(), stat.S_IMODE(sym_lock.stat().st_mode)
+    os.symlink(str(sym_lock), str(sym_root / "preview-slots.lock"))
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(sym_root),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(sym_lock)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert_unchanged(sym_lock, sdata, smode)
+    direct_fence_refuses(
+        replace(base, state_root=sym_root, deployment_lock=sym_lock), [sym_lock])
+    assert_unchanged(sym_lock, sdata, smode)
+
+    # 5) Hardlinked preview fence target is a formal owners database.
+    hard_root = tmp_path / "hard-fence-formal-owners"
+    hard_root.mkdir()
+    hard_formal = tmp_path / "hard-formal"
+    hard_formal.mkdir()
+    hard_db = hard_formal / "owners.sqlite3"
+    create_formal_db(hard_db)
+    hard_lock = hard_formal / "deployment-admission.lock"
+    hard_lock.write_bytes(b"HARD-FORMAL-LOCK")
+    hdata, hmode = hard_db.read_bytes(), stat.S_IMODE(hard_db.stat().st_mode)
+    os.link(str(hard_db), str(hard_root / "preview-slots.lock"))
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(hard_root),
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(hard_db),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(hard_lock)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert_unchanged(hard_db, hdata, hmode)
+    direct_fence_refuses(
+        replace(base, state_root=hard_root, formal_owners_db=hard_db,
+                deployment_lock=hard_lock), [hard_db])
+    assert_unchanged(hard_db, hdata, hmode)
+
+    # 6) Derived default deployment lock path (no explicit override) alias.
+    derived_root = tmp_path / "derived-lock-state"
+    derived_root.mkdir()
+    derived_formal = tmp_path / "derived-formal"
+    derived_formal.mkdir()
+    derived_db = derived_formal / "owners.sqlite3"
+    create_formal_db(derived_db)
+    derived_lock = derived_formal / "deployment-admission.lock"
+    derived_lock.write_bytes(b"DERIVED-DEFAULT-LOCK\n")
+    derived_lock.chmod(0o644)
+    ddata, dmode = derived_lock.read_bytes(), stat.S_IMODE(derived_lock.stat().st_mode)
+    os.symlink(str(derived_lock), str(derived_root / "preview-slots.lock"))
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(derived_root),
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(derived_db),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": None})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert_unchanged(derived_lock, ddata, dmode)
+
+    # 7) Hardlinked preview ledger target is the formal deployment lock.
+    hl_ledger_root = tmp_path / "hard-ledger-formal-lock"
+    hl_ledger_root.mkdir()
+    hl_formal = tmp_path / "hard-ledger-formal"
+    hl_formal.mkdir()
+    hl_db = hl_formal / "owners.sqlite3"
+    create_formal_db(hl_db)
+    hl_lock = hl_formal / "deployment-admission.lock"
+    hl_lock.write_bytes(b"HARD-LEDGER-FORMAL-LOCK\n")
+    hl_lock.chmod(0o644)
+    hldata, hlmode = hl_lock.read_bytes(), stat.S_IMODE(hl_lock.stat().st_mode)
+    os.link(str(hl_lock), str(hl_ledger_root / "preview-slots.sqlite3"))
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(hl_ledger_root),
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(hl_db),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(hl_lock)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert_unchanged(hl_lock, hldata, hlmode)
+
+
+def test_stop_invalid_preview_ledger_still_stops_owned_processes(harness, tmp_path):
+    repo = make_repo(harness["authorized"], "stop-invalid-ledger",
+                     {"label.txt": "sil"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    cp = cli(harness, "look", sid)
+    assert cp.returncode == 0
+    st0 = read_state(harness, sid)
+    pids = [p["pid"] for p in st0["runtime"]["processes"]]
+    assert pids and all(pid_alive(p) for p in pids)
+    ledger = harness["state"] / "preview-slots.sqlite3"
+    assert ledger.is_file()
+    ledger.unlink()
+    for suffix in ("-wal", "-shm"):
+        extra = Path(str(ledger) + suffix)
+        if extra.exists():
+            extra.unlink()
+    create_formal_db(ledger)
+    ledger.chmod(0o644)
+    lbytes = ledger.read_bytes()
+    lmode = stat.S_IMODE(ledger.stat().st_mode)
+    lmtime = ledger.stat().st_mtime_ns
+    cp = cli(harness, "stop", sid)
+    env = parse_single(cp)
+    assert cp.returncode == 0 and env["ok"] is True
+    assert env["status"] == "stopped"
+    res = env["result"]
+    assert res["stopped"] is True and res["residual_processes"] == []
+    assert res["ledger_cleanup_ok"] is False
+    assert res["ledger_refusal"]["code"] == "config_invalid"
+    assert all(not pid_alive(p) for p in pids)
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "stopped"
+    assert st["runtime"]["processes"] == []
+    assert not st["runtime"].get("residual_unconfirmed")
+    assert ledger.read_bytes() == lbytes
+    assert stat.S_IMODE(ledger.stat().st_mode) == lmode
+    assert ledger.stat().st_mtime_ns == lmtime
+    conn = sqlite3.connect(ledger)
+    try:
+        tabs = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+    assert tabs == {"render_owners"}
+    # Repeated stop remains idempotent and still never mutates the ledger.
+    cp = cli(harness, "stop", sid)
+    env2 = parse_single(cp)
+    assert cp.returncode == 0 and env2["ok"] is True
+    assert env2["result"]["already_stopped"] is True
+    assert env2["result"]["ledger_cleanup_ok"] is False
+    assert ledger.read_bytes() == lbytes
+    assert stat.S_IMODE(ledger.stat().st_mode) == lmode
+    assert ledger.stat().st_mtime_ns == lmtime
+
+    # Corrupt non-SQLite regular ledger also must not block owned cleanup.
+    sid2, _ = start_session(harness, repo)
+    st1 = read_state(harness, sid2)
+    pids2 = [p["pid"] for p in st1["runtime"]["processes"]]
+    assert pids2 and all(pid_alive(p) for p in pids2)
+    ledger.write_bytes(b"not a sqlite database\n")
+    ledger.chmod(0o644)
+    cbytes = ledger.read_bytes()
+    cmode = stat.S_IMODE(ledger.stat().st_mode)
+    cp = cli(harness, "stop", sid2)
+    env3 = parse_single(cp)
+    assert cp.returncode == 0 and env3["ok"] is True
+    assert env3["result"]["stopped"] is True
+    assert env3["result"]["ledger_cleanup_ok"] is False
+    assert env3["result"]["ledger_refusal"]["code"] == "config_invalid"
+    assert all(not pid_alive(p) for p in pids2)
+    assert read_state(harness, sid2)["runtime"]["state"] == "stopped"
+    assert ledger.read_bytes() == cbytes
+    assert stat.S_IMODE(ledger.stat().st_mode) == cmode
+
+
+def test_observation_runtime_death_preserves_concurrent_evidence_sequence(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "seq-death", {"label.txt": "seq"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    shots_before = len(evidence_shots(harness, sid))
+    real_stop = sess.HeartbeatThread.stop
+    fired = {"n": 0}
+
+    def stop_advance_then_die(self):
+        real_stop(self)
+        if fired["n"] == 0:
+            fired["n"] += 1
+            with sess.session_lock(sd):
+                cur = json.loads((sd / "state.json").read_text())
+                cur["evidence_seq"] = 3
+                sess.save_state(sd, cur)
+            cur = json.loads((sd / "state.json").read_text())
+            sess.stop_runtime(cfg, cur["runtime"], "simulated_death",
+                              session_dir=sd, session_id=sid,
+                              display=(cur["runtime"] or {}).get("display"))
+
+    monkeypatch.setattr(sess.HeartbeatThread, "stop", stop_advance_then_die)
+    ctx = sess.CommandContext(cfg, "look")
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_look(ctx, SimpleNamespace(session_id=sid, timeout=None))
+    monkeypatch.setattr(sess.HeartbeatThread, "stop", real_stop)
+    assert fired["n"] == 1
+    assert ei.value.code == "runtime_absent"
+    assert len(evidence_shots(harness, sid)) == shots_before
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "stopped"
+    assert st["evidence_seq"] == 3
+    rows = read_slots(harness)
+    assert all(r["status"] != "active" for r in rows)
+
+
+def test_preview_ledger_formal_table_detection_is_case_insensitive(
+        tmp_path, harness, monkeypatch):
+    from dataclasses import replace
+    from aitelier.dev_preview import slots as slots_mod
+    from aitelier.dev_preview.config import PreviewError
+    from aitelier.dev_preview.slots import SlotLedger
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    real_connect = sqlite3.connect
+    for i, table in enumerate(("RENDER_OWNERS", "Render_Owners",
+                               "render_owners")):
+        root = tmp_path / f"case-ledger-{i}"
+        root.mkdir()
+        db = root / "preview-slots.sqlite3"
+        conn = real_connect(db)
+        try:
+            conn.executescript(f'CREATE TABLE "{table}" (owner_id TEXT PRIMARY KEY)')
+            conn.commit()
+        finally:
+            conn.close()
+        db.chmod(0o644)
+        data = db.read_bytes()
+        mode = stat.S_IMODE(db.stat().st_mode)
+        cfgc = replace(cfg, state_root=root)
+        with pytest.raises(PreviewError) as ei:
+            SlotLedger(cfgc).acquire(
+                session_id="dp_" + "6" * 16, generation=1, action="look",
+                timeout=1, cancel_check=lambda: False,
+                formal_check=lambda: {"formal_demand": False})
+        assert ei.value.code == "config_invalid"
+        assert db.read_bytes() == data
+        assert stat.S_IMODE(db.stat().st_mode) == mode
+        conn = real_connect(db)
+        try:
+            tabs = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            conn.close()
+        assert tabs == {table}
+
+    # In-memory substitutes with mixed-case formal table names.
+    for i, table in enumerate(("RENDER_OWNERS", "Render_Owners")):
+        uri = f"file:case_mem_probe_{i}?mode=memory&cache=shared"
+        keeper = real_connect(uri, uri=True)
+        keeper.row_factory = sqlite3.Row
+        keeper.executescript(f'CREATE TABLE "{table}" (owner_id TEXT PRIMARY KEY)')
+        keeper.commit()
+        root = tmp_path / f"case-mem-{i}"
+        root.mkdir()
+        cfgc = replace(cfg, state_root=root)
+
+        def fake_connect(*a, _uri=uri, **kw):
+            return real_connect(_uri, uri=True)
+
+        monkeypatch.setattr(slots_mod.sqlite3, "connect", fake_connect)
+        try:
+            with pytest.raises(PreviewError) as ei2:
+                SlotLedger(cfgc).acquire(
+                    session_id="dp_" + "7" * 16, generation=1, action="look",
+                    timeout=1, cancel_check=lambda: False,
+                    formal_check=lambda: {"formal_demand": False})
+        finally:
+            monkeypatch.setattr(slots_mod.sqlite3, "connect", real_connect)
+            tabs2 = {r[0] for r in keeper.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            keeper.close()
+        assert ei2.value.code == "config_invalid"
+        assert tabs2 == {table}

@@ -1134,6 +1134,7 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
 
     def rollback(reason_code: str, *, formal: dict | None = None
                  ) -> tuple[list[str], bool]:
+        nonlocal old_stop_attempted, old_stopped, old_stop_res
         errors: list[str] = []
         residual_records: list = list(launch_residual_records)
         residual_procs: list = list(launch_residual_procs)
@@ -1203,6 +1204,12 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
                     sr = stop_runtime(cfg, old_runtime, "formal_demand_parked",
                                       session_dir=sdir, session_id=sid,
                                       display=old_runtime.get("display"))
+                    old_stop_attempted = True
+                    old_stop_res = sr
+                    old_stopped = bool(sr.get("stopped"))
+                    if not old_stopped:
+                        residual_records.extend(sr.get("residual_records") or [])
+                        residual_procs.extend(sr.get("residual_processes") or [])
                     nrt = apply_stop_result(old_runtime, sr, park_reason, "parked")
                     if not sr.get("stopped"):
                         nrt["parked_reason"] = park_reason
@@ -2181,7 +2188,6 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
 
             def final_check():
                 if ctx.cancel is not None and ctx.cancel.is_set():
-                    session["evidence_seq"] = seq_before
                     _stop_observation_runtime(
                         ctx, session, sdir, expected, "cancelled",
                         expected_revision)
@@ -2213,7 +2219,6 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                     new_rt["mode"] = fresh_rt2.get("mode") or \
                         session.get("runtime_mode") or "windowed"
                     session["runtime"] = new_rt
-                    session["evidence_seq"] = seq_before
                     _bump_lifecycle(session)
                     save_state(sdir, session)
                     ctx.session = session
@@ -2303,7 +2308,6 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                 new_rt["mode"] = fresh_rt2.get("mode") or \
                     session.get("runtime_mode") or "windowed"
                 session["runtime"] = new_rt
-                session["evidence_seq"] = seq_before
                 _bump_lifecycle(session)
                 save_state(sdir, session)
                 ctx.session = session
@@ -2631,6 +2635,8 @@ def cmd_stop(ctx: CommandContext, args) -> dict:
     session, sdir = load_session(cfg, args.session_id)
     ctx.requested_session = args.session_id
     ctx.session = session
+    ledger_refusal = None
+    released = 0
     with session_lock(sdir):
         _fresh_state(sdir, session)
         ctx.session = session
@@ -2638,8 +2644,6 @@ def cmd_stop(ctx: CommandContext, args) -> dict:
         already_stopped = (not rt.get("processes") and
                            not has_residual_records(rt) and
                            rt.get("state") in ("stopped", "parked"))
-        released = ctx.ledger.release_session_slots(session["session_id"], "stopped")
-        ctx.ledger.clear_session_queue(session["session_id"])
         stop_res = stop_runtime(cfg, rt, "stopped", session_dir=sdir,
                                 session_id=session["session_id"],
                                 display=rt.get("display"))
@@ -2649,12 +2653,37 @@ def cmd_stop(ctx: CommandContext, args) -> dict:
         _bump_lifecycle(session)
         save_state(sdir, session)
         ctx.session = session
+        # Stop cleanup must not be blocked by an invalid/refused preview ledger;
+        # process ownership and truthful persistent state come first.
+        try:
+            released = ctx.ledger.release_session_slots(session["session_id"],
+                                                         "stopped")
+        except PreviewError as exc:
+            ledger_refusal = exc
+        except Exception as exc:
+            ledger_refusal = PreviewError(
+                "ledger_cleanup_failed",
+                f"preview ledger cleanup failed: {type(exc).__name__}",
+                status="failed", blocked_by="preview_render_slot")
+        if ledger_refusal is None:
+            try:
+                ctx.ledger.clear_session_queue(session["session_id"])
+            except PreviewError as exc:
+                ledger_refusal = exc
+            except Exception as exc:
+                ledger_refusal = PreviewError(
+                    "ledger_cleanup_failed",
+                    f"preview ledger cleanup failed: {type(exc).__name__}",
+                    status="failed", blocked_by="preview_render_slot")
     result = {
         "stopped": stop_res["stopped"],
         "already_stopped": bool(already_stopped),
         "released_slots": released,
         "residual_processes": stop_res["residual_processes"],
+        "ledger_cleanup_ok": ledger_refusal is None,
     }
+    if ledger_refusal is not None:
+        result["ledger_refusal"] = ledger_refusal.refusal()
     if not stop_res["stopped"]:
         raise PreviewError("residual_processes",
                            "stop could not confirm owned processes exited",

@@ -90,6 +90,7 @@ python scripts/gate_modes.py --mode targeted --changed tests/unit/test_gate_mode
 | Mode | Jobs (in order) | Measured wall seconds |
 |---|---|---|
 | `targeted` (rules below) | `affected-tests`, plus `whole-tree-guards` unless the diff is existing pytest test files | affected-tests: 7 s; whole-tree-guards: 148 s — whole-container wall, measured 2026-12-01 at commit `3a3d3b0fba` |
+| `light` (named narrow low-risk class + same-diff evidence; rules below) | `affected-tests` (explicit affected/regression pytest files); short smoke/health and rollback at merge; full regression deferred and recorded | affected-tests: 8 s — whole-container wall, measured 2026-12-31 at base `80607bccb` (55 rows in `tests/unit/test_gate_modes_plan.py`) |
 | `merge` / `full` | `python-tree` | python-tree: 4760 s in one container (2026-11-30, tree `e9463014`); 1670 s whole-container wall as the slowest of four concurrent single-worker shards (2026-12-01, tree `d1fca7a537`, load average 4.6-8.5 with up to seven such containers on the host at once) |
 
 Every job entry is `{name, argv, why}`. The argv are:
@@ -155,6 +156,46 @@ deleted or renamed; and git positively reports status `M` for every changed
 path. A path git does not report (untracked, for example) is not proven and
 keeps the guards, as does any other doubt. `merge` and `full` keep the whole
 Python selection; nothing is deselected, skipped or made conditional.
+
+Light rule (risk-tiered development gate, owner-approved 2026-12-31):
+development uses targeted fast checks and an independent workspace/visual
+preview; after completion, review; the full suite is not run at every step. The
+`light` path is opt-in and conservative — ordinary code is never automatically
+low-risk. It is accepted only when the caller names one explicit bounded
+low-risk class: `provider-error-classification` (explicit provider/endpoint
+error classification only), `presentational-ui-text` (presentational UI
+markup, copy, CSS or text formatting only), or
+`local-non-shared-state-edit` (local tool/view state not shared across
+projects, processes or persistence). Every changed path must be an existing-file
+modification (`M`) inside that class's allowlist, or an auxiliary existing
+pytest file or Markdown file; an empty, unsafe, unknown or over-limit
+(>8 paths) scope is refused. Added, deleted or renamed files — including a new
+test file — and paths outside the declared class are scope expansion and are
+refused. High-risk categories always refuse `light` and prescribe `full`:
+State data writes, auth/security/permission, persistence migrations,
+cross-project concurrency/scheduling, and deployment mechanisms; the existing
+real quiescence, owner, identity and resource protections are unchanged.
+
+A light plan also requires same-diff evidence:
+`diff_id` equal to `traceability.diff_identity`, a real reproduced failure→fix
+record (`failure_reproduction`), affected regression test paths
+(`affected_tests`), an `author` and a different `reviewer` (independent
+non-author review), `smoke_verification` (short merge smoke/health check),
+`rollback_plan` (rollback-ready merge), and `full_regression_record` (the full
+regression obligation concentrated later by time or accumulated change). The
+plan's `affected-tests` job lists the changed and evidence-named pytest files
+explicitly, with no deselection. Emergency service recovery may use the same
+short gate with `--emergency-recovery`; it records the full regression
+afterward and, if that regression is red, diagnoses or rolls back. Every plan
+(`targeted`, `light`, `merge`, `full`) carries `traceability` with mode, base,
+tip, changed paths, diff identity and classification reasons, so evidence,
+review and the commit/diff cannot drift apart. Existing `targeted`, `merge` and
+`full` jobs, refusal shapes and guards are unchanged.
+
+```bash
+# light plan request (prints JSON; never runs pytest)
+python scripts/gate_modes.py --mode light --risk-class local-non-shared-state-edit --changed scripts/gate_modes.py
+```
 
 ## Parallel runs (pytest-xdist)
 

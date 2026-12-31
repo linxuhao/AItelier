@@ -1844,18 +1844,23 @@ def test_slot_lease_heartbeat_and_reclamation(harness):
     assert cp.returncode == 0
     sd = session_dir(harness, sid)
 
-    # heartbeat renews a short lease past its nominal expiry while active.
-    env_hb = {"AITELIER_PREVIEW_LEASE_SEC": "3.0",
-              "AITELIER_PREVIEW_HEARTBEAT_SEC": "0.2"}
+    # Heartbeat renews a short lease past its nominal expiry while active.
+    # Keep enough lease/play margin that a loaded host scheduling stall does
+    # not legitimately expire the lease or finish the play before assertions.
+    env_hb = {"AITELIER_PREVIEW_LEASE_SEC": "8.0",
+              "AITELIER_PREVIEW_HEARTBEAT_SEC": "0.2",
+              "AITELIER_DEV_PREVIEW_ACTION_TIMEOUT_SEC": "30"}
     slow = subprocess.Popen(
         [sys.executable, "-m", "aitelier.dev_preview", "play", sid, "--actions",
-         json.dumps([{"type": "wait_frames", "frames": 600}])],
+         json.dumps([{"type": "wait_frames", "frames": 600},
+                     {"type": "wait_frames", "frames": 600}])],
         cwd=str(REPO_ROOT), env={**harness["env"], **env_hb},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     try:
         wait_until(lambda: any(r["status"] == "active" for r in read_slots(harness)))
         first = [r for r in read_slots(harness) if r["status"] == "active"][0]
-        time.sleep(3.3)  # longer than nominal 3.0s lease
+        lease_wait = max(0.0, first["lease_expires_at"] - time.time()) + 0.3
+        time.sleep(lease_wait)  # longer than nominal 8.0s lease
         row = [r for r in read_slots(harness) if r["status"] == "active"][0]
         assert row["lease_expires_at"] > first["lease_expires_at"]
         assert row["heartbeat_at"] > first["heartbeat_at"]
@@ -1864,7 +1869,7 @@ def test_slot_lease_heartbeat_and_reclamation(harness):
         assert cp.returncode != 0 and busy["refusal"]["code"] == "slot_busy"
         assert all(r["status"] != "owner_lost" for r in read_slots(harness))
     finally:
-        slow.communicate(timeout=15)
+        slow.communicate(timeout=30)
     assert slow.returncode == 0
 
     # Expired row whose recorded process is proven gone (same boot) is reclaimed.

@@ -122,23 +122,54 @@ def _canonical_path(raw) -> Path:
     return Path(os.path.realpath(os.fspath(raw), strict=False))
 
 
+def _strip_trailing_dot_components(text: str) -> str:
+    """Drop trailing '/.' equivalents so they cannot hide an endpoint symlink."""
+    current = text
+    while True:
+        stripped = current.rstrip("/")
+        if not stripped:
+            return "/" if current.startswith("/") else "."
+        if stripped == ".":
+            return "."
+        if stripped.endswith("/."):
+            current = stripped[:-2]
+            continue
+        return stripped
+
+
 def _path_with_physical_parent(raw) -> Path:
     """Resolve symlink/.. ancestors physically, keeping the final component.
 
     The parent chain follows existing symlinks and ``..`` exactly as kernel
     path resolution does, while the final component stays visible to endpoint
     O_NOFOLLOW/lstat checks (e.g. refusal of a symlinked state root/fence).
+    Trailing '/.' components are stripped first so they cannot hide a final
+    symlink or turn a refused symlink root into its target directory.
     """
     text = os.fspath(raw)
-    stripped = text.rstrip("/")
-    if not stripped:
-        return _canonical_path(text or ".")
+    stripped = _strip_trailing_dot_components(text)
+    if stripped == ".":
+        return _canonical_path(".")
     if stripped == "/":
         return Path("/")
     parent, name = os.path.split(stripped)
     if name in ("", ".", ".."):
         return _canonical_path(stripped)
     return Path(os.path.join(os.path.realpath(parent or ".", strict=False), name))
+
+
+def _path_alias_forms(raw) -> set[Path]:
+    """All canonical/lexical endpoint forms a configured path can denote."""
+    forms: set[Path] = set()
+    try:
+        forms.add(_path_with_physical_parent(raw))
+    except (OSError, ValueError):
+        pass
+    try:
+        forms.add(_canonical_path(raw))
+    except (OSError, ValueError):
+        pass
+    return forms
 
 
 @dataclass(frozen=True)
@@ -203,15 +234,17 @@ def preview_fence_path(state_root: Path) -> Path:
 
 def _preview_alias_error(preview_path: Path, formals: list[tuple[str, Path]],
                          preview_label: str) -> None:
-    """Refuse preview path aliases of formal files by canonical path/inode."""
-    preview_canonical = _canonical_path(preview_path)
+    """Refuse preview path aliases of formal files by canonical/lexical path or inode."""
+    preview_forms = _path_alias_forms(preview_path)
     try:
         pst = os.stat(preview_path)
     except OSError:
         pst = None
     for formal_label, formal_path in formals:
         formal = Path(formal_path)
-        if preview_canonical == _canonical_path(formal):
+        formal_forms = _path_alias_forms(formal)
+        if preview_forms & formal_forms or \
+                _canonical_path(preview_path) == _canonical_path(formal):
             raise PreviewError(
                 "config_invalid",
                 f"preview {preview_label} path aliases {formal_label}",
@@ -243,14 +276,18 @@ def _preview_path_entries(ledger: Path, fence: Path) -> list[tuple[str, Path]]:
 def _same_parent_sidecar(preview_base: Path, formal: Path) -> bool:
     """True if formal is in the preview dir and named like its sidecar."""
     try:
-        preview_canonical = _canonical_path(preview_base)
-        formal_canonical = _canonical_path(formal)
-        if preview_canonical.parent != formal_canonical.parent:
-            return False
-        base = preview_canonical.name
-        name = formal_canonical.name
-        return (name == base or name.startswith(base + "-") or
-                name.startswith(base + "."))
+        preview_forms = _path_alias_forms(preview_base)
+        formal_forms = _path_alias_forms(formal)
+        for preview_form in preview_forms:
+            for formal_form in formal_forms:
+                if preview_form.parent != formal_form.parent:
+                    continue
+                base = preview_form.name
+                name = formal_form.name
+                if (name == base or name.startswith(base + "-") or
+                        name.startswith(base + ".")):
+                    return True
+        return False
     except OSError:
         return False
 
@@ -385,17 +422,20 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
                                f"{name} must be a valid file path",
                                blocked_by="not_authorized")
         try:
-            p = _canonical_path(text)
+            # Keep the lexical endpoint (e.g. owners.sqlite3 symlink) so
+            # default sibling lock derivation matches the formal harness, while
+            # resolving symlink/.. ancestors physically.
+            p = _path_with_physical_parent(text)
             from .envelope import validate_no_symlink_ancestors
+            validate_no_symlink_ancestors(p, include_self=False)
             try:
                 st = os.stat(p)
-                if not stat.S_ISREG(st.st_mode):
-                    raise PreviewError("config_invalid",
-                                       f"{name} must be a regular file path",
-                                       blocked_by="not_authorized")
-                validate_no_symlink_ancestors(p, include_self=True)
             except FileNotFoundError:
-                validate_no_symlink_ancestors(p, include_self=False)
+                st = None
+            if st is not None and not stat.S_ISREG(st.st_mode):
+                raise PreviewError("config_invalid",
+                                   f"{name} must be a regular file path",
+                                   blocked_by="not_authorized")
         except PreviewError:
             raise
         except OSError as exc:
@@ -422,7 +462,7 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
             text = str(raw)
             if text.strip() and "\x00" not in text:
                 try:
-                    return _canonical_path(text)
+                    return _path_with_physical_parent(text)
                 except (TypeError, ValueError, OSError):
                     pass
             return Path("/nonexistent-preview-formal-path")

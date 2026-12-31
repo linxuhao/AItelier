@@ -197,7 +197,8 @@ def check_formal_demand(cfg: Config) -> dict:
     reasons: list[str] = []
     db = cfg.formal_owners_db
     try:
-        st = os.lstat(db)
+        validate_no_symlink_ancestors(db, include_self=False)
+        st = os.stat(db)
     except OSError:
         st = None
     if st is None or not stat.S_ISREG(st.st_mode):
@@ -231,17 +232,17 @@ def check_formal_demand(cfg: Config) -> dict:
     lock = cfg.deployment_lock
     try:
         validate_no_symlink_ancestors(lock, include_self=False)
-        lst = os.lstat(lock)
+        lst = os.stat(lock)
     except OSError:
         lst = None
-    if lst is None or stat.S_ISLNK(lst.st_mode) or \
-            not stat.S_ISREG(lst.st_mode):
+    if lst is None or not stat.S_ISREG(lst.st_mode):
         reasons.append("deployment-admission fence missing or unreadable (fail-closed)")
     else:
         fd = None
         try:
-            fd = os.open(str(lock),
-                         os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            # The formal harness opens the lexical lock endpoint, following an
+            # endpoint symlink while ancestor symlinks stay refused.
+            fd = os.open(str(lock), os.O_RDONLY | os.O_CLOEXEC)
             fst = os.fstat(fd)
             if not stat.S_ISREG(fst.st_mode) or \
                     (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):

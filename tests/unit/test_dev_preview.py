@@ -8449,6 +8449,8 @@ def test_watcher_formal_park_enospc_save_still_attempts_ledger_cleanup(
     assert cli(harness, "look", sid).returncode == 0
     token = "watcher-enospc-test-token-123456"
     monkeypatch.setenv("AITELIER_DEV_PREVIEW_WATCH_TOKEN", token)
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE",
+                       str(time.monotonic() + 5.0))
     calls = {"release": 0, "clear": 0}
     orig_rel = slots_mod.SlotLedger.release_session_slots
     orig_clr = slots_mod.SlotLedger.clear_session_queue
@@ -9132,6 +9134,10 @@ def test_watcher_env_forwards_start_wait_and_short_registration_deadline(
         harness, monkeypatch, tmp_path):
     from aitelier.dev_preview import runtime as rt
 
+    from dataclasses import replace
+    import math
+    from aitelier.dev_preview.config import PreviewError
+
     cfg = _inproc_cfg(monkeypatch, harness,
                       AITELIER_DEV_PREVIEW_START_WAIT_SEC="0.25")
     sdir = tmp_path / "short-watch-registration"
@@ -9152,6 +9158,10 @@ def test_watcher_env_forwards_start_wait_and_short_registration_deadline(
     rec = rt.start_watcher(cfg, sdir, sid)
     try:
         assert captured["env"]["AITELIER_DEV_PREVIEW_START_WAIT_SEC"] == "0.25"
+        forwarded_deadline = float(
+            captured["env"]["AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE"])
+        assert math.isfinite(forwarded_deadline)
+        assert forwarded_deadline >= t0 and forwarded_deadline <= t0 + 1.0
         assert captured["cwd"] == str(sdir / "tmp")
         deadline = time.monotonic() + 5.0
         while pid_alive(rec["pid"]) and time.monotonic() < deadline:
@@ -9166,6 +9176,9 @@ def test_watcher_env_forwards_start_wait_and_short_registration_deadline(
                 os.kill(rec["pid"], signal.SIGKILL)
             except OSError:
                 pass
+    nonfinite = replace(cfg, start_wait_sec=float("nan"))
+    with pytest.raises(PreviewError):
+        rt.start_watcher(nonfinite, sdir, sid)
 
 
 def test_watcher_registration_deadline_rejects_delayed_wakeup_and_slow_load(
@@ -9193,6 +9206,8 @@ def test_watcher_registration_deadline_rejects_delayed_wakeup_and_slow_load(
     for raw_wait in ("0.25", "5"):
         monkeypatch.setenv("AITELIER_DEV_PREVIEW_START_WAIT_SEC", raw_wait)
         clock = Clock(200.0)
+        monkeypatch.setenv("AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE",
+                           str(200.0 + float(raw_wait)))
         monkeypatch.setattr(sess.time, "monotonic", clock.monotonic)
         monkeypatch.setattr(sess.time, "sleep", clock.sleep)
         monkeypatch.setattr(sess, "_watch_load_registered",
@@ -9208,6 +9223,7 @@ def test_watcher_registration_deadline_rejects_delayed_wakeup_and_slow_load(
 
     # A sleep that wakes past the deadline cannot accept registration.
     monkeypatch.setenv("AITELIER_DEV_PREVIEW_START_WAIT_SEC", "5")
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE", "305.0")
     clock = Clock(300.0)
     clock.jump_to = 311.0
     monkeypatch.setattr(sess.time, "monotonic", clock.monotonic)
@@ -9231,6 +9247,7 @@ def test_watcher_registration_deadline_rejects_delayed_wakeup_and_slow_load(
     assert len(calls) == 1  # never loaded/accepted after the delayed wakeup
 
     # A slow registration read that completes past the deadline is rejected.
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE", "405.0")
     clock = Clock(400.0)
     monkeypatch.setattr(sess.time, "monotonic", clock.monotonic)
     monkeypatch.setattr(sess.time, "sleep", clock.sleep)
@@ -9245,3 +9262,197 @@ def test_watcher_registration_deadline_rejects_delayed_wakeup_and_slow_load(
     assert rc != 0
     assert json.loads(out.strip().splitlines()[-1])["refusal"]["code"] == \
         "not_authorized"
+
+    # Missing/invalid/non-finite deadlines fail closed even when a late
+    # registration would otherwise be visible at child startup 100.26.
+    for raw_deadline in (None, "", "not-a-number", "nan", "inf", "-inf", "100.25"):
+        clock = Clock(100.26)
+        monkeypatch.setattr(sess.time, "monotonic", clock.monotonic)
+        monkeypatch.setattr(sess.time, "sleep", clock.sleep)
+        if raw_deadline is None:
+            monkeypatch.delenv(
+                "AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE", raising=False)
+        else:
+            monkeypatch.setenv(
+                "AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE", raw_deadline)
+        formal_calls = []
+        loaded = []
+        monkeypatch.setattr(
+            sess, "_watch_load_registered",
+            lambda *a, **kw: loaded.append(1) or {"session_id": sid})
+        monkeypatch.setattr(
+            sess, "check_formal_demand",
+            lambda *a, **kw: formal_calls.append(1) or {"formal_demand": False})
+        rc = sess.watch_main([sid])
+        out = capsys.readouterr().out
+        assert rc != 0, raw_deadline
+        assert json.loads(out.strip().splitlines()[-1])["refusal"]["code"] == \
+            "not_authorized"
+        assert formal_calls == [] and loaded == [], raw_deadline
+
+
+def test_owners_db_symlink_preserves_lexical_lock_discovery_and_watcher(
+        harness, monkeypatch, tmp_path):
+    from aitelier.dev_preview.config import load_config
+    from aitelier.dev_preview.slots import check_formal_demand
+
+    root = tmp_path / "owners-symlink-formal"
+    formal = root / "formal"
+    store = root / "store"
+    formal.mkdir(parents=True)
+    store.mkdir()
+    store_db = store / "owners.sqlite3"
+    create_formal_db(store_db)
+    owners_link = formal / "owners.sqlite3"
+    owners_link.symlink_to(store_db)
+    dep_lock = formal / "deployment-admission.lock"
+    dep_lock.write_bytes(b"")
+    render_lock = formal / "render-effect.lock"
+    render_lock.write_bytes(b"")
+
+    for k, v in harness["env"].items():
+        monkeypatch.setenv(k, str(v))
+    monkeypatch.delenv("AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB", raising=False)
+    monkeypatch.setenv("GODOT_LIFECYCLE_DB", str(owners_link))
+    monkeypatch.delenv("AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK", raising=False)
+    monkeypatch.delenv("GODOT_DEPLOYMENT_LOCK", raising=False)
+    monkeypatch.delenv("GODOT_RENDER_EFFECT_LOCK", raising=False)
+    cfg = load_config()
+    assert cfg.formal_owners_db == owners_link
+    assert cfg.deployment_lock == dep_lock
+    assert cfg.render_effect_lock == render_lock
+    assert check_formal_demand(cfg)["formal_demand"] is False
+
+    override = {
+        "GODOT_LIFECYCLE_DB": str(owners_link),
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": None,
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": None,
+        "GODOT_DEPLOYMENT_LOCK": None,
+        "GODOT_RENDER_EFFECT_LOCK": None,
+    }
+    repo = make_repo(harness["authorized"], "owners-symlink-watch",
+                     {"label.txt": "osym"})
+    sid, _ = start_session(harness, repo, **override)
+    sd = session_dir(harness, sid)
+    st = read_state(harness, sid)
+    watcher = next(p for p in st["runtime"]["processes"]
+                   if p["role"] == "watcher")
+    watcher_pid = watcher["pid"]
+    raw = Path(f"/proc/{watcher_pid}/environ").read_bytes()
+    wenv = {}
+    for part in raw.split(b"\x00"):
+        if b"=" in part:
+            k, v = part.split(b"=", 1)
+            wenv[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+    # Lexical endpoint is forwarded so default sibling lock discovery matches
+    # the formal harness, not the symlink target /store directory.
+    assert wenv["AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB"] == str(owners_link)
+    assert wenv["GODOT_LIFECYCLE_DB"] == str(owners_link)
+    assert wenv["AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK"] == str(dep_lock)
+    assert wenv["GODOT_DEPLOYMENT_LOCK"] == str(dep_lock)
+    assert wenv["GODOT_RENDER_EFFECT_LOCK"] == str(render_lock)
+
+    # Holding the actual lexical formal deployment lock produces demand.
+    fd = os.open(str(dep_lock), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        demand = check_formal_demand(cfg)
+        assert demand["formal_demand"] is True
+        assert demand["deployment_fence_held"] is True
+        assert demand["owners_ledger_readable"] is True
+        wait_until(lambda: read_state(harness, sid)["runtime"]["state"] ==
+                   "parked", timeout=8)
+        wait_until(lambda: not pid_alive(watcher_pid), timeout=8)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    parked = read_state(harness, sid)
+    assert parked["runtime"]["processes"] == []
+    formal_clear(store_db)
+
+
+def test_trailing_dot_components_do_not_bypass_endpoint_symlink_refusal(
+        harness, monkeypatch, tmp_path):
+    from aitelier.dev_preview import runtime as rt
+
+    # State root symlink with trailing '/.' variants is refused identically.
+    real_state = tmp_path / "dot-real-state"
+    real_state.mkdir()
+    link_state = tmp_path / "dot-link-state"
+    link_state.symlink_to(real_state)
+    for raw in (str(link_state), str(link_state) + "/.",
+                str(link_state) + "/./", str(link_state) + "/./.",
+                str(link_state) + "/././"):
+        cp = cli(harness, "health", env_override={
+            "AITELIER_DEV_PREVIEW_STATE_ROOT": raw})
+        env = parse_single(cp)
+        assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid", raw
+
+    # Export templates symlink with trailing '/.' is still refused, never copied.
+    shared = tmp_path / "dot-templates-real"
+    shared.mkdir()
+    (shared / "version.txt").write_text("4.7.2.stable")
+    (shared / "web_release.zip").write_bytes(b"dot-template")
+    shared_before = tree_snapshot(shared)
+    link_tpl = tmp_path / "dot-templates-link"
+    link_tpl.symlink_to(shared)
+    for idx, suffix in enumerate(("/.", "/./", "/./.")):
+        cfg = _inproc_cfg(
+            monkeypatch, harness,
+            AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR=str(link_tpl) + suffix)
+        assert cfg.export_templates_dir == str(link_tpl)
+        home = tmp_path / f"dot-tpl-home-{idx}"
+        assert rt.prepare_web_templates(cfg, home) is None
+        assert not home.exists()
+        assert tree_snapshot(shared) == shared_before
+
+
+def test_start_cleans_up_when_watcher_registration_is_late(
+        harness, monkeypatch):
+    from types import SimpleNamespace
+    import secrets
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview import runtime as rt
+    from aitelier.dev_preview.config import PreviewError
+
+    cfg = _inproc_cfg(monkeypatch, harness,
+                      AITELIER_DEV_PREVIEW_START_WAIT_SEC="0.3")
+    repo = make_repo(harness["authorized"], "late-watch-registration",
+                     {"label.txt": "lw"})
+    spawned = []
+
+    def late_start(cfg_, sdir_, sid_):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(2)",
+             sys.executable, "aitelier.dev_preview", "_watch", sid_],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, process_group=0)
+        rec = rt._record_process("watcher", proc, proc.pid)
+        rec["watcher_token"] = secrets.token_hex(16)
+        spawned.append(proc.pid)
+        return rec
+
+    stop_calls = []
+    real_stop = sess.stop_runtime
+
+    def spy_stop(cfg_, runtime_, reason_="stopped", **kw):
+        stop_calls.append((reason_, [p.get("pid") for p in
+                                     runtime_.get("processes", [])]))
+        return real_stop(cfg_, runtime_, reason_, **kw)
+
+    monkeypatch.setattr(sess, "start_watcher", late_start)
+    monkeypatch.setattr(sess, "stop_runtime", spy_stop)
+    ctx = sess.CommandContext(cfg, "start")
+    args = SimpleNamespace(project="project-a", attempt="attempt-a",
+                           worktree=str(repo), untracked="include-nonignored",
+                           runtime="windowed", reuse_cache=False)
+    with pytest.raises(PreviewError) as ei:
+        sess.cmd_start(ctx, args)
+    assert ei.value.code == "runtime_start_failed"
+    assert stop_calls and stop_calls[0][0] == "runtime_start_failed"
+    assert spawned and not pid_alive(spawned[0])
+    sid = ctx.session["session_id"]
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "failed"
+    assert st["runtime"].get("processes") == []
+    assert not st["runtime"].get("residual_unconfirmed")

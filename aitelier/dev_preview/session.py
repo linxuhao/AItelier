@@ -24,8 +24,9 @@ from .config import Config, PreviewError, load_config
 from .envelope import (base_envelope, bounded_state, bounded_text,
                        emit_envelope, envelope_line_bytes, json_bytes,
                        open_private_lock_file, sanitize_text, sha256_bytes,
-                       sha256_file, utc_iso, write_exclusive_file,
-                       write_private_dir, write_private_file)
+                       sha256_file, utc_iso, validate_no_symlink_ancestors,
+                       write_exclusive_file, write_private_dir,
+                       write_private_file)
 from .runtime import (RequestCancelled, _unseal_and_remove, apply_stop_result,
                       cache_identity, compile_staged, has_residual_records,
                       install_probe, make_request, parse_png_size,
@@ -414,6 +415,11 @@ def _launch_runtime(cfg: Config, sdir: Path, session_id: str, generation: int,
     runtime = start_runtime(cfg, sdir, session_id, generation, mode)
     try:
         watcher = start_watcher(cfg, sdir, session_id)
+        registration_deadline = watcher.pop("_registration_deadline", None)
+        if registration_deadline is None:
+            registration_deadline = time.monotonic() + float(cfg.start_wait_sec)
+        if not math.isfinite(float(registration_deadline)):
+            registration_deadline = None
     except BaseException as exc:
         stop_res = stop_runtime(cfg, runtime, "runtime_start_failed",
                                 session_dir=sdir, session_id=session_id,
@@ -455,6 +461,8 @@ def _launch_runtime(cfg: Config, sdir: Path, session_id: str, generation: int,
             err.extra["residual_records"] = stop_res.get("residual_records") or []
             err.needs_reconciliation = True
         raise err
+    if registration_deadline is not None:
+        runtime["_registration_deadline"] = registration_deadline
     return runtime
 
 
@@ -809,6 +817,11 @@ def cmd_start(ctx: CommandContext, args) -> dict:
             save_state(sdir, session)
             ctx.session = session
             raise
+        registration_deadline = runtime.pop("_registration_deadline", None)
+        if registration_deadline is None and any(
+                isinstance(p, dict) and p.get("role") == "watcher"
+                for p in (runtime.get("processes") or [])):
+            registration_deadline = time.monotonic() + float(cfg.start_wait_sec)
         session["runtime"] = runtime
         _bump_lifecycle(session)
         try:
@@ -851,6 +864,25 @@ def cmd_start(ctx: CommandContext, args) -> dict:
                 status="failed", blocked_by="runtime_absent",
                 extra={"cleanup_confirmed": True,
                        "residuals_persisted": persisted}) from save_exc
+        if registration_deadline is not None:
+            try:
+                _confirm_watcher_registered(cfg, runtime, sdir, sid,
+                                            registration_deadline)
+            except PreviewError as reg_exc:
+                stop_res = stop_runtime(
+                    cfg, runtime, "runtime_start_failed", session_dir=sdir,
+                    session_id=sid, display=runtime.get("display"))
+                if not stop_res.get("stopped"):
+                    reg_exc.extra["residual_processes"] = \
+                        stop_res.get("residual_processes") or []
+                    reg_exc.extra["residual_records"] = \
+                        stop_res.get("residual_records") or []
+                    reg_exc.needs_reconciliation = True
+                session["runtime"] = _failed_runtime_from_exc(reg_exc, mode)
+                _bump_lifecycle(session)
+                save_state(sdir, session)
+                ctx.session = session
+                raise
         ctx.session = session
     env = base_envelope(cfg, "start", ctx.operation_id, session=session)
     env["result"] = {
@@ -1419,6 +1451,13 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
             raise _ReloadFormal(formal)
         try:
             new_runtime = _launch_runtime(cfg, sdir, sid, target_gen, mode)
+            new_registration_deadline = new_runtime.pop(
+                "_registration_deadline", None)
+            if new_registration_deadline is None and any(
+                    isinstance(p, dict) and p.get("role") == "watcher"
+                    for p in (new_runtime.get("processes") or [])):
+                new_registration_deadline = \
+                    time.monotonic() + float(cfg.start_wait_sec)
         except BaseException as launch_exc:
             extra = getattr(launch_exc, "extra", {}) or {}
             launch_residual_records.extend(extra.get("residual_records") or [])
@@ -1437,6 +1476,9 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
         session.pop("rollback_reconciliation", None)
         _bump_lifecycle(session)
         save_state(sdir, session)
+        if new_registration_deadline is not None:
+            _confirm_watcher_registered(cfg, new_runtime, sdir, sid,
+                                        new_registration_deadline)
         ctx.session = session
         return {
             "changed": bool(bump_generation), "restarted": True,
@@ -1811,6 +1853,13 @@ def _ensure_runtime_for_observation(ctx: CommandContext, session: dict,
             try:
                 restored = _launch_runtime(cfg, sdir, sid,
                                            int(session["generation"]), mode)
+                restored_registration_deadline = restored.pop(
+                    "_registration_deadline", None)
+                if restored_registration_deadline is None and any(
+                        isinstance(p, dict) and p.get("role") == "watcher"
+                        for p in (restored.get("processes") or [])):
+                    restored_registration_deadline = \
+                        time.monotonic() + float(cfg.start_wait_sec)
             except PreviewError as exc:
                 session["runtime"] = _failed_runtime_from_exc(exc, mode)
                 _bump_lifecycle(session)
@@ -1857,6 +1906,26 @@ def _ensure_runtime_for_observation(ctx: CommandContext, session: dict,
                     status="failed", blocked_by="runtime_absent",
                     extra={"cleanup_confirmed": True,
                            "residuals_persisted": persisted}) from save_exc
+            if restored_registration_deadline is not None:
+                try:
+                    _confirm_watcher_registered(
+                        cfg, restored, sdir, sid,
+                        restored_registration_deadline)
+                except PreviewError as reg_exc:
+                    stop_res = stop_runtime(
+                        cfg, restored, "runtime_start_failed", session_dir=sdir,
+                        session_id=sid, display=restored.get("display"))
+                    if not stop_res.get("stopped"):
+                        reg_exc.extra["residual_processes"] = \
+                            stop_res.get("residual_processes") or []
+                        reg_exc.extra["residual_records"] = \
+                            stop_res.get("residual_records") or []
+                        reg_exc.needs_reconciliation = True
+                    session["runtime"] = _failed_runtime_from_exc(reg_exc, mode)
+                    _bump_lifecycle(session)
+                    save_state(sdir, session)
+                    ctx.session = session
+                    raise
             ctx.session = session
             return copy.deepcopy(restored)
         if rt.get("state") == "running":
@@ -2959,28 +3028,123 @@ def _watch_load_registered(cfg: Config, sid: str, token: str) -> dict | None:
     return fresh
 
 
-def _watch_registration_deadline(cfg: Config) -> float:
-    """Absolute registration deadline from parent start/config."""
-    deadline = time.monotonic() + float(cfg.start_wait_sec)
+def _watch_registration_ack_path(session_dir: Path) -> Path:
+    return Path(session_dir) / "tmp" / "watcher-registration.json"
+
+
+def _write_watch_registration_ack(cfg: Config, sid: str, token: str) -> None:
+    path = _watch_registration_ack_path(cfg.sessions_dir / sid)
+    write_private_file(path, json_bytes({
+        "registered": True,
+        "session_id": sid,
+        "pid": os.getpid(),
+        "token": token,
+    }))
+
+
+def _watch_registration_ack_matches(path: Path, sid: str,
+                                    watcher: dict) -> bool:
+    fd = -1
+    try:
+        validate_no_symlink_ancestors(path, include_self=True)
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return False
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(4096)
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if not isinstance(data, dict):
+        return False
+    return (data.get("registered") is True and
+            data.get("session_id") == sid and
+            data.get("pid") == watcher.get("pid") and
+            data.get("token") == watcher.get("watcher_token"))
+
+
+def _confirm_watcher_registered(cfg: Config, runtime: dict, sdir: Path,
+                                sid: str, deadline: float) -> None:
+    """Require explicit watcher registration confirmation before success."""
+    watcher = next((p for p in (runtime.get("processes") or [])
+                    if isinstance(p, dict) and p.get("role") == "watcher"),
+                   None)
+    if watcher is None:
+        raise PreviewError(
+            "runtime_start_failed", "watcher process record is missing",
+            status="failed", blocked_by="runtime_absent")
+    ack_path = _watch_registration_ack_path(sdir)
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            raise PreviewError(
+                "runtime_start_failed",
+                "watcher registration did not complete before deadline",
+                status="failed", blocked_by="runtime_absent")
+        if _watch_registration_ack_matches(ack_path, sid, watcher):
+            if time.monotonic() >= deadline:
+                raise PreviewError(
+                    "runtime_start_failed",
+                    "watcher registration completed after deadline",
+                    status="failed", blocked_by="runtime_absent")
+            if watcher_alive(runtime, cfg, sdir, sid):
+                return
+            raise PreviewError(
+                "runtime_start_failed",
+                "watcher exited before registration confirmation",
+                status="failed", blocked_by="runtime_absent")
+        if not watcher_alive(runtime, cfg, sdir, sid):
+            raise PreviewError(
+                "runtime_start_failed",
+                "watcher exited before registration completed",
+                status="failed", blocked_by="runtime_absent")
+        now = time.monotonic()
+        if now >= deadline:
+            raise PreviewError(
+                "runtime_start_failed",
+                "watcher registration did not complete before deadline",
+                status="failed", blocked_by="runtime_absent")
+        time.sleep(min(0.02, max(0.0, deadline - now)))
+        if time.monotonic() >= deadline:
+            raise PreviewError(
+                "runtime_start_failed",
+                "watcher registration did not complete before deadline",
+                status="failed", blocked_by="runtime_absent")
+
+
+def _watch_registration_deadline(cfg: Config) -> float | None:
+    """Required absolute registration deadline forwarded by the parent."""
     raw = os.environ.get("AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE")
-    if raw:
-        try:
-            parent_deadline = float(raw)
-        except ValueError:
-            parent_deadline = None
-        if parent_deadline is not None and math.isfinite(parent_deadline):
-            deadline = min(deadline, parent_deadline)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        deadline = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(deadline):
+        return None
     return deadline
 
 
 def _await_watch_registration(cfg: Config, sid: str, token: str) -> dict | None:
-    """Wait for registration using the configured absolute start deadline.
+    """Wait for registration using the required absolute parent deadline.
 
     The deadline is checked before sleeping, immediately after waking, and
     again immediately before accepting a loaded registration record so a
-    delayed wakeup or slow read can never authorize past the deadline.
+    delayed wakeup, slow read, or missing/invalid deadline can never
+    authorize past the deadline.
     """
     deadline = _watch_registration_deadline(cfg)
+    if deadline is None:
+        return None
     while True:
         now = time.monotonic()
         if now >= deadline:
@@ -3034,6 +3198,13 @@ def watch_main(argv: list[str]) -> int:
             "watcher process is not registered for this session",
             "not_authorized", exit_code=1)
     sdir = cfg.sessions_dir / sid
+    try:
+        _write_watch_registration_ack(cfg, sid, token)
+    except OSError:
+        return _watch_emit_error(
+            "not_authorized",
+            "watcher registration confirmation could not be recorded",
+            "not_authorized", exit_code=1)
     while True:
         try:
             formal = check_formal_demand(cfg)

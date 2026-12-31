@@ -1962,10 +1962,10 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
                 "render-effect.lock")
         except ValueError:
             render_effect_lock = None
-    owners_abs = _canon_str(cfg.formal_owners_db)
-    deploy_abs = _canon_str(cfg.deployment_lock)
+    owners_abs = _abs_str(cfg.formal_owners_db)
+    deploy_abs = _abs_str(cfg.deployment_lock)
     state_abs = _abs_str(cfg.state_root)
-    render_abs = _canon_str(render_effect_lock) if render_effect_lock is not None else None
+    render_abs = _abs_str(render_effect_lock) if render_effect_lock is not None else None
     home_abs = str(session_dir / "home")
     tmp_abs = str(session_dir / "tmp")
     godot_bin = str(cfg.godot_bin)
@@ -1975,6 +1975,11 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
     if os.path.isabs(xvfb_bin) or "/" in xvfb_bin or os.sep in xvfb_bin:
         xvfb_bin = _canon_str(xvfb_bin)
     registration_deadline = time.monotonic() + float(cfg.start_wait_sec)
+    if not math.isfinite(registration_deadline):
+        raise PreviewError(
+            "runtime_start_failed",
+            "watcher registration deadline is not finite",
+            status="failed", blocked_by="runtime_absent")
     wenv = minimal_base_env()
     wenv.update({
         "AITELIER_DEV_PREVIEW_OWNER": cfg.owner,
@@ -2029,6 +2034,7 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
         wlog.close()
     rec = _record_process("watcher", watcher, watcher.pid)
     rec["watcher_token"] = token
+    rec["_registration_deadline"] = registration_deadline
     return rec
 
 

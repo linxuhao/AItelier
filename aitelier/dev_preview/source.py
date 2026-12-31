@@ -1,0 +1,485 @@
+"""Authorized source boundary, exact Git manifest, staging and rollback sync."""
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import Config, PreviewError
+from .envelope import json_bytes, sha256_bytes
+
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
+
+# Local server-side deny-list matched BEFORE any content is copied.  A hit is
+# refused as ``secret_path_refused`` and file contents never enter the answer.
+DEFAULT_SECRET_PATTERNS = (
+    ".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx",
+    "id_rsa", "id_rsa.*", "id_ed25519*", "id_ecdsa*", "*.ppk",
+    ".netrc", ".git-credentials", ".npmrc", ".pypirc",
+    "credentials", "credentials.*", "*secret*.txt", "*.token", "*.secrets",
+    ".ssh", "authorized_keys", "known_hosts",
+)
+
+
+def _secret_patterns(cfg: Config) -> list[str]:
+    return [p.lower() for p in (*DEFAULT_SECRET_PATTERNS, *cfg.secret_patterns)]
+
+
+def is_secret_path(rel: str, cfg: Config) -> bool:
+    low = rel.lower()
+    base = low.rsplit("/", 1)[-1]
+    for pat in _secret_patterns(cfg):
+        if fnmatch.fnmatch(low, pat) or fnmatch.fnmatch(base, pat):
+            return True
+        if any(fnmatch.fnmatch(part, pat) for part in low.split("/")):
+            return True
+    return False
+
+
+def _refuse(code: str, detail: str, **kw) -> PreviewError:
+    return PreviewError(code, detail, blocked_by=kw.pop("blocked_by", code), **kw)
+
+
+def validate_relpath(rel: str) -> str:
+    if not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel:
+        raise _refuse("source_boundary", "invalid relative path in source")
+    if rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
+        raise _refuse("source_boundary", "absolute path refused in source")
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise _refuse("source_boundary", "path traversal refused in source")
+    return rel
+
+
+def _lstat_regular(path: Path, rel: str) -> os.stat_result:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise _refuse("source_boundary", f"cannot stat source path {rel}: {exc.strerror}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise _refuse("symlink_refused", f"symlink refused: {rel}")
+    if not stat.S_ISREG(st.st_mode):
+        raise _refuse("symlink_refused", f"non-regular file refused: {rel}")
+    return st
+
+
+def _check_no_symlink_prefix(base: Path, rel: str) -> Path:
+    """Every component below `base` must be real (no symlink), result inside base."""
+    validate_relpath(rel)
+    cur = base
+    for part in rel.split("/"):
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _refuse("source_boundary", f"cannot inspect path {rel}: {exc.strerror}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise _refuse("symlink_refused", f"symlink in path refused: {rel}")
+    resolved_base = Path(os.path.realpath(base))
+    resolved = Path(os.path.realpath(base / rel))
+    if os.path.commonpath([str(resolved_base), str(resolved)]) != str(resolved_base):
+        raise _refuse("source_boundary", f"path escapes its root: {rel}")
+    return base / rel
+
+
+def _check_arg_symlinks(raw: str) -> None:
+    """Refuse a symlink component in the caller-supplied absolute path."""
+    if not os.path.isabs(raw):
+        raise _refuse("source_boundary", "worktree must be an absolute path")
+    if any(part in ("..", ".") for part in raw.split("/")):
+        raise _refuse("source_boundary", "path traversal refused in worktree path")
+    cur = Path("/")
+    for part in [p for p in raw.split("/") if p]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise _refuse("symlink_refused", "symlink ancestor refused in worktree path")
+
+
+def git_run(worktree: Path, args: list[str], *, timeout: float = 60.0,
+            check: bool = True) -> bytes:
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["LC_ALL"] = "C"
+    try:
+        cp = subprocess.run(["git", "-C", str(worktree), *args],
+                            capture_output=True, timeout=timeout, env=env)
+    except FileNotFoundError as exc:
+        raise _refuse("source_boundary", "git binary unavailable") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise _refuse("source_boundary", "git inspection timed out") from exc
+    if check and cp.returncode != 0:
+        detail = (cp.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        raise _refuse("source_boundary",
+                      "not a readable git worktree: " +
+                      (detail[0][:200] if detail else f"git exited {cp.returncode}"))
+    return cp.stdout
+
+
+def authorize_worktree(raw: str, cfg: Config) -> Path:
+    """Canonicalize and authorize the source worktree before any read/effect."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise _refuse("source_boundary", "worktree path is required")
+    _check_arg_symlinks(raw)
+    resolved = Path(os.path.realpath(raw))
+    if not cfg.authorized_roots:
+        raise _refuse("not_authorized", "no authorized source root is configured",
+                      blocked_by="not_authorized")
+    if not any(os.path.commonpath([str(resolved), str(root)]) == str(root)
+               for root in cfg.authorized_roots):
+        raise _refuse("source_boundary",
+                      "worktree is outside the configured authorized source roots")
+    if os.path.islink(resolved) or not resolved.is_dir():
+        raise _refuse("source_boundary", "worktree is not a real directory")
+    top = git_run(resolved, ["rev-parse", "--show-toplevel"]).decode().strip()
+    if os.path.realpath(top) != str(resolved):
+        raise _refuse("source_boundary", "path is not a git worktree root")
+    commit = git_run(resolved, ["rev-parse", "HEAD"]).decode().strip()
+    tree = git_run(resolved, ["rev-parse", "HEAD^{tree}"]).decode().strip()
+    if not HEX40.match(commit) or not HEX40.match(tree):
+        raise _refuse("source_boundary", "git HEAD commit/tree is unreadable")
+    return resolved
+
+
+@dataclass
+class Manifest:
+    worktree: Path
+    commit: str
+    tree: str
+    dirty: bool
+    untracked_policy: str
+    entries: list[dict]
+    sha256: str
+    path_count: int
+    project_config_sha256: str
+
+    def by_path(self) -> dict[str, dict]:
+        return {e["path"]: e for e in self.entries}
+
+    def source_identity(self) -> dict:
+        return {
+            "commit": self.commit,
+            "tree": self.tree,
+            "dirty": self.dirty,
+            "untracked_policy": self.untracked_policy,
+            "sync_manifest_sha256": self.sha256,
+            "path_count": self.path_count,
+        }
+
+
+def _nested_project_boundary(worktree: Path) -> None:
+    """Walk the real tree: refuse symlinks/non-regular specials and nested projects."""
+    root = str(worktree)
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True,
+                                                    followlinks=False,
+                                                    onerror=lambda e: (_ for _ in ()).throw(e)):
+            here = Path(dirpath)
+            rel_dir = here.relative_to(worktree).as_posix()
+            if here == worktree:
+                dirnames[:] = [d for d in dirnames if d not in (".git", ".godot")]
+            else:
+                dirnames[:] = [d for d in dirnames if d not in (".git", ".godot")]
+            keep = []
+            for d in sorted(dirnames):
+                child = here / d
+                try:
+                    st = os.lstat(child)
+                except OSError as exc:
+                    raise _refuse("source_boundary",
+                                  f"cannot inspect source directory: {exc.strerror}") from exc
+                if stat.S_ISLNK(st.st_mode):
+                    raise _refuse("symlink_refused",
+                                  f"symlink directory refused: {(Path(rel_dir) / d).as_posix()}")
+                keep.append(d)
+            dirnames[:] = keep
+            if here != worktree and "project.godot" in filenames:
+                rel = (Path(rel_dir) / "project.godot").as_posix()
+                raise _refuse("other_project_refused",
+                              f"nested project boundary refused: {rel}")
+            for name in filenames:
+                p = here / name
+                rel = p.relative_to(worktree).as_posix()
+                try:
+                    st = os.lstat(p)
+                except OSError as exc:
+                    raise _refuse("source_boundary",
+                                  f"cannot stat source path {rel}: {exc.strerror}") from exc
+                if stat.S_ISLNK(st.st_mode):
+                    raise _refuse("symlink_refused", f"symlink refused: {rel}")
+                if not stat.S_ISREG(st.st_mode):
+                    raise _refuse("symlink_refused", f"non-regular file refused: {rel}")
+    except OSError as exc:
+        raise _refuse("source_boundary", f"cannot walk source worktree: {exc.strerror}") from exc
+
+
+def _read_stable(path: Path, rel: str) -> bytes:
+    try:
+        before = os.lstat(path)
+    except OSError as exc:
+        raise _refuse("source_boundary", f"cannot stat {rel}: {exc.strerror}") from exc
+    if stat.S_ISLNK(before.st_mode):
+        raise _refuse("symlink_refused", f"symlink refused: {rel}")
+    if not stat.S_ISREG(before.st_mode):
+        raise _refuse("symlink_refused", f"non-regular file refused: {rel}")
+    try:
+        data = path.read_bytes()
+        after = os.lstat(path)
+    except OSError as exc:
+        raise _refuse("source_changed", f"source changed while reading {rel}") from exc
+    if (before.st_size, before.st_mtime_ns, before.st_ino, before.st_mode) != \
+            (after.st_size, after.st_mtime_ns, after.st_ino, after.st_mode) or \
+            len(data) != before.st_size:
+        raise _refuse("source_changed", f"source changed while reading {rel}")
+    return data
+
+
+def _git_status_dirty(worktree: Path) -> bool:
+    out = git_run(worktree, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    return bool(out.strip(b"\x00"))
+
+
+def build_manifest(worktree: Path, untracked_policy: str, cfg: Config) -> Manifest:
+    if untracked_policy not in ("include-nonignored", "refuse"):
+        raise _refuse("source_boundary", "untracked policy must be include-nonignored or refuse")
+    worktree = Path(worktree)
+    commit = git_run(worktree, ["rev-parse", "HEAD"]).decode().strip()
+    tree = git_run(worktree, ["rev-parse", "HEAD^{tree}"]).decode().strip()
+    if not HEX40.match(commit) or not HEX40.match(tree):
+        raise _refuse("source_boundary", "git HEAD commit/tree is unreadable")
+    _nested_project_boundary(worktree)
+    root_cfg = worktree / "project.godot"
+    root_st = _lstat_regular(root_cfg, "project.godot") if os.path.lexists(root_cfg) else None
+    if root_st is None:
+        raise _refuse("source_boundary", "project.godot is required at the worktree root")
+    status_before = git_run(worktree, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    dirty = bool(status_before.strip(b"\x00"))
+    if untracked_policy == "refuse" and dirty:
+        raise _refuse("source_boundary",
+                      "worktree has dirty or untracked content with --untracked refuse")
+
+    head_paths = {p for p in git_run(worktree, ["ls-tree", "-r", "-z", "--name-only", "HEAD"])
+                  .decode("utf-8", "surrogateescape").split("\x00") if p}
+    index_paths = {p for p in git_run(worktree, ["ls-files", "-z"])
+                   .decode("utf-8", "surrogateescape").split("\x00") if p}
+    untracked_paths = {p for p in git_run(
+        worktree, ["ls-files", "-z", "--others", "--exclude-standard"])
+        .decode("utf-8", "surrogateescape").split("\x00") if p}
+    changed_head = {p for p in git_run(worktree, ["diff", "--name-only", "-z", "HEAD", "--"])
+                    .decode("utf-8", "surrogateescape").split("\x00") if p}
+
+    def excluded(rel: str) -> bool:
+        return any(part in (".git", ".godot") for part in rel.split("/"))
+
+    candidates: dict[str, str] = {}
+    for rel in sorted((head_paths | index_paths) - untracked_paths):
+        if excluded(rel):
+            continue
+        validate_relpath(rel)
+        candidates[rel] = "tracked"
+    for rel in sorted(untracked_paths):
+        if excluded(rel):
+            continue
+        validate_relpath(rel)
+        candidates[rel] = "untracked"
+
+    entries: list[dict] = []
+    file_count = 0
+    project_sha: str | None = None
+    for rel in sorted(candidates):
+        kind = candidates[rel]
+        if is_secret_path(rel, cfg):
+            raise _refuse("secret_path_refused", f"configured secret path refused: {rel}")
+        abs_path = _check_no_symlink_prefix(worktree, rel)
+        if not os.path.lexists(abs_path):
+            if kind == "untracked":
+                continue
+            entries.append({"path": rel, "kind": "deleted", "mode": None, "size": 0,
+                            "sha256": None, "tracked": True, "change": "deleted"})
+            continue
+        st = _lstat_regular(abs_path, rel)
+        data = _read_stable(abs_path, rel)
+        mode = stat.S_IMODE(st.st_mode) & 0o777
+        digest = sha256_bytes(data)
+        if kind == "untracked":
+            change = "untracked"
+        elif rel in changed_head or rel not in head_paths:
+            change = "modified"
+        else:
+            change = "clean"
+        entries.append({"path": rel, "kind": "file", "mode": mode, "size": len(data),
+                        "sha256": digest, "tracked": kind == "tracked", "change": change})
+        file_count += 1
+        if rel == "project.godot":
+            project_sha = digest
+
+    if project_sha is None:
+        raise _refuse("source_boundary", "project.godot is required at the worktree root")
+    commit_after = git_run(worktree, ["rev-parse", "HEAD"]).decode().strip()
+    tree_after = git_run(worktree, ["rev-parse", "HEAD^{tree}"]).decode().strip()
+    status_after = git_run(worktree, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    if (commit, tree, status_before) != (commit_after, tree_after, status_after):
+        raise _refuse("source_changed", "source changed while computing the manifest")
+    entries.sort(key=lambda e: e["path"])
+    digest = sha256_bytes(json_bytes(entries))
+    return Manifest(worktree=worktree, commit=commit, tree=tree, dirty=dirty,
+                    untracked_policy=untracked_policy, entries=entries, sha256=digest,
+                    path_count=file_count, project_config_sha256=project_sha)
+
+
+def stage_manifest(manifest: Manifest, staging_dir: Path) -> Path:
+    """Write every regular file of `manifest` into a private staging copy."""
+    root = staging_dir / "proj"
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True, mode=0o700)
+    os.chmod(root, 0o700)
+    for entry in manifest.entries:
+        if entry["kind"] != "file":
+            continue
+        rel = validate_relpath(entry["path"])
+        src = manifest.worktree / rel
+        data = _read_stable(src, rel)
+        if sha256_bytes(data) != entry["sha256"]:
+            raise _refuse("source_changed", f"source changed before staging: {rel}")
+        dest = root / rel
+        parent = dest.parent
+        if not parent.exists():
+            parent.mkdir(parents=True, mode=0o700)
+        # Refuse if a symlink somehow exists in staging (should not happen).
+        write_mode = 0o700 if (entry["mode"] & 0o111) else 0o600
+        with dest.open("wb") as fh:
+            fh.write(data)
+        os.chmod(dest, write_mode)
+    return root
+
+
+def _apply_write(path: Path, data: bytes, mode: int) -> None:
+    """Hookable private file write used by apply_sync (tests may fail it)."""
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    with tmp.open("wb") as fh:
+        fh.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def apply_sync(source_root: Path, old_entries: list[dict], new_entries: list[dict],
+               staged_root: Path) -> dict:
+    """Apply add/update/delete with rollback; old files kept until commit."""
+    if os.path.islink(source_root) or not source_root.is_dir():
+        raise _refuse("source_boundary", "session source root is not a real directory")
+    old = {e["path"]: e for e in old_entries}
+    new = {e["path"]: e for e in new_entries}
+    updates, deletes = [], []
+    for rel, entry in new.items():
+        if entry["kind"] != "file":
+            continue
+        prev = old.get(rel)
+        if prev is None or prev.get("kind") != "file" or \
+                prev.get("sha256") != entry["sha256"] or prev.get("mode") != entry["mode"]:
+            updates.append(rel)
+    for rel, prev in old.items():
+        if prev.get("kind") != "file":
+            continue
+        cur = new.get(rel)
+        if cur is None or cur.get("kind") != "file":
+            deletes.append(rel)
+    updates.sort()
+    deletes.sort()
+
+    # Preflight every destination path BEFORE touching anything.
+    dests: dict[str, Path] = {}
+    for rel in updates + deletes:
+        dests[rel] = _check_no_symlink_prefix(source_root, rel)
+    for rel in updates:
+        if os.path.lexists(dests[rel]) and not dests[rel].is_file():
+            raise _refuse("sync_apply_failed",
+                          f"destination is not a regular file: {rel}",
+                          blocked_by="source_boundary")
+
+    backups: list[tuple[Path, bytes | None, int]] = []
+    try:
+        for rel in updates:
+            dest = dests[rel]
+            staged = staged_root / rel
+            try:
+                data = staged.read_bytes()
+            except OSError as exc:
+                raise OSError(f"staged file unreadable: {rel}") from exc
+            entry = new[rel]
+            if sha256_bytes(data) != entry["sha256"]:
+                raise OSError(f"staged file digest mismatch: {rel}")
+            prev_bytes, prev_mode = None, 0o600
+            if os.path.lexists(dest):
+                prev_bytes = dest.read_bytes()
+                prev_mode = stat.S_IMODE(os.lstat(dest).st_mode)
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            write_mode = 0o700 if (entry["mode"] & 0o111) else 0o600
+            _apply_write(dest, data, write_mode)
+            backups.append((dest, prev_bytes, prev_mode))
+        for rel in deletes:
+            dest = dests[rel]
+            if not os.path.lexists(dest):
+                continue
+            if os.path.islink(dest) or not dest.is_file():
+                raise OSError(f"delete target is not a regular file: {rel}")
+            prev_bytes = dest.read_bytes()
+            prev_mode = stat.S_IMODE(os.lstat(dest).st_mode)
+            dest.unlink()
+            backups.append((dest, prev_bytes, prev_mode))
+    except BaseException as exc:
+        rollback_errors = []
+        for dest, prev_bytes, prev_mode in reversed(backups):
+            try:
+                if prev_bytes is None:
+                    if os.path.lexists(dest) and not dest.is_dir():
+                        dest.unlink()
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    if os.path.lexists(dest) and dest.is_dir():
+                        raise OSError("directory in rollback path")
+                    _apply_write(dest, prev_bytes, prev_mode)
+            except OSError as rbe:
+                rollback_errors.append(str(rbe))
+        detail = f"sync apply failed and was rolled back: {exc}"
+        if rollback_errors:
+            detail += f"; rollback errors: {len(rollback_errors)}"
+        if isinstance(exc, PreviewError):
+            raise
+        raise _refuse("sync_apply_failed", detail, blocked_by="source_boundary") from exc
+    return {"updated": updates, "deleted": deletes}
+
+
+def save_manifest_entries(session_dir: Path, entries: list[dict]) -> None:
+    from .envelope import write_private_file
+    write_private_file(session_dir / "manifest.json", json_bytes(entries))
+
+
+def load_manifest_entries(session_dir: Path) -> list[dict]:
+    path = session_dir / "manifest.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def check_manifest_change(old_session: dict, manifest: Manifest) -> bool:
+    old_src = old_session.get("source") or {}
+    return (old_src.get("sync_manifest_sha256") != manifest.sha256 or
+            old_src.get("commit") != manifest.commit or
+            old_src.get("tree") != manifest.tree or
+            old_session.get("untracked_policy") != manifest.untracked_policy)

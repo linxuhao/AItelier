@@ -1,0 +1,218 @@
+"""Call-time environment configuration and refusal/error vocabulary."""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import DEFAULT_ACTION_MAX, DEFAULT_LOG_TAIL_BYTES
+
+
+class PreviewError(Exception):
+    """A structured refusal/failure carrying the preview refusal fields."""
+
+    def __init__(self, code: str, detail: str, *, blocked_by: str | None = None,
+                 status: str = "refused", error: str | None = None,
+                 owner_kind: str = "active", owner_id: str | None = None,
+                 blocking_owner_ids: list | None = None,
+                 queue_allowed: bool = False,
+                 queued_for_owner_ids: list | None = None,
+                 waited_sec: float = 0.0, wait_timeout_sec: float = 0.0,
+                 needs_reconciliation: bool = False,
+                 exit_code: int = 1, extra: dict | None = None):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+        self.blocked_by = blocked_by or code
+        self.status = status
+        self.error = error or detail
+        self.owner_kind = owner_kind
+        self.owner_id = owner_id
+        self.blocking_owner_ids = list(blocking_owner_ids or [])
+        self.queue_allowed = queue_allowed
+        self.queued_for_owner_ids = list(queued_for_owner_ids or [])
+        self.waited_sec = float(waited_sec)
+        self.wait_timeout_sec = float(wait_timeout_sec)
+        self.needs_reconciliation = needs_reconciliation
+        self.exit_code = exit_code
+        self.extra = dict(extra or {})
+
+    def refusal(self) -> dict:
+        out = {
+            "error": self.error,
+            "code": self.code,
+            "owner_kind": self.owner_kind,
+            "owner_id": self.owner_id,
+            "blocking_owner_ids": self.blocking_owner_ids,
+            "queue_allowed": self.queue_allowed,
+            "queued_for_owner_ids": self.queued_for_owner_ids,
+            "waited_sec": round(self.waited_sec, 3),
+            "wait_timeout_sec": round(self.wait_timeout_sec, 3),
+            "needs_reconciliation": self.needs_reconciliation,
+            "blocked_by": self.blocked_by,
+            "detail": self.detail[:1024],
+        }
+        out.update(self.extra)
+        return out
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise PreviewError("config_invalid", f"{name} must be a number",
+                           blocked_by="not_authorized") from exc
+    if value != value or value in (float("inf"), float("-inf")):
+        raise PreviewError("config_invalid", f"{name} must be finite",
+                           blocked_by="not_authorized")
+    return value
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise PreviewError("config_invalid", f"{name} must be an integer",
+                           blocked_by="not_authorized") from exc
+
+
+def _split_env_list(raw: str) -> list[str]:
+    return [p.strip() for p in re.split(r"[:;,\n]", raw or "") if p.strip()]
+
+
+def data_home() -> Path:
+    """AItelier data home without touching Path.home()."""
+    raw = os.environ.get("AITELIER_HOME")
+    if raw:
+        return Path(raw)
+    home = os.environ.get("HOME") or "/tmp"
+    return Path(home) / ".AItelier"
+
+
+@dataclass(frozen=True)
+class Config:
+    state_root: Path
+    authorized_roots: list[Path]
+    worker_id: str
+    owner: str
+    attempt_id: str | None
+    project_id: str | None
+    formal_owners_db: Path
+    deployment_lock: Path
+    godot_bin: str
+    xvfb_bin: str
+    engine_image_digest: str | None
+    secret_patterns: list[str]
+    slots: int
+    lease_sec: float
+    heartbeat_sec: float
+    queue_max: int
+    queue_wait_sec: float
+    slot_poll_sec: float
+    formal_poll_sec: float
+    action_timeout_sec: float
+    start_wait_sec: float
+    display_ready_sec: float
+    stop_wait_sec: float
+    resolution: str
+    render_backend: str
+    log_tail_bytes: int
+    action_max: int
+
+    @property
+    def sessions_dir(self) -> Path:
+        return self.state_root / "sessions"
+
+    @property
+    def ledger_path(self) -> Path:
+        return self.state_root / "preview-slots.sqlite3"
+
+    @property
+    def fence_path(self) -> Path:
+        return self.state_root / "preview-slots.lock"
+
+    @property
+    def preview_cache_root(self) -> Path:
+        return self.state_root / "cache"
+
+
+def load_config() -> Config:
+    state_raw = os.environ.get("AITELIER_DEV_PREVIEW_STATE_ROOT")
+    state_root = Path(state_raw) if state_raw else data_home() / "dev-preview"
+    roots = [Path(os.path.realpath(p)) for p in
+             _split_env_list(os.environ.get("AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS", ""))]
+    home = data_home()
+    owners_db = os.environ.get("AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB") or \
+        os.environ.get("GODOT_LIFECYCLE_DB") or str(home / "godot-control" / "owners.sqlite3")
+    lock = os.environ.get("AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK") or \
+        os.environ.get("GODOT_DEPLOYMENT_LOCK") or str(Path(owners_db).with_name("deployment-admission.lock"))
+    slots = _env_int("AITELIER_PREVIEW_SLOTS", 1)
+    if slots < 1 or slots > 2:
+        raise PreviewError(
+            "invalid_slot_capacity",
+            f"preview slot capacity must be 1..2, got {slots}",
+            blocked_by="preview_render_slot")
+    lease = _env_float("AITELIER_PREVIEW_LEASE_SEC", 30.0)
+    if lease <= 0:
+        raise PreviewError("config_invalid", "AITELIER_PREVIEW_LEASE_SEC must be > 0",
+                           blocked_by="not_authorized")
+    hb_default = min(5.0, max(0.05, lease / 3.0))
+    heartbeat = _env_float("AITELIER_PREVIEW_HEARTBEAT_SEC", hb_default)
+    if heartbeat <= 0:
+        raise PreviewError("config_invalid", "AITELIER_PREVIEW_HEARTBEAT_SEC must be > 0",
+                           blocked_by="not_authorized")
+    queue_max = _env_int("AITELIER_PREVIEW_QUEUE_MAX", 4)
+    if queue_max < 0:
+        raise PreviewError("config_invalid", "AITELIER_PREVIEW_QUEUE_MAX must be >= 0",
+                           blocked_by="not_authorized")
+    wait = _env_float("AITELIER_PREVIEW_QUEUE_WAIT_SEC", 10.0)
+    action_timeout = _env_float("AITELIER_DEV_PREVIEW_ACTION_TIMEOUT_SEC", 30.0)
+    if action_timeout <= 0:
+        raise PreviewError("config_invalid", "action timeout must be > 0",
+                           blocked_by="not_authorized")
+    backend = (os.environ.get("AITELIER_DEV_PREVIEW_RENDER_BACKEND") or "cpu").strip().lower()
+    if backend not in ("cpu", "gpu"):
+        raise PreviewError("config_invalid",
+                           "AITELIER_DEV_PREVIEW_RENDER_BACKEND must be cpu or gpu",
+                           blocked_by="not_authorized")
+    patterns = list(_split_env_list(os.environ.get("AITELIER_DEV_PREVIEW_SECRET_PATTERNS", "")))
+    log_tail = _env_int("AITELIER_DEV_PREVIEW_LOG_TAIL_BYTES", DEFAULT_LOG_TAIL_BYTES)
+    if log_tail < 0:
+        raise PreviewError("config_invalid", "log tail bytes must be >= 0",
+                           blocked_by="not_authorized")
+    return Config(
+        state_root=state_root,
+        authorized_roots=roots,
+        worker_id=os.environ.get("AITELIER_DEV_PREVIEW_WORKER_ID") or "worker-local",
+        owner=os.environ.get("AITELIER_DEV_PREVIEW_OWNER") or "local-owner",
+        attempt_id=(os.environ.get("AITELIER_DEV_PREVIEW_ATTEMPT") or None),
+        project_id=(os.environ.get("AITELIER_DEV_PREVIEW_PROJECT") or None),
+        formal_owners_db=Path(owners_db),
+        deployment_lock=Path(lock),
+        godot_bin=os.environ.get("GODOT_BIN") or "godot",
+        xvfb_bin=os.environ.get("AITELIER_DEV_PREVIEW_XVFB_BIN") or "Xvfb",
+        engine_image_digest=(os.environ.get("AITELIER_DEV_PREVIEW_ENGINE_IMAGE_DIGEST") or None),
+        secret_patterns=patterns,
+        slots=slots,
+        lease_sec=lease,
+        heartbeat_sec=heartbeat,
+        queue_max=queue_max,
+        queue_wait_sec=wait,
+        slot_poll_sec=max(0.01, _env_float("AITELIER_DEV_PREVIEW_SLOT_POLL_SEC", 0.1)),
+        formal_poll_sec=max(0.02, _env_float("AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC", 0.25)),
+        action_timeout_sec=action_timeout,
+        start_wait_sec=max(0.1, _env_float("AITELIER_DEV_PREVIEW_START_WAIT_SEC", 15.0)),
+        display_ready_sec=max(0.0, _env_float("AITELIER_DEV_PREVIEW_DISPLAY_READY_SEC", 5.0)),
+        stop_wait_sec=max(0.05, _env_float("AITELIER_DEV_PREVIEW_STOP_WAIT_SEC", 5.0)),
+        resolution=os.environ.get("AITELIER_DEV_PREVIEW_RES") or "1280x720",
+        render_backend=backend,
+        log_tail_bytes=log_tail,
+        action_max=max(1, _env_int("AITELIER_DEV_PREVIEW_ACTION_MAX", DEFAULT_ACTION_MAX)),
+    )

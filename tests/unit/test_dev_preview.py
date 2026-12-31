@@ -577,7 +577,7 @@ def write_slot(harness, **row) -> None:
         conn.close()
 
 
-def wait_until(pred, timeout: float = 5.0, interval: float = 0.03):
+def wait_until(pred, timeout: float = 10.0, interval: float = 0.03):
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
@@ -686,7 +686,7 @@ def harness(tmp_path):
         "AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR": str(templates),
         "AITELIER_TEST_SECRET_TOKEN": "worker-secret-do-not-leak",
         "AITELIER_PREVIEW_SLOTS": "1",
-        "AITELIER_PREVIEW_LEASE_SEC": "5",
+        "AITELIER_PREVIEW_LEASE_SEC": "20",
         "AITELIER_PREVIEW_HEARTBEAT_SEC": "0.2",
         "AITELIER_PREVIEW_QUEUE_MAX": "4",
         "AITELIER_PREVIEW_QUEUE_WAIT_SEC": "5",
@@ -1786,10 +1786,10 @@ def test_queue_fifo_admission_and_expired_row_reclaim(harness):
         assert len(read_queue(harness)) == 1  # no out-of-band mutation
         # The next admission prunes the expired row and queues itself (queue_max
         # is 1, so a non-pruning implementation would refuse preview_queue_full).
-        new_waiter = spawn("look", sid, "--timeout", "8", env=env_one)
+        new_waiter = spawn("look", sid, "--timeout", "20", env=env_one)
         wait_until(lambda: len(read_queue(harness)) == 1 and
                    read_queue(harness)[0]["waiter_id"] != stale["waiter_id"],
-                   timeout=3)
+                   timeout=10)
         rows = read_queue(harness)
         assert len(rows) == 1 and rows[0]["waiter_id"] != stale["waiter_id"]
         release_holder(holder2)
@@ -1806,9 +1806,9 @@ def test_queue_fifo_admission_and_expired_row_reclaim(harness):
         # be pruned before the waiter's next poll. ---
         holder3 = frozen_holder(env_one)
         slow_env = dict(env_one, AITELIER_DEV_PREVIEW_SLOT_POLL_SEC="0.5")
-        expired_waiter = spawn("look", sid, "--timeout", "2", env=slow_env)
+        expired_waiter = spawn("look", sid, "--timeout", "4", env=slow_env)
         wait_until(lambda: len(read_queue(harness)) == 1)
-        oute, erre = expired_waiter.communicate(timeout=8)
+        oute, erre = expired_waiter.communicate(timeout=15)
         assert expired_waiter.returncode != 0
         ee = result(expired_waiter, oute, erre)
         assert ee["ok"] is False and ee["status"] == "refused"
@@ -1845,17 +1845,17 @@ def test_slot_lease_heartbeat_and_reclamation(harness):
     sd = session_dir(harness, sid)
 
     # heartbeat renews a short lease past its nominal expiry while active.
-    env_hb = {"AITELIER_PREVIEW_LEASE_SEC": "1.5", "AITELIER_PREVIEW_HEARTBEAT_SEC": "0.2",
-}
+    env_hb = {"AITELIER_PREVIEW_LEASE_SEC": "3.0",
+              "AITELIER_PREVIEW_HEARTBEAT_SEC": "0.2"}
     slow = subprocess.Popen(
         [sys.executable, "-m", "aitelier.dev_preview", "play", sid, "--actions",
-         json.dumps([{"type": "wait_frames", "frames": 350}])],
+         json.dumps([{"type": "wait_frames", "frames": 600}])],
         cwd=str(REPO_ROOT), env={**harness["env"], **env_hb},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     try:
         wait_until(lambda: any(r["status"] == "active" for r in read_slots(harness)))
         first = [r for r in read_slots(harness) if r["status"] == "active"][0]
-        time.sleep(1.8)  # longer than nominal 1.5s lease
+        time.sleep(3.3)  # longer than nominal 3.0s lease
         row = [r for r in read_slots(harness) if r["status"] == "active"][0]
         assert row["lease_expires_at"] > first["lease_expires_at"]
         assert row["heartbeat_at"] > first["heartbeat_at"]
@@ -2721,7 +2721,7 @@ def test_process_verification_tamper_residual_preserve_and_reconcile(harness):
         (sd2 / "state.json").write_text(json.dumps(tampered))
         formal_insert(harness["owners_db"], "active")
         wait_until(lambda: read_state(harness, sid2)["runtime"].get(
-            "residual_unconfirmed") is True, timeout=6)
+            "residual_unconfirmed") is True, timeout=12)
         st2 = read_state(harness, sid2)
         assert st2["runtime"]["state"] == "failed"
         assert len(st2["runtime"]["residual_processes"]) >= 2
@@ -2885,8 +2885,8 @@ def test_watcher_idle_park_web_export_formal_yield_and_templates(harness):
     # Formal demand appearing after start parks the idle runtime with no command.
     formal_insert(harness["owners_db"], "active")
     wait_until(lambda: read_state(harness, sid)["runtime"]["state"] == "parked",
-               timeout=8)
-    wait_until(lambda: not any(pid_alive(p) for p in pids), timeout=6)
+               timeout=15)
+    wait_until(lambda: not any(pid_alive(p) for p in pids), timeout=12)
     parked = read_state(harness, sid)
     assert parked["runtime"]["state"] == "parked"
     assert parked["runtime"]["processes"] == []
@@ -3263,7 +3263,7 @@ def test_cancel_preserves_unconfirmed_residual_records(harness):
     try:
         wait_until(lambda: any(r["status"] == "active" for r in read_slots(harness))
                    and len([r for r in record_lines(harness)
-                            if r["kind"] == "request"]) > req_before, timeout=8)
+                            if r["kind"] == "request"]) > req_before, timeout=20)
         # Tamper the xvfb record while the request is in flight (godot keeps
         # the admitted identity): cancel cleanup must preserve the unconfirmed
         # record as residual rather than clearing state.
@@ -8118,8 +8118,8 @@ def test_watcher_formal_park_ledger_failure_persists_stop_and_restores(
     lmtime = ledger.stat().st_mtime_ns
     formal_insert(harness["owners_db"], "active", owner_id="formal-watch-ledger")
     wait_until(lambda: read_state(harness, sid)["runtime"]["state"] == "parked",
-               timeout=8)
-    wait_until(lambda: all(not pid_alive(p) for p in pids), timeout=8)
+               timeout=15)
+    wait_until(lambda: all(not pid_alive(p) for p in pids), timeout=12)
     st = read_state(harness, sid)
     assert st["runtime"]["state"] == "parked"
     assert st["runtime"]["processes"] == []

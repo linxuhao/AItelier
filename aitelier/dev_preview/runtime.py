@@ -26,7 +26,8 @@ from .envelope import (bounded_text, json_bytes, sha256_bytes, sha256_file, utc_
                        validate_no_symlink_ancestors, write_private_dir,
                        write_private_file)
 from .slots import FormalPark, boot_id, proc_identity, recorded_process_status
-from .source import Manifest, stage_manifest
+from .source import (Manifest, inject_probe_bytes, stage_manifest,
+                     strip_probe_bytes)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -549,26 +550,15 @@ def install_probe(source_dir: Path) -> None:
     pg = source_dir / "project.godot"
     if not pg.is_file():
         return
-    text = pg.read_text(encoding="utf-8", errors="replace")
-    if PROBE_AUTOLOAD_LINE in text:
-        return
-    if "[autoload]" in text:
-        text = text.replace("[autoload]", "[autoload]\n" + PROBE_AUTOLOAD_LINE, 1)
-    else:
-        if text and not text.endswith("\n"):
-            text += "\n"
-        text += "\n[autoload]\n" + PROBE_AUTOLOAD_LINE + "\n"
-    write_private_file(pg, text.encode("utf-8"))
+    raw = pg.read_bytes()
+    injected = inject_probe_bytes(raw)
+    if injected != raw:
+        write_private_file(pg, injected)
 
 
 def strip_probe_text(text: str) -> str:
-    if PROBE_AUTOLOAD_LINE not in text:
-        return text
-    lines = [ln for ln in text.splitlines() if ln.strip() != PROBE_AUTOLOAD_LINE]
-    out = "\n".join(lines)
-    if text.endswith("\n"):
-        out += "\n"
-    return out
+    """Remove the probe line without normalizing CRLF/LF byte content."""
+    return strip_probe_bytes(text.encode("utf-8")).decode("utf-8")
 
 
 def copy_source_for_check(session_dir: Path) -> tuple[Path, Path]:
@@ -584,8 +574,10 @@ def copy_source_for_check(session_dir: Path) -> tuple[Path, Path]:
     shutil.copytree(src, dst, ignore=ignore)
     pg = dst / "project.godot"
     if pg.is_file():
-        pg.write_text(strip_probe_text(pg.read_text(encoding="utf-8", errors="replace")),
-                      encoding="utf-8")
+        raw = pg.read_bytes()
+        stripped = strip_probe_bytes(raw)
+        if stripped != raw:
+            write_private_file(pg, stripped)
     return stage, dst
 
 
@@ -1360,7 +1352,7 @@ def _proc_stat(pid: int) -> dict | None:
         raw = Path(f"/proc/{pid}/stat").read_text()
     except (FileNotFoundError, ProcessLookupError):
         return None
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     try:
         tail = raw[raw.rindex(")") + 2:].split()
@@ -1516,7 +1508,7 @@ def _proc_group_members(pgid: int) -> list[int] | None:
             raw = Path(f"/proc/{pid}/stat").read_text()
         except (FileNotFoundError, ProcessLookupError):
             continue
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return None
         try:
             tail = raw[raw.rindex(")") + 2:].split()

@@ -566,21 +566,101 @@ def restore_snapshot(backups: list) -> list[str]:
     return errors
 
 
-def save_manifest_entries(session_dir: Path, entries: list[dict]) -> None:
+_PROBE_LINE_BYTES = PROBE_AUTOLOAD_LINE.encode("utf-8")
+
+
+def has_probe_autoload(raw: bytes) -> bool:
+    return _PROBE_LINE_BYTES in raw
+
+
+def inject_probe_bytes(raw: bytes) -> bytes:
+    """Inject the preview autoload without newline/text normalization."""
+    if _PROBE_LINE_BYTES in raw:
+        return raw
+    idx = raw.find(b"[autoload]")
+    if idx >= 0:
+        after = idx + len(b"[autoload]")
+        if raw[after:after + 2] == b"\r\n":
+            nl, pos = b"\r\n", after + 2
+            return raw[:pos] + _PROBE_LINE_BYTES + nl + raw[pos:]
+        if raw[after:after + 1] == b"\n":
+            nl, pos = b"\n", after + 1
+            return raw[:pos] + _PROBE_LINE_BYTES + nl + raw[pos:]
+        nl = b"\r\n" if b"\r\n" in raw else b"\n"
+        return raw[:after] + nl + _PROBE_LINE_BYTES + nl + raw[after:]
+    nl = b"\r\n" if b"\r\n" in raw else b"\n"
+    out = raw
+    if out and not out.endswith(b"\n"):
+        out += nl
+    out += b"[autoload]" + nl + _PROBE_LINE_BYTES + nl
+    return out
+
+
+def probe_original_candidates(raw: bytes) -> set[bytes]:
+    """All byte-exact originals that our probe injection may have transformed."""
+    if _PROBE_LINE_BYTES not in raw:
+        return {raw}
+    cands: set[bytes] = set()
+    lines = raw.splitlines(keepends=True)
+    kept = b"".join(
+        ln for ln in lines
+        if ln.rstrip(b"\r\n").strip() != _PROBE_LINE_BYTES)
+    cands.add(kept)
+    for nl in (b"\n", b"\r\n"):
+        markers = (
+            b"[autoload]" + nl + _PROBE_LINE_BYTES + nl,
+            nl + b"[autoload]" + nl + _PROBE_LINE_BYTES + nl,
+            nl + nl + b"[autoload]" + nl + _PROBE_LINE_BYTES + nl,
+        )
+        for marker in markers:
+            if raw.endswith(marker):
+                prefix = raw[:-len(marker)]
+                cands.add(prefix)
+                if marker.startswith(nl) and prefix.endswith(nl):
+                    cands.add(prefix[:-len(nl)])
+        suffixes = (
+            b"[autoload]" + nl,
+            nl + b"[autoload]" + nl,
+            nl + nl + b"[autoload]" + nl,
+        )
+        for suffix in suffixes:
+            if kept.endswith(suffix):
+                pre = kept[:-len(suffix)]
+                cands.add(pre)
+                if pre.endswith(nl):
+                    cands.add(pre[:-len(nl)])
+        if kept.endswith(nl):
+            cands.add(kept[:-len(nl)])
+    return cands
+
+
+def strip_probe_bytes(raw: bytes) -> bytes:
+    """Best-effort byte-exact inverse of ``inject_probe_bytes``."""
+    if _PROBE_LINE_BYTES not in raw:
+        return raw
+    lines = raw.splitlines(keepends=True)
+    out = b"".join(
+        ln for ln in lines
+        if ln.rstrip(b"\r\n").strip() != _PROBE_LINE_BYTES)
+    for nl in (b"\n", b"\r\n"):
+        for suffix in (b"[autoload]" + nl, nl + b"[autoload]" + nl,
+                       nl + nl + b"[autoload]" + nl):
+            if out.endswith(suffix):
+                return out[:-len(suffix)]
+    return out
+
+
+def save_manifest_entries(session_dir: Path, entries: list[dict]) -> str:
     from .envelope import write_private_file
-    write_private_file(session_dir / "manifest.json", json_bytes(entries))
+    data = json_bytes(entries)
+    write_private_file(session_dir / "manifest.json", data)
+    return sha256_bytes(data)
 
 
-def _manifest_invalid(detail: str) -> PreviewError:
-    return PreviewError(
-        "manifest_invalid",
-        f"committed manifest is missing or corrupt: {detail}",
-        status="failed", blocked_by="owner_lost_requires_reconciliation",
-        error="committed preview manifest requires reconciliation",
-        owner_kind="owner_lost", needs_reconciliation=True)
-
-
-def load_manifest_entries(session_dir: Path) -> list[dict]:
+def read_committed_manifest(session_dir: Path, *,
+                            expected_sha256: str | None = None
+                            ) -> tuple[bytes, list[dict], str]:
+    """Read and validate manifest.json safely; return (raw, entries, digest)."""
     path = session_dir / "manifest.json"
     try:
         validate_no_symlink_ancestors(path, include_self=False)
@@ -591,8 +671,15 @@ def load_manifest_entries(session_dir: Path) -> list[dict]:
             lst.st_nlink != 1:
         raise _manifest_invalid("not a private regular file")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise _manifest_invalid("unreadable committed manifest") from exc
+    digest = sha256_bytes(raw)
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise _manifest_invalid("digest does not match committed session record")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise _manifest_invalid("invalid JSON") from exc
     if not isinstance(data, list) or not data:
         raise _manifest_invalid("not a non-empty list")
@@ -620,8 +707,23 @@ def load_manifest_entries(session_dir: Path) -> list[dict]:
                 has_project = True
     if not has_project:
         raise _manifest_invalid("manifest missing project.godot")
-    return data
+    return raw, data, digest
 
+
+def _manifest_invalid(detail: str) -> PreviewError:
+    return PreviewError(
+        "manifest_invalid",
+        f"committed manifest is missing or corrupt: {detail}",
+        status="failed", blocked_by="owner_lost_requires_reconciliation",
+        error="committed preview manifest requires reconciliation",
+        owner_kind="owner_lost", needs_reconciliation=True)
+
+
+def load_manifest_entries(session_dir: Path, *,
+                          expected_sha256: str | None = None) -> list[dict]:
+    _raw, data, _digest = read_committed_manifest(
+        session_dir, expected_sha256=expected_sha256)
+    return data
 
 def source_mismatches(source_root: Path, entries: list[dict], *,
                       allow_unexpected: bool = False) -> list[str]:
@@ -688,31 +790,12 @@ def source_mismatches(source_root: Path, entries: list[dict], *,
                     raise
                 expected_sha = expected[rel].get("sha256")
                 if rel == "project.godot":
-                    text = data.decode("utf-8", errors="replace")
-                    if PROBE_AUTOLOAD_LINE not in text:
+                    if not has_probe_autoload(data):
                         mismatches.append(
                             "project.godot missing preview probe autoload")
-                    else:
-                        candidates = set()
-                        lines = text.splitlines()
-                        stripped = "\n".join(
-                            ln for ln in lines
-                            if ln.strip() != PROBE_AUTOLOAD_LINE)
-                        if text.endswith("\n"):
-                            stripped += "\n"
-                        candidates.add(stripped)
-                        if stripped.endswith("\n"):
-                            candidates.add(stripped[:-1])
-                        suffix = ("\n[autoload]\n" +
-                                  PROBE_AUTOLOAD_LINE + "\n")
-                        if text.endswith(suffix):
-                            base = text[:-len(suffix)]
-                            candidates.add(base)
-                            if base.endswith("\n"):
-                                candidates.add(base[:-1])
-                        if not any(sha256_bytes(c.encode("utf-8")) ==
-                                   expected_sha for c in candidates):
-                            mismatches.append(f"content mismatch: {rel}")
+                    elif not any(sha256_bytes(c) == expected_sha
+                                 for c in probe_original_candidates(data)):
+                        mismatches.append(f"content mismatch: {rel}")
                 elif sha256_bytes(data) != expected_sha:
                     mismatches.append(f"content mismatch: {rel}")
             except OSError:

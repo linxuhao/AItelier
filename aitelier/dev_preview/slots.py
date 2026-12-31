@@ -21,7 +21,8 @@ import uuid
 from pathlib import Path
 
 from .config import (Config, MAX_LEASE_SEC, MAX_TIMEOUT_SEC, PreviewError)
-from .envelope import utc_iso, write_private_dir
+from .envelope import (open_private_lock_file, utc_iso,
+                       validate_no_symlink_ancestors, write_private_dir)
 
 
 def _safe_iso(value) -> str | None:
@@ -228,15 +229,22 @@ def check_formal_demand(cfg: Config) -> dict:
                     pass
     lock = cfg.deployment_lock
     try:
+        validate_no_symlink_ancestors(lock, include_self=False)
         lst = os.lstat(lock)
     except OSError:
         lst = None
-    if lst is None or not stat.S_ISREG(lst.st_mode):
+    if lst is None or stat.S_ISLNK(lst.st_mode) or \
+            not stat.S_ISREG(lst.st_mode):
         reasons.append("deployment-admission fence missing or unreadable (fail-closed)")
     else:
         fd = None
         try:
-            fd = os.open(str(lock), os.O_RDONLY | os.O_CLOEXEC)
+            fd = os.open(str(lock),
+                         os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or \
+                    (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+                raise OSError("deployment fence changed while opening")
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -317,8 +325,7 @@ class SlotLedger:
         class _Fence:
             def __enter__(self_inner):
                 ledger._ensure_root()
-                fd = os.open(str(ledger.cfg.fence_path),
-                             os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+                fd = open_private_lock_file(ledger.cfg.fence_path)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX)
                 except BaseException:
@@ -722,7 +729,17 @@ class SlotLedger:
             lease["lease_expires_utc"] = lease_expires_utc
         return owned
 
-    def release(self, lease: dict, reason: str) -> None:
+    def release_checked(self, lease: dict, reason: str) -> dict:
+        """Atomically verify ownership/unexpired state and settle the row.
+
+        Runs under the slot fence, samples the clock inside the fence, and
+        returns the settled outcome: ``completed`` is True only when this exact
+        owned, unexpired lease was transitioned to ``released`` with ``reason``.
+        An expired owned row is settled truthfully to ``owner_lost`` (or
+        ``lease_expired_owner_gone``) and reported as not completed.
+        """
+        outcome = {"settled": False, "completed": False, "status": None,
+                   "reason": None, "owner_lost": False}
         with self._fence():
             now = time.time()
             conn = self._connect()
@@ -730,20 +747,48 @@ class SlotLedger:
                 self._init_locked(conn)
                 row = self._select_own_active_locked(conn, lease)
                 if row is None:
-                    return
+                    return outcome
                 if self._expire_active_row_locked(conn, row, now):
-                    # Expired lease can never be marked completed; owner_lost
-                    # rows require reconciliation on the next admission.
-                    return
-                conn.execute(
+                    cur = conn.execute(
+                        "SELECT status, reason FROM slots WHERE slot_id=? AND "
+                        "owner_id=? AND session_id=? AND generation=?",
+                        (lease["slot_id"], lease["owner_id"],
+                         lease.get("session_id"), lease.get("generation"))).fetchone()
+                    if cur is not None:
+                        outcome.update({
+                            "settled": True,
+                            "completed": False,
+                            "status": cur["status"],
+                            "reason": cur["reason"],
+                            "owner_lost": cur["status"] == "owner_lost",
+                        })
+                    return outcome
+                cur = conn.execute(
                     "UPDATE slots SET status='released', reason=?, ended_at=?, "
                     "lease_expires_at=? WHERE slot_id=? AND owner_id=? AND "
                     "session_id=? AND generation=? AND status='active'",
                     (reason, now, now, lease["slot_id"], lease["owner_id"],
                      lease.get("session_id"), lease.get("generation")))
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return outcome
                 conn.commit()
+                outcome.update({"settled": True,
+                                "completed": reason == "completed",
+                                "status": "released", "reason": reason,
+                                "owner_lost": False})
+                return outcome
             finally:
                 conn.close()
+
+    def release(self, lease: dict, reason: str) -> bool:
+        """Checked release returning True only if settled as requested."""
+        try:
+            out = self.release_checked(lease, reason)
+        except (OSError, sqlite3.Error, PreviewError, ValueError, OverflowError):
+            return False
+        return bool(out.get("settled") and out.get("status") == "released" and
+                    out.get("reason") == reason)
 
     def release_session_slots(self, session_id: str, reason: str) -> int:
         if not self.cfg.ledger_path.exists():

@@ -429,6 +429,10 @@ def validate_no_symlink_ancestors(path: Path, *, include_self: bool = True) -> N
         except FileNotFoundError:
             return
         if _stat.S_ISLNK(st.st_mode):
+            if is_self and not include_self:
+                # Self is explicitly excluded: callers unlink a symlink self
+                # safely with lstat/unlink without following it.
+                return
             raise OSError(f"symlink path component refused: {cur}")
         if is_self:
             if include_self and not (_stat.S_ISDIR(st.st_mode) or
@@ -482,13 +486,51 @@ def write_private_file(path: Path, data: bytes, mode: int = 0o600) -> None:
                 pass
 
 
+def open_private_lock_file(path: Path) -> int:
+    """Open/create a private regular lock file without following symlinks.
+
+    Validates every ancestor, rejects an existing symlink/non-regular lock or
+    hardlink, opens O_NOFOLLOW and re-checks the opened inode is a regular file
+    before returning the descriptor for ``flock``.
+    """
+    path = Path(path)
+    validate_no_symlink_ancestors(path, include_self=False)
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        lst = None
+    except OSError as exc:
+        raise OSError(f"cannot lstat lock file: {exc}") from exc
+    if lst is not None:
+        if _stat.S_ISLNK(lst.st_mode) or not _stat.S_ISREG(lst.st_mode):
+            raise OSError(f"lock path is not a private regular file: {path}")
+        if lst.st_nlink != 1:
+            raise OSError(f"hard-linked lock file refused: {path}")
+    try:
+        fd = os.open(str(path),
+                     os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        raise OSError(f"lock open refused: {exc}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not _stat.S_ISREG(fst.st_mode):
+            raise OSError(f"opened lock is not a regular file: {path}")
+        if lst is not None and (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+            raise OSError(f"lock file changed while opening: {path}")
+        os.fchmod(fd, 0o600)
+        return fd
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def write_exclusive_file(path: Path, data: bytes, mode: int = 0o600) -> bool:
     """Create `path` with O_EXCL; never overwrite an existing evidence file."""
     path = Path(path)
-    try:
-        validate_no_symlink_ancestors(path, include_self=False)
-    except OSError:
-        raise
+    validate_no_symlink_ancestors(path, include_self=False)
     try:
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                      os.O_NOFOLLOW | os.O_CLOEXEC, mode)
@@ -499,10 +541,16 @@ def write_exclusive_file(path: Path, data: bytes, mode: int = 0o600) -> bool:
         with os.fdopen(fd, "wb") as fh:
             fd = -1
             fh.write(data)
-    finally:
+    except BaseException:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
+        # Never leave an empty/partial evidence file behind on write failure.
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
     return True

@@ -90,6 +90,7 @@ python scripts/gate_modes.py --mode targeted --changed tests/unit/test_gate_mode
 | Mode | Jobs (in order) | Measured wall seconds |
 |---|---|---|
 | `targeted` (rules below) | `affected-tests`, plus `whole-tree-guards` unless the diff is existing pytest test files | affected-tests: 7 s; whole-tree-guards: 148 s — whole-container wall, measured 2026-12-01 at commit `3a3d3b0fba` |
+| `light` (named narrow low-risk class + same-diff evidence; rules below) | `affected-tests` (explicit affected/regression pytest files); short smoke/health and rollback at merge; full regression deferred and recorded | affected-tests: 17 s — whole-container wall, measured 2026-12-31 on the candidate tree at base `80607bccb` (98 rows in `tests/unit/test_gate_modes_plan.py`; the base tree had 21 rows) |
 | `merge` / `full` | `python-tree` | python-tree: 4760 s in one container (2026-11-30, tree `e9463014`); 1670 s whole-container wall as the slowest of four concurrent single-worker shards (2026-12-01, tree `d1fca7a537`, load average 4.6-8.5 with up to seven such containers on the host at once) |
 
 Every job entry is `{name, argv, why}`. The argv are:
@@ -155,6 +156,94 @@ deleted or renamed; and git positively reports status `M` for every changed
 path. A path git does not report (untracked, for example) is not proven and
 keeps the guards, as does any other doubt. `merge` and `full` keep the whole
 Python selection; nothing is deselected, skipped or made conditional.
+
+Light rule (risk-tiered development gate, owner-approved 2026-12-31):
+development uses targeted fast checks and an independent workspace/visual
+preview; after completion, review; the full suite is not run at every step. The
+`light` path is opt-in and conservative — ordinary/unknown code is never
+automatically low-risk, and arbitrary code or function-body changes always take
+the full gate. It exclusively verifies Git object proofs in the repository:
+distinct resolved base/tip commit shas, the complete UNFILTERED base..tip
+name-status scope parsed NUL-exact with a required final NUL (rejecting
+leading/trailing whitespace, quotes, control characters, non-canonical and
+duplicate/ambiguous paths), the full diff digest (exact SHA-256 of the complete
+diff text), and pre/post blobs read with `git show`. Caller-supplied
+`old_sources`/`new_sources` overrides are ignored in light; fabricated
+revisions or caller scope/digest/text that disagrees with Git refuse before any
+verified scope is reported.
+
+The caller must name one explicit bounded low-risk class:
+`provider-error-classification` accepts ONLY changed named module-level
+declarative constant/regex assignments in `core/llm_quota.py`
+(`_QUOTA_RESET_RE`, `_SPENT_WINDOW_RE`, `_QUOTA_RESET_IN_RE`, `_SPEND_LIMIT_RE`,
+`_REGAIN_ACCESS_RE`) whose RHS is pure literal data or
+`re.compile(literal string[, flags])`; every import, function, class and other
+statement must be AST-identical and symbol kinds preserved, so function/PR
+logic changes (including `core/ai_router.py`) always take the full gate.
+`presentational-ui-text` accepts only static stylesheets `web/src/app.css` and
+`cli/tui/styles.tcss` with token bans; `local-non-shared-state-edit` accepts
+only the explicitly safe non-executable local TUI stylesheet text
+`cli/tui/styles.tcss` (no Python/local-state function bodies anywhere). Globs
+are path-component-safe and never cross `/`. Auxiliary paths are existing
+modified pytest files and a non-executable documentation allowlist
+(`docs/*.md`, `design/*.md`, `tests/README.md`, `README.md`); prompt templates,
+`AGENTS.md` and app configs are never allowed.
+
+Light planning also requires two resolved, distinct base/tip commits
+(`--base <parent> --tip <commit>` for a committed change), complete unfiltered
+status and full diff digest exactly matching declared changed paths: any
+omitted/extra path, added/deleted/renamed file (including a new test file), or
+affected-test outside the complete modified diff is refused. Every changed path
+must be an existing-file modification (`M`), the path count stays within 8, and
+any empty, unsafe, duplicate, unknown or unproven scope fails closed. High-risk
+categories always refuse `light` and prescribe `full`: State data writes,
+auth/security/permission, persistence migrations, cross-project
+concurrency/scheduling, and deployment mechanisms; the existing real
+quiescence, owner, identity and resource protections are unchanged.
+
+Evidence must be distinct retained structured JSON records in the evidence
+mapping, each bound to the reviewed `diff_id`/`traceability.diff_identity` and
+`tip` commit and carrying `role`, `diff_id`, `tip`, `outcome`, `reference`:
+`failure_reproduction` (`reproduced_before_fix`), `smoke_verification`
+(`passed`), `review` (`approved` with meaningful distinct `author`/`reviewer`,
+`reviewed_diff_id` and `reviewed_commit`), `rollback_plan` (`available`) and
+`full_regression_record` (`recorded` or `deferred` with `binding` equal to the
+reviewed diff_id in BOTH outcomes). Each record's `reference` must name a
+distinct existing non-empty retained JSON or Markdown supporting artifact (not
+another evidence record) that is itself bound to the reviewed diff_id and tip
+commit and demonstrates the same role/outcome (JSON artifacts carry
+role/diff_id/tip/outcome plus review identity/verdict and full-regression
+binding; Markdown reports must contain diff_id, tip, role/outcome markers and
+review identities). Reusing one file for two roles, non-JSON/README files,
+negative/nonexistent references and inconsistent bindings refuse.
+`affected_tests` must list existing modified pytest files from the complete
+diff. Optional mirror author/reviewer/verdict/reviewed-diff-id fields, when
+supplied, must agree with the review record. The plan's `affected-tests` job
+lists the changed and evidence-named pytest files explicitly, with no
+deselection. Emergency service recovery uses the same short gate and evidence
+bar, records the full regression afterward and, if red, diagnoses or rolls
+back.
+
+Trust boundary: the planner verifies file existence, JSON/Markdown parsing,
+role/diff_id/tip/outcome/binding/identity consistency and distinctness. It does
+NOT cryptographically prove external events occurred or that reviewer identity
+is unforgeable; forgery resistance requires a trusted evidence/review source
+outside the planner.
+
+Every plan (`targeted`, `light`, `merge`, `full`) carries `traceability` with
+mode, base, tip, changed paths, diff identity and classification reasons; the
+complete diff digest (`diff_digest`), `risk_class`, verification scope and
+record bindings apply to `light` only (non-light modes do not claim digest
+coverage). Existing `targeted`, `merge` and `full` jobs, refusal shapes and
+guards are unchanged; missing git never raises for merge/full planning, while
+light fails closed. The example below prints a light JSON plan/refusal (never
+runs pytest); an accepted plan additionally needs real commits, modified
+affected tests and the bound evidence records/artifacts.
+
+```bash
+# light plan request (prints JSON; never runs pytest)
+python scripts/gate_modes.py --mode light --risk-class presentational-ui-text --base <parent> --tip <commit> --changed web/src/app.css
+```
 
 ## Parallel runs (pytest-xdist)
 

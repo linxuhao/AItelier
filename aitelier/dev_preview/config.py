@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -204,18 +205,25 @@ def load_config() -> Config:
     if lease <= 0:
         raise PreviewError("config_invalid", "AITELIER_PREVIEW_LEASE_SEC must be > 0",
                            blocked_by="not_authorized")
-    hb_default = min(5.0, max(0.05, lease / 3.0))
+    hb_default = min(5.0, lease / 3.0)
     heartbeat = _env_float("AITELIER_PREVIEW_HEARTBEAT_SEC", hb_default,
                            minimum=0.0, maximum=min(lease, MAX_LEASE_SEC))
     if heartbeat <= 0:
         raise PreviewError("config_invalid", "AITELIER_PREVIEW_HEARTBEAT_SEC must be > 0",
+                           blocked_by="not_authorized")
+    if heartbeat >= lease:
+        raise PreviewError("config_invalid",
+                           "AITELIER_PREVIEW_HEARTBEAT_SEC must be < lease",
                            blocked_by="not_authorized")
     queue_max = _env_int("AITELIER_PREVIEW_QUEUE_MAX", 4)
     if queue_max < 0 or queue_max > 64:
         raise PreviewError("config_invalid", "AITELIER_PREVIEW_QUEUE_MAX must be 0..64",
                            blocked_by="not_authorized")
     wait = _env_float("AITELIER_PREVIEW_QUEUE_WAIT_SEC", 10.0,
-                      minimum=0.0, maximum=MAX_TIMEOUT_SEC)
+                      minimum=None, maximum=MAX_TIMEOUT_SEC)
+    if wait <= 0:
+        # Documented <= 0 semantics: disabled queue wait (immediate slot_busy).
+        wait = 0.0
     action_timeout = _env_float("AITELIER_DEV_PREVIEW_ACTION_TIMEOUT_SEC", 30.0,
                                 minimum=0.0, maximum=MAX_TIMEOUT_SEC)
     if action_timeout <= 0:
@@ -251,6 +259,31 @@ def load_config() -> Config:
     if log_tail < 0:
         raise PreviewError("config_invalid", "log tail bytes must be >= 0",
                            blocked_by="not_authorized")
+    def _formal_path(raw, name: str) -> Path:
+        text = str(raw)
+        if not text.strip() or text.endswith("/") or "\x00" in text:
+            raise PreviewError("config_invalid",
+                               f"{name} must be a valid file path",
+                               blocked_by="not_authorized")
+        try:
+            p = Path(text)
+            st = os.stat(p)
+            if not stat.S_ISREG(st.st_mode):
+                raise PreviewError("config_invalid",
+                                   f"{name} must be a regular file path",
+                                   blocked_by="not_authorized")
+        except FileNotFoundError:
+            p = Path(text)
+        except PreviewError:
+            raise
+        except OSError as exc:
+            raise PreviewError("config_invalid",
+                               f"{name} is not a valid path: {exc.strerror or exc}",
+                               blocked_by="not_authorized") from exc
+        return p
+
+    formal_owners_db = _formal_path(owners_db, "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB")
+    deployment_lock = _formal_path(lock, "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK")
     return Config(
         state_root=state_root,
         authorized_roots=roots,
@@ -258,8 +291,8 @@ def load_config() -> Config:
         owner=owner,
         attempt_id=attempt_id,
         project_id=project_id,
-        formal_owners_db=Path(owners_db),
-        deployment_lock=Path(lock),
+        formal_owners_db=formal_owners_db,
+        deployment_lock=deployment_lock,
         godot_bin=os.environ.get("GODOT_BIN") or "godot",
         xvfb_bin=os.environ.get("AITELIER_DEV_PREVIEW_XVFB_BIN") or "Xvfb",
         engine_image_digest=(os.environ.get("AITELIER_DEV_PREVIEW_ENGINE_IMAGE_DIGEST") or None),

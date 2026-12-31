@@ -372,11 +372,39 @@ def emit_envelope(env: dict, limit: int = RESPONSE_BYTES_LIMIT) -> bytes:
 
 
 def write_private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
+    """Create/chmod a private directory without following any symlink component."""
+    import stat as _stat
+    p = Path(path)
+    if not p.is_absolute():
+        p = Path(os.path.abspath(str(p)))
+    if p == Path(p.anchor or "/"):
+        raise OSError("refusing to use filesystem root as a private directory")
+    cur = Path(p.anchor or "/")
+    for part in p.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+            created = False
+        except FileNotFoundError:
+            try:
+                os.mkdir(cur, 0o700)
+                created = True
+            except FileExistsError:
+                created = False
+            st = os.lstat(cur)
+        if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
+            raise OSError(f"path component is not a real directory: {cur}")
+        if created or cur == p:
+            fd = os.open(str(cur), os.O_RDONLY | os.O_DIRECTORY |
+                         os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                fst = os.fstat(fd)
+                if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino) or \
+                        not _stat.S_ISDIR(fst.st_mode):
+                    raise OSError(f"directory changed while validating: {cur}")
+                os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
 
 
 def write_private_file(path: Path, data: bytes, mode: int = 0o600) -> None:

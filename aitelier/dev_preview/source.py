@@ -453,8 +453,10 @@ def apply_sync(source_root: Path, old_entries: list[dict], new_entries: list[dic
                 prev_mode = stat.S_IMODE(os.lstat(dest).st_mode)
             dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             write_mode = 0o700 if (entry["mode"] & 0o111) else 0o600
-            _apply_write(dest, data, write_mode)
+            # Snapshot before touching the destination so a failed write is
+            # also restored (or removed if newly created).
             applied_backups.append((dest, prev_bytes, prev_mode))
+            _apply_write(dest, data, write_mode)
         for rel in deletes:
             dest = dests[rel]
             if not os.path.lexists(dest):
@@ -463,8 +465,8 @@ def apply_sync(source_root: Path, old_entries: list[dict], new_entries: list[dic
                 raise OSError(f"delete target is not a regular file: {rel}")
             prev_bytes = dest.read_bytes()
             prev_mode = stat.S_IMODE(os.lstat(dest).st_mode)
-            dest.unlink()
             applied_backups.append((dest, prev_bytes, prev_mode))
+            dest.unlink()
     except BaseException as exc:
         rollback_errors = []
         for dest, prev_bytes, prev_mode in reversed(applied_backups):
@@ -479,9 +481,23 @@ def apply_sync(source_root: Path, old_entries: list[dict], new_entries: list[dic
                     _apply_write(dest, prev_bytes, prev_mode)
             except OSError as rbe:
                 rollback_errors.append(str(rbe))
-        detail = f"sync apply failed and was rolled back: {exc}"
         if rollback_errors:
-            detail += f"; rollback errors: {len(rollback_errors)}"
+            # Source may be mixed old/new.  Keep every backup snapshot for the
+            # caller-level recovery, and propagate the partial-apply state so
+            # it cannot claim the previous generation was preserved.
+            detail = (f"sync apply failed and rollback had errors: {exc}; "
+                      f"rollback errors: {len(rollback_errors)}")
+            err = PreviewError(
+                "sync_apply_failed", detail, status="failed",
+                blocked_by="source_boundary", needs_reconciliation=True,
+                extra={"partial_apply": True,
+                       "rollback_errors": rollback_errors[:8],
+                       "rollback_material_preserved": True,
+                       "previous_generation_preserved": False})
+            setattr(err, "partial_apply", True)
+            setattr(err, "rollback_backups", list(applied_backups))
+            raise err from exc
+        detail = f"sync apply failed and was rolled back: {exc}"
         if backups_out is not None:
             backups_out.clear()
         if isinstance(exc, PreviewError):

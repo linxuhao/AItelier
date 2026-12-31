@@ -177,10 +177,96 @@ def private_session_env(cfg: Config, session_dir: Path) -> dict:
     return env
 
 
+def _real_dir_strict(path: Path) -> bool:
+    """True only for an existing real directory with no symlink ancestors."""
+    try:
+        abs_path = Path(os.path.abspath(str(path)))
+        st = os.lstat(abs_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
+        return os.path.realpath(str(abs_path)) == str(abs_path)
+    except OSError:
+        return False
+
+
 def create_session_layout(session_dir: Path) -> None:
-    for sub in ("source", "home", "xdg/data", "xdg/config", "xdg/cache",
-                "tmp", "logs", "evidence", "cache", "tmp/control"):
-        write_private_dir(session_dir / sub)
+    try:
+        write_private_dir(session_dir)
+        if not _real_dir_strict(session_dir):
+            raise OSError("session directory has a symlinked ancestor")
+        for sub in ("source", "home", "xdg/data", "xdg/config", "xdg/cache",
+                    "tmp", "logs", "evidence", "cache", "tmp/control"):
+            write_private_dir(session_dir / sub)
+            if not _real_dir_strict(session_dir / sub):
+                raise OSError(f"session layout path is not real: {sub}")
+    except OSError as exc:
+        raise PreviewError(
+            "session_layout_invalid",
+            f"session layout path is not a real directory chain: {exc}",
+            status="failed", blocked_by="source_boundary") from exc
+
+
+def _open_log_append(session_dir: Path, name: str) -> int:
+    """Open a session log for append without following symlinks/ancestors."""
+    if not _real_dir_strict(session_dir):
+        raise OSError("session directory is not a real directory")
+    logs = session_dir / "logs"
+    if not _real_dir_strict(logs):
+        raise OSError("session logs directory is not a real directory")
+    dirfd = os.open(str(logs), os.O_RDONLY | os.O_DIRECTORY |
+                    os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = -1
+    try:
+        try:
+            lst = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+        except FileNotFoundError:
+            lst = None
+        if lst is not None and (not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1):
+            raise OSError(f"log file is not a private regular file: {name}")
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_APPEND |
+                     os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dirfd)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+            raise OSError(f"log file is not a private regular file: {name}")
+        if lst is not None and (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+            raise OSError(f"log file changed while opening: {name}")
+        os.fchmod(fd, 0o600)
+        return fd
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(dirfd)
+
+
+def _clean_control_dir(control_dir: Path) -> None:
+    """Remove regular/symlink control entries via a validated directory fd."""
+    if not _real_dir_strict(control_dir):
+        raise OSError("control directory is not a real directory")
+    fd = os.open(str(control_dir), os.O_RDONLY | os.O_DIRECTORY |
+                 os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fst = os.fstat(fd)
+        lst = os.lstat(control_dir)
+        if not stat.S_ISDIR(fst.st_mode) or \
+                (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+            raise OSError("control directory changed while validating")
+        for entry in os.scandir(fd):
+            try:
+                est = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(est.st_mode) or stat.S_ISLNK(est.st_mode):
+                try:
+                    os.unlink(entry.name, dir_fd=fd)
+                except OSError:
+                    pass
+    finally:
+        os.close(fd)
 
 
 # ── engine/cache identity ───────────────────────────────────────────────────
@@ -723,10 +809,13 @@ def _unseal_and_remove(root: Path) -> None:
                 pass
             return
         if stat.S_ISREG(st.st_mode):
-            try:
-                os.chmod(p, 0o600)
-            except OSError:
-                pass
+            # Never chmod a shared inode through a hard link; remove only this
+            # directory entry and leave external link permissions untouched.
+            if st.st_nlink == 1:
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
         try:
             os.unlink(p)
         except OSError:
@@ -1269,6 +1358,17 @@ def verify_process_record(record, cfg=None, session_dir=None, session_id=None, *
     if not isinstance(record, dict):
         return {"status": "unknown", "reason": "invalid process record"}
     role = record.get("role")
+    if role == "process_group":
+        pgid = record.get("pgid")
+        if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1 or \
+                pgid == os.getpgrp():
+            return {"status": "unknown", "reason": "invalid recorded process group"}
+        members = _proc_group_members(pgid)
+        if not members:
+            return {"status": "gone", "reason": ""}
+        return {"status": "unknown",
+                "reason": "group descendants remain",
+                "members": members[:16]}
     if role not in ("godot", "xvfb", "watcher"):
         return {"status": "unknown", "reason": "unknown recorded role"}
     if role == "xvfb" and display is None and isinstance(runtime, dict):
@@ -1367,7 +1467,24 @@ def _signal_authorized(cfg, procs, statuses, authorized_groups, sig,
         current[i] = verify_process_record(
             p, cfg, session_dir, session_id, display=display)
     any_unknown = any(v["status"] == "unknown" for v in current.values())
-    groups_now = set(authorized_groups) if not any_unknown else set()
+    groups_now = set()
+    if not any_unknown:
+        # Authorization must still hold at signalling time: the group leader
+        # (and every member record) must revalidate as live right now.  A
+        # live->gone transition due to PID reuse / exit must never killpg.
+        for pgid in authorized_groups:
+            if len(statuses) != len(procs):
+                continue
+            leaders = []
+            for i, p in enumerate(procs):
+                if p.get("pid") == pgid and p.get("pgid") == pgid and \
+                        p.get("role") in ("xvfb", "godot", "watcher"):
+                    leaders.append(i)
+            if not leaders:
+                continue
+            if all(statuses[i]["status"] == "live" and
+                   current[i]["status"] == "live" for i in leaders):
+                groups_now.add(pgid)
     for pgid in sorted(groups_now):
         try:
             os.killpg(pgid, sig)
@@ -1526,21 +1643,28 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
     if not (source / "project.godot").is_file():
         raise PreviewError("runtime_start_failed", "session source has no project.godot",
                            status="failed", blocked_by="runtime_absent")
-    create_session_layout(session_dir)
-    control_dir = session_dir / "tmp" / "control"
-    write_private_dir(control_dir)
-    for entry in list(os.scandir(control_dir)):
-        try:
-            st = os.lstat(entry.path)
-            if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-                os.unlink(entry.path)
-        except OSError:
-            pass
+    try:
+        create_session_layout(session_dir)
+        control_dir = session_dir / "tmp" / "control"
+        _clean_control_dir(control_dir)
+    except PreviewError:
+        raise
+    except OSError as exc:
+        raise PreviewError(
+            "runtime_start_failed",
+            f"session layout path is not safe: {exc}",
+            status="failed", blocked_by="runtime_absent") from exc
     env = private_session_env(cfg, session_dir)
     env["AITELIER_DEV_PREVIEW_CONTROL_DIR"] = str(control_dir)
     env["AITELIER_DEV_PREVIEW_GENERATION"] = str(generation)
-    logs = session_dir / "logs"
-    write_private_dir(logs)
+    try:
+        logs = session_dir / "logs"
+        write_private_dir(logs)
+    except OSError as exc:
+        raise PreviewError(
+            "runtime_start_failed",
+            f"session logs directory is not safe: {exc}",
+            status="failed", blocked_by="runtime_absent") from exc
     procs: list[dict] = []
     display = None
     xvfb = None
@@ -1549,7 +1673,8 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
         if mode == "windowed":
             display = _choose_display(session_id)
             try:
-                disp_log = (logs / "display.log").open("ab", buffering=0)
+                disp_log = os.fdopen(_open_log_append(session_dir, "display.log"),
+                                     "ab", buffering=0)
             except OSError as exc:
                 raise PreviewError("runtime_start_failed",
                                    f"display log unavailable: {exc}",
@@ -1607,10 +1732,18 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
             stderr_offset = st_stderr.st_size if stat.S_ISREG(st_stderr.st_mode) else 0
         except OSError:
             stderr_offset = 0
+        out_log = None
+        err_log = None
         try:
-            out_log = (logs / "stdout.log").open("ab", buffering=0)
-            err_log = (logs / "stderr.log").open("ab", buffering=0)
+            out_log = os.fdopen(_open_log_append(session_dir, "stdout.log"),
+                                "ab", buffering=0)
+            err_log = os.fdopen(_open_log_append(session_dir, "stderr.log"),
+                                "ab", buffering=0)
         except OSError as exc:
+            if out_log is not None:
+                out_log.close()
+            if err_log is not None:
+                err_log.close()
             raise PreviewError("runtime_start_failed",
                                f"runtime log unavailable: {exc}",
                                status="failed", blocked_by="runtime_absent") from exc
@@ -1622,8 +1755,10 @@ def start_runtime(cfg: Config, session_dir: Path, session_id: str,
             raise PreviewError("runtime_start_failed", "GODOT_BIN is not available",
                                status="failed", blocked_by="runtime_absent") from exc
         finally:
-            out_log.close()
-            err_log.close()
+            if out_log is not None:
+                out_log.close()
+            if err_log is not None:
+                err_log.close()
         actual_pgid = pgid if pgid else godot.pid
         godot_rec = _record_process("godot", godot, actual_pgid)
         procs.append(godot_rec)
@@ -1754,7 +1889,8 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
         "PYTHONDONTWRITEBYTECODE": "1",
     })
     try:
-        wlog = (logs / "watcher.log").open("ab", buffering=0)
+        wlog = os.fdopen(_open_log_append(session_dir, "watcher.log"),
+                         "ab", buffering=0)
     except OSError as exc:
         raise PreviewError("runtime_start_failed",
                            f"watcher log unavailable: {exc}",
@@ -1943,11 +2079,29 @@ def parse_png_size_bytes(data: bytes) -> tuple[int, int] | None:
     if expected <= 0 or expected > 64 * 1024 * 1024:
         return None
     try:
-        raw = zlib.decompress(bytes(idat))
+        dec = zlib.decompressobj()
+        # Bound inflation at expected+1 bytes; a compression bomb cannot expand
+        # arbitrarily in memory and is rejected as soon as output exceeds the
+        # exact image payload size.
+        raw = dec.decompress(bytes(idat), expected + 1)
+        if len(raw) > expected:
+            return None
+        if dec.unconsumed_tail:
+            extra = dec.decompress(dec.unconsumed_tail, 1)
+            if extra:
+                return None
+            if dec.unconsumed_tail:
+                return None
+        if not dec.eof:
+            return None
     except zlib.error:
         return None
     if len(raw) != expected:
         return None
+    row_len = stride + 1
+    for off in range(0, expected, row_len):
+        if raw[off] not in (0, 1, 2, 3, 4):
+            return None
     return int(width), int(height)
 
 

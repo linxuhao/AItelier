@@ -42,6 +42,13 @@ def _validate_lease_bounds(cfg) -> None:
         raise PreviewError("config_invalid",
                            f"lease must be finite in (0, {MAX_LEASE_SEC}]",
                            blocked_by="not_authorized")
+    hb = getattr(cfg, "heartbeat_sec", None)
+    if hb is not None:
+        if not isinstance(hb, (int, float)) or isinstance(hb, bool) or \
+                not math.isfinite(float(hb)) or not (0 < float(hb) < float(lease)):
+            raise PreviewError("config_invalid",
+                               "heartbeat must be finite and strictly < lease",
+                               blocked_by="not_authorized")
     slots = cfg.slots
     if not isinstance(slots, int) or isinstance(slots, bool) or slots < 1 or slots > 2:
         raise PreviewError("invalid_slot_capacity",
@@ -332,30 +339,38 @@ class SlotLedger:
     def _init_locked(self, conn: sqlite3.Connection) -> None:
         conn.executescript(_SCHEMA)
 
+    @staticmethod
+    def _valid_future_lease(lease, now: float) -> bool:
+        return (isinstance(lease, (int, float)) and
+                not isinstance(lease, bool) and
+                math.isfinite(float(lease)) and
+                now < float(lease) <= now + MAX_LEASE_SEC)
+
+    def _expire_active_row_locked(self, conn: sqlite3.Connection, row,
+                                  now: float) -> bool:
+        """Transition an expired active row truthfully; never renew/complete it."""
+        if self._valid_future_lease(row["lease_expires_at"], now):
+            return False
+        status = recorded_process_status(row["pid"], row["process_start_ticks"],
+                                         row["boot_id"])
+        if status == "gone":
+            conn.execute(
+                "UPDATE slots SET status='released', reason=?, ended_at=?, "
+                "lease_expires_at=? WHERE slot_id=? AND status='active'",
+                ("lease_expired_owner_gone", now, now, row["slot_id"]))
+        else:
+            conn.execute(
+                "UPDATE slots SET status='owner_lost', reason=?, ended_at=?, "
+                "lease_expires_at=? WHERE slot_id=? AND status='active'",
+                ("lease_expired_owner_live" if status == "live"
+                 else "lease_expired_owner_unknown", now, now, row["slot_id"]))
+        conn.commit()
+        return True
+
     def _reap_locked(self, conn: sqlite3.Connection, now: float) -> None:
         rows = conn.execute("SELECT * FROM slots WHERE status='active'").fetchall()
         for row in rows:
-            lease = row["lease_expires_at"]
-            valid_future = (isinstance(lease, (int, float)) and
-                            not isinstance(lease, bool) and
-                            math.isfinite(float(lease)) and
-                            now < float(lease) <= now + MAX_LEASE_SEC)
-            if valid_future:
-                continue
-            status = recorded_process_status(row["pid"], row["process_start_ticks"],
-                                             row["boot_id"])
-            if status == "gone":
-                conn.execute(
-                    "UPDATE slots SET status='released', reason=?, ended_at=? "
-                    "WHERE slot_id=? AND status='active'",
-                    ("lease_expired_owner_gone", now, row["slot_id"]))
-            else:
-                conn.execute(
-                    "UPDATE slots SET status='owner_lost', reason=?, ended_at=? "
-                    "WHERE slot_id=? AND status='active'",
-                    ("lease_expired_owner_live" if status == "live"
-                     else "lease_expired_owner_unknown", now, row["slot_id"]))
-        conn.commit()
+            self._expire_active_row_locked(conn, row, now)
 
     def _claim_locked(self, conn: sqlite3.Connection, slot_id: int, cfg: Config,
                       session_id: str, generation: int, owner_id: str,
@@ -613,8 +628,15 @@ class SlotLedger:
             finally:
                 conn.close()
 
+    def _select_own_active_locked(self, conn: sqlite3.Connection, lease: dict):
+        return conn.execute(
+            "SELECT * FROM slots WHERE slot_id=? AND status='active' "
+            "AND owner_id=? AND session_id=? AND generation=?",
+            (lease.get("slot_id"), lease.get("owner_id"),
+             lease.get("session_id"), lease.get("generation"))).fetchone()
+
     def lease_owned(self, lease: dict) -> bool:
-        """True only while this exact lease owner still holds the active row."""
+        """True only while this exact lease owner still holds an unexpired row."""
         if not isinstance(lease, dict):
             return False
         try:
@@ -622,15 +644,16 @@ class SlotLedger:
                 conn = self._connect()
                 try:
                     self._init_locked(conn)
-                    row = conn.execute(
-                        "SELECT * FROM slots WHERE slot_id=? AND status='active' "
-                        "AND owner_id=? AND session_id=? AND generation=?",
-                        (lease.get("slot_id"), lease.get("owner_id"),
-                         lease.get("session_id"), lease.get("generation"))).fetchone()
-                    return row is not None
+                    row = self._select_own_active_locked(conn, lease)
+                    if row is None:
+                        return False
+                    now = time.time()
+                    if self._expire_active_row_locked(conn, row, now):
+                        return False
+                    return True
                 finally:
                     conn.close()
-        except (OSError, sqlite3.Error, PreviewError):
+        except (OSError, sqlite3.Error, PreviewError, ValueError, OverflowError):
             return False
 
     def heartbeat(self, lease: dict) -> bool:
@@ -646,6 +669,12 @@ class SlotLedger:
             conn = self._connect()
             try:
                 self._init_locked(conn)
+                row = self._select_own_active_locked(conn, lease)
+                if row is None:
+                    return False
+                if self._expire_active_row_locked(conn, row, now):
+                    # Expired: never renew; live/unknown holders are owner_lost.
+                    return False
                 cur = conn.execute(
                     "UPDATE slots SET heartbeat_at=?, lease_expires_at=? "
                     "WHERE slot_id=? AND owner_id=? AND session_id=? AND "
@@ -667,6 +696,13 @@ class SlotLedger:
             conn = self._connect()
             try:
                 self._init_locked(conn)
+                row = self._select_own_active_locked(conn, lease)
+                if row is None:
+                    return
+                if self._expire_active_row_locked(conn, row, now):
+                    # Expired lease can never be marked completed; owner_lost
+                    # rows require reconciliation on the next admission.
+                    return
                 conn.execute(
                     "UPDATE slots SET status='released', reason=?, ended_at=?, "
                     "lease_expires_at=? WHERE slot_id=? AND owner_id=? AND "

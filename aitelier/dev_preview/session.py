@@ -158,6 +158,38 @@ def save_state(sdir: Path, session: dict) -> None:
     write_private_file(sdir / "state.json", json_bytes(session))
 
 
+def _bump_lifecycle(session: dict) -> None:
+    """Increment session lifecycle revision on runtime state transitions."""
+    session["lifecycle_revision"] = int(session.get("lifecycle_revision") or 0) + 1
+
+
+def _manifest_matches_session(session: dict, manifest: Manifest) -> bool:
+    src = session.get("source") or {}
+    return (src.get("sync_manifest_sha256") == manifest.sha256 and
+            src.get("commit") == manifest.commit and
+            src.get("tree") == manifest.tree and
+            session.get("untracked_policy") == manifest.untracked_policy)
+
+
+def _bound_stale_error(detail: str, generation: int | None = None) -> PreviewError:
+    extra = {"reload_required": True}
+    if generation is not None:
+        extra["generation"] = generation
+    return PreviewError("stale_generation", detail,
+                        blocked_by="stale_generation", status="refused",
+                        error="preview source is stale", extra=extra)
+
+
+def _remove_shots(shots: list[dict]) -> None:
+    for shot in shots or []:
+        try:
+            path = shot.get("path") if isinstance(shot, dict) else None
+            if isinstance(path, str) and path:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
 def _formal_error(formal: dict, waited_sec: float = 0.0,
                   wait_timeout_sec: float = 0.0) -> PreviewError:
     owner_kind = formal.get("owner_kind") or "active"
@@ -336,6 +368,7 @@ def park_session(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
             new_rt["parked_owner_kind"] = formal.get("owner_kind")
             new_rt["parked_owner_id"] = formal.get("owner_id")
         session["runtime"] = new_rt
+        _bump_lifecycle(session)
         save_state(sdir, session)
         return stop_res
 
@@ -356,6 +389,7 @@ def _stop_and_record(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
         new_rt = apply_stop_result(rt, stop_res, reason, desired_state)
         new_rt["mode"] = rt.get("mode") or session.get("runtime_mode") or "windowed"
         session["runtime"] = new_rt
+        _bump_lifecycle(session)
         save_state(sdir, session)
         return stop_res
 
@@ -490,17 +524,26 @@ def cmd_start(ctx: CommandContext, args) -> dict:
     from .runtime import ensure_render_backend
     ensure_render_backend(cfg)  # refuse explicit GPU without node before any effect
     mode = args.runtime
-    # Validation complete: now create the private session root.
-    write_private_dir(cfg.state_root)
-    write_private_dir(cfg.sessions_dir)
-    sid = "dp_" + secrets.token_hex(8)
-    sdir = _session_dir(cfg, sid)
-    while sdir.exists():
+    # Validation complete: now create the private session root (no symlink
+    # ancestors/components followed at any step).
+    try:
+        write_private_dir(cfg.state_root)
+        write_private_dir(cfg.sessions_dir)
         sid = "dp_" + secrets.token_hex(8)
         sdir = _session_dir(cfg, sid)
-    write_private_dir(sdir)
-    from .runtime import create_session_layout
-    create_session_layout(sdir)
+        while os.path.lexists(sdir):
+            sid = "dp_" + secrets.token_hex(8)
+            sdir = _session_dir(cfg, sid)
+        write_private_dir(sdir)
+        from .runtime import create_session_layout
+        create_session_layout(sdir)
+    except PreviewError:
+        raise
+    except OSError as exc:
+        raise PreviewError(
+            "session_layout_invalid",
+            f"session layout path is not a real directory chain: {exc}",
+            status="failed", blocked_by="source_boundary") from exc
     session = {
         "schema": SCHEMA,
         "session_id": sid,
@@ -516,6 +559,7 @@ def cmd_start(ctx: CommandContext, args) -> dict:
         "source": manifest.source_identity(),
         "cache": {},
         "runtime": {"state": "stopped", "mode": mode, "processes": []},
+        "lifecycle_revision": 1,
         "evidence_seq": 0,
         "created_utc": utc_iso(None),
         "updated_utc": utc_iso(None),
@@ -542,6 +586,7 @@ def cmd_start(ctx: CommandContext, args) -> dict:
         except PreviewError as exc:
             session["runtime"] = {"state": "failed", "mode": mode, "processes": [],
                                   "reason": exc.code}
+            _bump_lifecycle(session)
             save_state(sdir, session)
             ctx.session = session
             exc.extra.setdefault("compile_ok", exc.code != "import_failed")
@@ -564,11 +609,52 @@ def cmd_start(ctx: CommandContext, args) -> dict:
             runtime = _launch_runtime(cfg, sdir, sid, 1, mode)
         except PreviewError as exc:
             session["runtime"] = _failed_runtime_from_exc(exc, mode)
+            _bump_lifecycle(session)
             save_state(sdir, session)
             ctx.session = session
             raise
         session["runtime"] = runtime
-        save_state(sdir, session)
+        _bump_lifecycle(session)
+        try:
+            save_state(sdir, session)
+        except BaseException as save_exc:
+            # Runtime/watcher were already spawned; clean them up and preserve
+            # any unconfirmed residuals rather than leaving processes untracked.
+            stop_res = stop_runtime(cfg, runtime, "state_save_failed",
+                                    session_dir=sdir, session_id=sid,
+                                    display=runtime.get("display"))
+            new_rt = apply_stop_result(runtime, stop_res, "state_save_failed",
+                                       "failed")
+            new_rt["mode"] = runtime.get("mode") or mode
+            session["runtime"] = new_rt
+            _bump_lifecycle(session)
+            persisted = False
+            try:
+                save_state(sdir, session)
+                persisted = True
+            except BaseException:
+                persisted = False
+            ctx.session = session
+            if not stop_res.get("stopped"):
+                err = PreviewError(
+                    "state_save_failed",
+                    "runtime started but state save failed; cleanup unconfirmed",
+                    status="failed",
+                    blocked_by="owner_lost_requires_reconciliation",
+                    needs_reconciliation=True,
+                    extra={"residual_processes":
+                           stop_res.get("residual_processes") or [],
+                           "residual_records":
+                           stop_res.get("residual_records") or [],
+                           "residuals_persisted": persisted,
+                           "cleanup_confirmed": False})
+                raise err from save_exc
+            raise PreviewError(
+                "state_save_failed",
+                "runtime started but state save failed; spawned runtime cleaned up",
+                status="failed", blocked_by="runtime_absent",
+                extra={"cleanup_confirmed": True,
+                       "residuals_persisted": persisted}) from save_exc
         ctx.session = session
     env = base_envelope(cfg, "start", ctx.operation_id, session=session)
     env["result"] = {
@@ -803,12 +889,15 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
     old_cache_path = stage / "rollback_cache"
     new_cache_installed = False
     new_runtime = None
+    launch_residual_records: list = []
+    launch_residual_procs: list = []
+    partial_apply = False
     manifest_written_holder = {"v": False}
 
     def rollback(reason_code: str, *, formal: dict | None = None) -> list[str]:
         errors: list[str] = []
-        residual_records: list = []
-        residual_procs: list = []
+        residual_records: list = list(launch_residual_records)
+        residual_procs: list = list(launch_residual_procs)
         if new_runtime is not None:
             sr = stop_runtime(cfg, new_runtime, reason_code, session_dir=sdir,
                               session_id=sid, display=new_runtime.get("display"))
@@ -837,13 +926,11 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
                 shutil.move(str(old_cache_moved), str(cache_dir))
         except Exception as exc:
             errors.append(f"cache rollback: {exc}")
-        if applied:
-            if backups:
-                errors.extend(restore_snapshot(backups))
-            _restore_file_snapshot(probe_path, probe_snap, errors, "probe rollback")
-            _restore_file_snapshot(project_path, project_snap, errors,
-                                   "project.godot rollback")
-        elif probe_installed:
+        if partial_apply or backups:
+            # apply_sync already attempted an internal rollback; retry from the
+            # retained snapshots and propagate any restoration failure.
+            errors.extend(restore_snapshot(backups))
+        if applied or probe_installed:
             _restore_file_snapshot(probe_path, probe_snap, errors, "probe rollback")
             _restore_file_snapshot(project_path, project_snap, errors,
                                    "project.godot rollback")
@@ -918,6 +1005,7 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
                 not old_stop_attempted and new_runtime is None and
                 manifest_written_holder["v"] is False and formal is None and
                 not residual_records and not residual_procs and not errors):
+            _bump_lifecycle(session)
             try:
                 save_state(sdir, session)
             except OSError as exc:
@@ -926,8 +1014,14 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
         return errors
 
     try:
-        diff = apply_sync(source_dir, old_entries, manifest.entries, raw_root,
-                          backups_out=backups)
+        try:
+            diff = apply_sync(source_dir, old_entries, manifest.entries, raw_root,
+                              backups_out=backups)
+        except BaseException as apply_exc:
+            if getattr(apply_exc, "partial_apply", False) or backups:
+                partial_apply = True
+                mutated = True
+            raise
         applied = True
         mutated = True
         install_probe(source_dir)
@@ -970,7 +1064,13 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
         formal = check_formal_demand(cfg)
         if formal.get("formal_demand"):
             raise _ReloadFormal(formal)
-        new_runtime = _launch_runtime(cfg, sdir, sid, target_gen, mode)
+        try:
+            new_runtime = _launch_runtime(cfg, sdir, sid, target_gen, mode)
+        except BaseException as launch_exc:
+            extra = getattr(launch_exc, "extra", {}) or {}
+            launch_residual_records.extend(extra.get("residual_records") or [])
+            launch_residual_procs.extend(extra.get("residual_processes") or [])
+            raise
         formal = check_formal_demand(cfg)
         if formal.get("formal_demand"):
             raise _ReloadFormal(formal)
@@ -980,6 +1080,7 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
         session["source"] = manifest.source_identity()
         session["cache"] = cache_report
         session["runtime"] = new_runtime
+        _bump_lifecycle(session)
         save_state(sdir, session)
         ctx.session = session
         return {
@@ -1014,9 +1115,16 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
         errors = rollback(reason_code)
         if errors:
             if isinstance(exc, PreviewError):
+                exc.extra.setdefault("apply_rollback_errors",
+                                     exc.extra.pop("rollback_errors", []))
                 exc.extra["rollback_errors"] = errors[:8]
                 exc.extra["rollback_material_preserved"] = True
+                exc.extra["previous_generation_preserved"] = False
+                if launch_residual_records or launch_residual_procs:
+                    exc.extra["residual_records"] = launch_residual_records
+                    exc.extra["residual_processes"] = launch_residual_procs
                 exc.needs_reconciliation = True
+                exc.blocked_by = "owner_lost_requires_reconciliation"
                 setattr(exc, "_keep_stage", True)
                 raise
             wrapped = PreviewError(
@@ -1027,11 +1135,29 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
                 extra={"generation": old_gen,
                        "previous_generation_preserved": False,
                        "rollback_errors": errors[:8],
-                       "rollback_material_preserved": True})
+                       "rollback_material_preserved": True,
+                       "residual_processes": launch_residual_procs,
+                       "residual_records": launch_residual_records})
             setattr(wrapped, "_keep_stage", True)
             raise wrapped from exc
         if isinstance(exc, PreviewError):
             exc.extra.setdefault("generation", old_gen)
+            if launch_residual_records or launch_residual_procs:
+                exc.extra["residual_processes"] = launch_residual_procs
+                exc.extra["residual_records"] = launch_residual_records
+                exc.extra["previous_generation_preserved"] = False
+                exc.needs_reconciliation = True
+                raise
+            if partial_apply:
+                # Caller-level restore succeeded; propagate the original
+                # apply_sync rollback errors while truthfully preserving old gen.
+                exc.extra["apply_rollback_errors"] = exc.extra.pop(
+                    "rollback_errors", [])
+                exc.extra.pop("rollback_material_preserved", None)
+                exc.extra.pop("partial_apply", None)
+                exc.extra["previous_generation_preserved"] = True
+                exc.needs_reconciliation = False
+                raise
             exc.extra.setdefault("previous_generation_preserved", True)
             raise
         raise
@@ -1058,10 +1184,14 @@ def cmd_reload(ctx: CommandContext, args) -> dict:
         mode = (session.get("runtime") or {}).get("mode") or \
             session.get("runtime_mode") or "windowed"
         target_cache = cache_identity(cfg, manifest.project_config_sha256)
-        existing_key = (session.get("cache") or {}).get("cache_key") or \
-            (read_cache_identity(sdir) or {}).get("cache_key")
-        if reuse and existing_key is not None and \
-                existing_key != target_cache["cache_key"]:
+        session_key = (session.get("cache") or {}).get("cache_key")
+        disk_ident = read_cache_identity(sdir)
+        disk_key = disk_ident.get("cache_key") if isinstance(disk_ident, dict) else None
+        known_keys = [k for k in (session_key, disk_key) if k is not None]
+        mismatched_keys = [k for k in known_keys
+                           if k != target_cache["cache_key"]]
+        if reuse and mismatched_keys:
+            prev_key = mismatched_keys[0]
             raise PreviewError(
                 "cache_identity_mismatch",
                 "explicit cache reuse refused: cache identity mismatch",
@@ -1070,17 +1200,22 @@ def cmd_reload(ctx: CommandContext, args) -> dict:
                 extra={"identity_mismatch": True,
                        "code": "cache_identity_mismatch",
                        "cache_key": target_cache["cache_key"],
-                       "previous_cache_key": existing_key,
+                       "previous_cache_key": prev_key,
                        "engine_version": target_cache["engine_version"],
                        "engine_digest": target_cache["engine_digest"],
                        "project_config_sha256": target_cache["project_config_sha256"],
                        "cache_format": target_cache["cache_format"]})
         changed = check_manifest_change(session, manifest)
         rt = session.get("runtime") or {}
-        cache_changed = existing_key != target_cache["cache_key"]
+        # Both recorded and on-disk identity must agree, and the watcher must
+        # still be live; an unchanged reload may not report cache reuse
+        # without verifying them.
+        cache_changed = (session_key != target_cache["cache_key"] or
+                         disk_key != target_cache["cache_key"])
+        watcher_live = watcher_alive(rt, cfg, sdir, session["session_id"])
         needs_restart = (rt.get("state") == "parked" or
                          not runtime_alive(rt, cfg, sdir, session["session_id"]) or
-                         cache_changed)
+                         not watcher_live or cache_changed)
         if not changed and not needs_restart:
             cache_report = dict(session.get("cache") or {})
             cache_report.update({
@@ -1102,6 +1237,7 @@ def cmd_reload(ctx: CommandContext, args) -> dict:
             return env
         old_gen = int(session.get("generation") or 0)
         old_source_sha = (session.get("source") or {}).get("sync_manifest_sha256")
+        old_revision = int(session.get("lifecycle_revision") or 0)
         old_entries = load_manifest_entries(sdir)
         stage = sdir / "tmp" / ("reload-" + uuid.uuid4().hex[:10])
         write_private_dir(stage)
@@ -1181,6 +1317,14 @@ def cmd_reload(ctx: CommandContext, args) -> dict:
                 err.extra.setdefault("generation", old_gen)
                 err.extra.setdefault("previous_generation_preserved", True)
                 raise err
+            if int(session.get("lifecycle_revision") or 0) != old_revision:
+                raise PreviewError(
+                    "stale_generation",
+                    "session runtime lifecycle changed during reload staging",
+                    blocked_by="stale_generation", status="refused",
+                    error="preview session changed during staging",
+                    extra={"generation": old_gen,
+                           "previous_generation_preserved": True})
             _require_residual_clear(session, "reload restart")
             result = _perform_reload_commit(
                 ctx, session, sdir, manifest, mode, old_gen=old_gen,
@@ -1244,6 +1388,10 @@ def _ensure_runtime_for_observation(ctx: CommandContext, session: dict,
     with session_lock(sdir):
         _fresh_state(sdir, session)
         ctx.session = session
+        if not _manifest_matches_session(session, manifest):
+            raise _bound_stale_error(
+                "session generation/source changed after manifest validation",
+                int(session.get("generation") or 0))
         rt = session.get("runtime") or {}
         if runtime_alive(rt, cfg, sdir, sid):
             return copy.deepcopy(rt)
@@ -1268,11 +1416,50 @@ def _ensure_runtime_for_observation(ctx: CommandContext, session: dict,
                                            int(session["generation"]), mode)
             except PreviewError as exc:
                 session["runtime"] = _failed_runtime_from_exc(exc, mode)
+                _bump_lifecycle(session)
                 save_state(sdir, session)
                 ctx.session = session
                 raise
             session["runtime"] = restored
-            save_state(sdir, session)
+            _bump_lifecycle(session)
+            try:
+                save_state(sdir, session)
+            except BaseException as save_exc:
+                stop_res = stop_runtime(
+                    cfg, restored, "state_save_failed", session_dir=sdir,
+                    session_id=sid, display=restored.get("display"))
+                new_rt = apply_stop_result(restored, stop_res,
+                                           "state_save_failed", "failed")
+                new_rt["mode"] = restored.get("mode") or mode
+                session["runtime"] = new_rt
+                _bump_lifecycle(session)
+                persisted = False
+                try:
+                    save_state(sdir, session)
+                    persisted = True
+                except BaseException:
+                    persisted = False
+                ctx.session = session
+                if not stop_res.get("stopped"):
+                    err = PreviewError(
+                        "state_save_failed",
+                        "parked runtime restored but state save failed; cleanup unconfirmed",
+                        status="failed",
+                        blocked_by="owner_lost_requires_reconciliation",
+                        needs_reconciliation=True,
+                        extra={"residual_processes":
+                               stop_res.get("residual_processes") or [],
+                               "residual_records":
+                               stop_res.get("residual_records") or [],
+                               "residuals_persisted": persisted,
+                               "cleanup_confirmed": False})
+                    raise err from save_exc
+                raise PreviewError(
+                    "state_save_failed",
+                    "parked runtime restored but state save failed; runtime cleaned up",
+                    status="failed", blocked_by="runtime_absent",
+                    extra={"cleanup_confirmed": True,
+                           "residuals_persisted": persisted}) from save_exc
             ctx.session = session
             return copy.deepcopy(restored)
         if rt.get("state") == "running":
@@ -1282,6 +1469,7 @@ def _ensure_runtime_for_observation(ctx: CommandContext, session: dict,
             new_rt = apply_stop_result(rt, stop_res, "runtime_absent", "stopped")
             new_rt["mode"] = rt.get("mode") or session.get("runtime_mode") or "windowed"
             session["runtime"] = new_rt
+            _bump_lifecycle(session)
             save_state(sdir, session)
             ctx.session = session
             raise PreviewError("runtime_absent", "session runtime process is not running",
@@ -1414,6 +1602,7 @@ def _stop_observation_runtime(ctx: CommandContext, session: dict, sdir: Path,
         new_rt = apply_stop_result(fresh_rt, stop_res, reason, "stopped")
         new_rt["mode"] = fresh_rt.get("mode") or session.get("runtime_mode") or "windowed"
         session["runtime"] = new_rt
+        _bump_lifecycle(session)
         save_state(sdir, session)
         ctx.session = session
         return True, stop_res, new_rt
@@ -1421,13 +1610,26 @@ def _stop_observation_runtime(ctx: CommandContext, session: dict, sdir: Path,
 
 def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str,
                      timeout, runtime_actions: list[dict],
-                     expected_paths: list[Path]) -> tuple[dict, dict, list[dict]]:
+                     expected_paths: list[Path], *,
+                     manifest: Manifest | None = None,
+                     bound_generation: int | None = None) -> tuple[dict, dict, list[dict]]:
     """Admit, execute and commit one observation tied to runtime identity+generation."""
     cfg = ctx.cfg
     sid = session["session_id"]
+
+    def check_binding():
+        if manifest is not None and (
+                not _manifest_matches_session(session, manifest) or
+                (bound_generation is not None and
+                 int(session.get("generation") or 0) != bound_generation)):
+            raise _bound_stale_error(
+                "session generation/source changed after manifest validation",
+                int(session.get("generation") or 0))
+
     with session_lock(sdir):
         _fresh_state(sdir, session)
         ctx.session = session
+        check_binding()
         rt = session.get("runtime") or {}
         if not runtime_alive(rt, cfg, sdir, sid):
             raise PreviewError("runtime_absent", "session runtime is not running",
@@ -1455,6 +1657,7 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
         with session_lock(sdir):
             _fresh_state(sdir, session)
             ctx.session = session
+            check_binding()
             status, fresh_rt = _runtime_effective_status(session, expected,
                                                          cfg, sdir, sid)
             if status == "parked_formal":
@@ -1576,9 +1779,13 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                 raise PreviewError("runtime_mismatch",
                                    "runtime reply captures/inputs must be lists",
                                    status="failed", blocked_by="runtime_absent")
+            shots: list[dict] = []
+            seq_before = int(session.get("evidence_seq") or 0)
+            saved_once = False
             with session_lock(sdir):
                 _fresh_state(sdir, session)
                 ctx.session = session
+                check_binding()
                 status, fresh_rt = _runtime_effective_status(session, expected,
                                                              cfg, sdir, sid)
                 if status == "parked_formal":
@@ -1602,6 +1809,7 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                     new_rt["mode"] = fresh_rt.get("mode") or \
                         session.get("runtime_mode") or "windowed"
                     session["runtime"] = new_rt
+                    _bump_lifecycle(session)
                     save_state(sdir, session)
                     ctx.session = session
                     raise PreviewError(
@@ -1613,18 +1821,92 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
                         "slot_lost", "preview slot lease is no longer owned",
                         blocked_by="preview_render_slot", status="refused",
                         error="preview slot lease lost")
-                shots = _collect_captures(session, sdir, expected_paths,
-                                          expected_gen, reply, ctx.operation_id)
-                save_state(sdir, session)
-                ctx.session = session
+                seq_before = int(session.get("evidence_seq") or 0)
+
+                def final_check():
+                    nonlocal saved_once
+                    if ctx.cancel is not None and ctx.cancel.is_set():
+                        session["evidence_seq"] = seq_before
+                        _stop_observation_runtime(ctx, session, sdir, expected,
+                                                  "cancelled")
+                        raise PreviewError(
+                            "cancelled",
+                            "cancelled/not rendered; observation cancelled before commit",
+                            blocked_by="cancelled", status="refused",
+                            error="preview request cancelled", exit_code=130)
+                    status2, fresh_rt2 = _runtime_effective_status(
+                        session, expected, cfg, sdir, sid)
+                    if status2 == "parked_formal":
+                        raise _parked_formal_error(fresh_rt2)
+                    if status2 == "stale":
+                        raise PreviewError(
+                            "stale_generation",
+                            "session generation changed before evidence commit",
+                            status="failed", blocked_by="stale_generation")
+                    if status2 == "mismatch":
+                        raise PreviewError(
+                            "runtime_mismatch",
+                            "session runtime changed before evidence commit",
+                            status="failed", blocked_by="runtime_absent")
+                    if status2 == "dead":
+                        stop_res = stop_runtime(
+                            cfg, fresh_rt2, "runtime_absent", session_dir=sdir,
+                            session_id=sid, display=fresh_rt2.get("display"))
+                        new_rt = apply_stop_result(
+                            fresh_rt2, stop_res, "runtime_absent", "stopped")
+                        new_rt["mode"] = fresh_rt2.get("mode") or \
+                            session.get("runtime_mode") or "windowed"
+                        session["runtime"] = new_rt
+                        session["evidence_seq"] = seq_before
+                        _bump_lifecycle(session)
+                        save_state(sdir, session)
+                        saved_once = True
+                        raise PreviewError(
+                            "runtime_absent",
+                            "runtime exited before evidence commit; no fresh frame",
+                            status="failed", blocked_by="runtime_absent")
+                    if hb.lost.is_set() or not ctx.ledger.lease_owned(lease):
+                        session["evidence_seq"] = seq_before
+                        raise PreviewError(
+                            "slot_lost", "preview slot lease is no longer owned",
+                            blocked_by="preview_render_slot", status="refused",
+                            error="preview slot lease lost")
+
+                def rollback_collected():
+                    _remove_shots(shots)
+                    session["evidence_seq"] = seq_before
+                    ctx.session = session
+                    if saved_once:
+                        try:
+                            save_state(sdir, session)
+                        except OSError:
+                            pass
+
+                try:
+                    final_check()
+                    shots = _collect_captures(session, sdir, expected_paths,
+                                              expected_gen, reply,
+                                              ctx.operation_id)
+                    # Completion must prove ownership/liveness/cancel AFTER
+                    # evidence collection and before reporting success.
+                    final_check()
+                    save_state(sdir, session)
+                    saved_once = True
+                    ctx.session = session
+                    final_check()
+                except BaseException:
+                    rollback_collected()
+                    raise
             hb.stop()
             ctx.ledger.release(lease, "completed")
             released = True
             return reply, lease, shots
-        except PreviewError:
+        except PreviewError as exc:
             hb.stop()
             if not released:
-                ctx.ledger.release(lease, "failed/not rendered")
+                ctx.ledger.release(
+                    lease, "cancelled/not rendered" if exc.code == "cancelled"
+                    else "failed/not rendered")
                 released = True
             cleanup_tmp()
             raise
@@ -1637,6 +1919,23 @@ def _run_observation(ctx: CommandContext, session: dict, sdir: Path, action: str
 
 
 # ── look ────────────────────────────────────────────────────────────────────
+def _guard_observation_success(ctx: CommandContext, env: dict,
+                               shots: list[dict]) -> None:
+    """Final envelope must never claim ok/fresh while runtime/cancel disagree."""
+    if ctx.cancel is not None and ctx.cancel.is_set():
+        _remove_shots(shots)
+        raise PreviewError(
+            "cancelled", "cancelled/not rendered; observation cancelled before return",
+            blocked_by="cancelled", status="refused",
+            error="preview request cancelled", exit_code=130)
+    if (env.get("runtime") or {}).get("verified") is not True:
+        _remove_shots(shots)
+        raise PreviewError(
+            "runtime_absent",
+            "runtime verification failed before returning observation evidence",
+            status="failed", blocked_by="runtime_absent")
+
+
 def cmd_look(ctx: CommandContext, args) -> dict:
     cfg = ctx.cfg
     session, sdir = load_session(cfg, args.session_id)
@@ -1644,12 +1943,14 @@ def cmd_look(ctx: CommandContext, args) -> dict:
     ctx.session = session
     timeout = args.timeout
     manifest = _current_manifest_or_stale(session, cfg)
+    bound_gen = int(session.get("generation") or 0)
     _ensure_formal_clear(ctx, session, sdir)
     _ensure_runtime_for_observation(ctx, session, sdir, manifest)
     cap = sdir / "tmp" / ("capture-" + ctx.operation_id + "-0.png")
     actions = [{"type": "look", "capture_path": str(cap)}]
-    reply, lease, shots = _run_observation(ctx, session, sdir, "look", timeout,
-                                           actions, [cap])
+    reply, lease, shots = _run_observation(
+        ctx, session, sdir, "look", timeout, actions, [cap],
+        manifest=manifest, bound_generation=bound_gen)
     env = base_envelope(cfg, "look", ctx.operation_id, session=session)
     env["slot"] = _public_slot(lease)
     env["evidence"]["screenshots"] = shots
@@ -1662,6 +1963,7 @@ def cmd_look(ctx: CommandContext, args) -> dict:
         "screenshot_count": len(shots),
         "generation": session.get("generation"),
     }
+    _guard_observation_success(ctx, env, shots)
     return env
 
 
@@ -1788,6 +2090,7 @@ def cmd_play(ctx: CommandContext, args) -> dict:
     ctx.session = session
     validated = validate_actions(args.actions, cfg)
     manifest = _current_manifest_or_stale(session, cfg)
+    bound_gen = int(session.get("generation") or 0)
     _ensure_formal_clear(ctx, session, sdir)
     _ensure_runtime_for_observation(ctx, session, sdir, manifest)
     runtime_actions: list[dict] = []
@@ -1805,8 +2108,9 @@ def cmd_play(ctx: CommandContext, args) -> dict:
         cap = sdir / "tmp" / ("capture-" + ctx.operation_id + "-final.png")
         runtime_actions.append({"type": "look", "capture_path": str(cap)})
         expected.append(cap)
-    reply, lease, shots = _run_observation(ctx, session, sdir, "play",
-                                           args.timeout, runtime_actions, expected)
+    reply, lease, shots = _run_observation(
+        ctx, session, sdir, "play", args.timeout, runtime_actions, expected,
+        manifest=manifest, bound_generation=bound_gen)
     env = base_envelope(cfg, "play", ctx.operation_id, session=session)
     env["slot"] = _public_slot(lease)
     env["evidence"]["screenshots"] = shots
@@ -1825,6 +2129,7 @@ def cmd_play(ctx: CommandContext, args) -> dict:
         "screenshot_count": len(shots),
         "generation": session.get("generation"),
     }
+    _guard_observation_success(ctx, env, shots)
     return env
 
 
@@ -1866,6 +2171,7 @@ def cmd_stop(ctx: CommandContext, args) -> dict:
         new_rt = apply_stop_result(rt, stop_res, "stopped", "stopped")
         new_rt["mode"] = rt.get("mode") or session.get("runtime_mode") or "windowed"
         session["runtime"] = new_rt
+        _bump_lifecycle(session)
         save_state(sdir, session)
         ctx.session = session
     result = {
@@ -2153,6 +2459,7 @@ def watch_main(argv: list[str]) -> int:
                         new_rt["parked_owner_kind"] = formal.get("owner_kind")
                         new_rt["parked_owner_id"] = formal.get("owner_id")
                     fresh["runtime"] = new_rt
+                    _bump_lifecycle(fresh)
                     save_state(sdir, fresh)
                 return 0
             if not os.path.lexists(sdir / "state.json"):

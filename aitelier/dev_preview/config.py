@@ -150,6 +150,7 @@ class Config:
     action_max: int
     export_templates_dir: str | None
     render_effect_lock: Path | None = None
+    preview_isolation_refusal: PreviewError | None = None
 
     @property
     def sessions_dir(self) -> Path:
@@ -391,7 +392,39 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
                                blocked_by="not_authorized") from exc
         return p
 
-    formal_owners_db = _formal_path(
+    deferred_refusal: PreviewError | None = None
+
+    def _defer_preview_refusal(exc: PreviewError) -> None:
+        nonlocal deferred_refusal
+        if deferred_refusal is None:
+            deferred_refusal = exc
+
+    def _formal_path_or_defer(raw, name: str) -> Path:
+        try:
+            return _formal_path(raw, name)
+        except PreviewError as exc:
+            if not allow_invalid_preview:
+                raise
+            _defer_preview_refusal(exc)
+            text = str(raw)
+            if text.strip() and "\x00" not in text:
+                try:
+                    return Path(text)
+                except (TypeError, ValueError):
+                    pass
+            return Path("/nonexistent-preview-formal-path")
+
+    # State-root safety remains mandatory even for stop-safe config loading.
+    try:
+        from .envelope import validate_no_symlink_ancestors
+        validate_no_symlink_ancestors(preview_ledger_path(state_root),
+                                      include_self=False)
+    except OSError as exc:
+        raise PreviewError(
+            "config_invalid",
+            f"preview state root path is unsafe: {exc.strerror or exc}",
+            blocked_by="not_authorized") from exc
+    formal_owners_db = _formal_path_or_defer(
         owners_db, "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB")
     explicit_lock = os.environ.get("AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK") or \
         os.environ.get("GODOT_DEPLOYMENT_LOCK")
@@ -401,10 +434,14 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
         try:
             lock = str(formal_owners_db.with_name("deployment-admission.lock"))
         except ValueError as exc:
-            raise PreviewError(
+            err = PreviewError(
                 "config_invalid",
                 "derived deployment lock path is invalid for formal ledger path",
-                blocked_by="not_authorized") from exc
+                blocked_by="not_authorized")
+            if not allow_invalid_preview:
+                raise err from exc
+            _defer_preview_refusal(err)
+            lock = "/nonexistent-preview-deployment-admission.lock"
     explicit_render_lock = os.environ.get("GODOT_RENDER_EFFECT_LOCK")
     if explicit_render_lock:
         render_lock = explicit_render_lock
@@ -412,10 +449,14 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
         try:
             render_lock = str(formal_owners_db.with_name("render-effect.lock"))
         except ValueError as exc:
-            raise PreviewError(
+            err = PreviewError(
                 "config_invalid",
                 "derived render-effect lock path is invalid for formal ledger path",
-                blocked_by="not_authorized") from exc
+                blocked_by="not_authorized")
+            if not allow_invalid_preview:
+                raise err from exc
+            _defer_preview_refusal(err)
+            render_lock = "/nonexistent-preview-render-effect.lock"
     slots = _env_int("AITELIER_PREVIEW_SLOTS", 1)
     if slots < 1 or slots > 2:
         raise PreviewError(
@@ -481,14 +522,17 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
     if log_tail < 0:
         raise PreviewError("config_invalid", "log tail bytes must be >= 0",
                            blocked_by="not_authorized")
-    deployment_lock = _formal_path(lock, "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK")
-    render_effect_lock = _formal_path(render_lock, "GODOT_RENDER_EFFECT_LOCK")
+    deployment_lock = _formal_path_or_defer(
+        lock, "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK")
+    render_effect_lock = _formal_path_or_defer(
+        render_lock, "GODOT_RENDER_EFFECT_LOCK")
     try:
         validate_preview_ledger_isolation(
             state_root, formal_owners_db, deployment_lock, render_effect_lock)
-    except PreviewError:
+    except PreviewError as exc:
         if not allow_invalid_preview:
             raise
+        _defer_preview_refusal(exc)
     return Config(
         state_root=state_root,
         authorized_roots=roots,
@@ -499,6 +543,7 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
         formal_owners_db=formal_owners_db,
         deployment_lock=deployment_lock,
         render_effect_lock=render_effect_lock,
+        preview_isolation_refusal=deferred_refusal,
         godot_bin=os.environ.get("GODOT_BIN") or "godot",
         xvfb_bin=os.environ.get("AITELIER_DEV_PREVIEW_XVFB_BIN") or "Xvfb",
         engine_image_digest=(os.environ.get("AITELIER_DEV_PREVIEW_ENGINE_IMAGE_DIGEST") or None),

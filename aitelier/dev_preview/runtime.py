@@ -1946,6 +1946,13 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
     logs = session_dir / "logs"
     write_private_dir(logs)
     token = secrets.token_hex(16)
+    render_effect_lock = getattr(cfg, "render_effect_lock", None)
+    if render_effect_lock is None:
+        try:
+            render_effect_lock = Path(cfg.formal_owners_db).with_name(
+                "render-effect.lock")
+        except ValueError:
+            render_effect_lock = None
     wenv = minimal_base_env()
     wenv.update({
         "AITELIER_DEV_PREVIEW_OWNER": cfg.owner,
@@ -1955,7 +1962,9 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
         "AITELIER_DEV_PREVIEW_WATCH_TOKEN": token,
         "AITELIER_DEV_PREVIEW_STATE_ROOT": str(cfg.state_root),
         "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(cfg.formal_owners_db),
+        "GODOT_LIFECYCLE_DB": str(cfg.formal_owners_db),
         "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(cfg.deployment_lock),
+        "GODOT_DEPLOYMENT_LOCK": str(cfg.deployment_lock),
         "AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC": str(cfg.formal_poll_sec),
         "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC": str(cfg.stop_wait_sec),
         "AITELIER_PREVIEW_SLOTS": str(cfg.slots),
@@ -1968,6 +1977,8 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
         "TMPDIR": str(session_dir / "tmp"),
         "PYTHONDONTWRITEBYTECODE": "1",
     })
+    if render_effect_lock is not None:
+        wenv["GODOT_RENDER_EFFECT_LOCK"] = str(render_effect_lock)
     try:
         wlog = os.fdopen(_open_log_append(session_dir, "watcher.log"),
                          "ab", buffering=0)

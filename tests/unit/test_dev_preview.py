@@ -2863,6 +2863,8 @@ def test_watcher_idle_park_web_export_formal_yield_and_templates(harness):
         "AITELIER_DEV_PREVIEW_STATE_ROOT",
         "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB",
         "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK",
+        "GODOT_LIFECYCLE_DB", "GODOT_DEPLOYMENT_LOCK",
+        "GODOT_RENDER_EFFECT_LOCK",
         "AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC",
         "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC",
         "AITELIER_PREVIEW_SLOTS", "AITELIER_PREVIEW_LEASE_SEC",
@@ -8518,3 +8520,207 @@ def test_health_rejects_incompatible_ledger_schema(harness, tmp_path):
     assert ledger.read_bytes() == data
     assert stat.S_IMODE(ledger.stat().st_mode) == mode
     assert ledger.stat().st_mtime_ns == mtime
+
+
+def test_watcher_env_replays_explicit_render_lock_with_invalid_unused_default(
+        harness, tmp_path):
+    repo = make_repo(harness["authorized"], "watcher-render-env",
+                     {"label.txt": "wre"})
+    formal_root = tmp_path / "watcher-render-formal"
+    formal_root.mkdir()
+    formal_db = formal_root / "owners.sqlite3"
+    create_formal_db(formal_db)
+    formal_lock = formal_root / "deployment-admission.lock"
+    formal_lock.write_bytes(b"WATCHER-FORMAL-DEPLOY-LOCK\n")
+    active_lock = tmp_path / "other-active-render.lock"
+    active_lock.write_bytes(b"ACTIVE-RENDER-EFFECT-LOCK\n")
+    # The unused derived default render-effect lock is an invalid directory.
+    (formal_root / "render-effect.lock").mkdir()
+    override = {
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": None,
+        "GODOT_LIFECYCLE_DB": str(formal_db),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": None,
+        "GODOT_DEPLOYMENT_LOCK": str(formal_lock),
+        "GODOT_RENDER_EFFECT_LOCK": str(active_lock),
+    }
+    sid, _ = start_session(harness, repo, **override)
+    st = read_state(harness, sid)
+    watcher = next(p for p in st["runtime"]["processes"]
+                   if p["role"] == "watcher")
+    watcher_pid = watcher["pid"]
+    assert pid_alive(watcher_pid)
+    raw = Path(f"/proc/{watcher_pid}/environ").read_bytes()
+    wenv = {}
+    for part in raw.split(b"\x00"):
+        if b"=" in part:
+            k, v = part.split(b"=", 1)
+            wenv[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+    assert wenv.get("GODOT_RENDER_EFFECT_LOCK") == str(active_lock)
+    assert wenv.get("GODOT_LIFECYCLE_DB") == str(formal_db)
+    assert wenv.get("GODOT_DEPLOYMENT_LOCK") == str(formal_lock)
+    assert wenv.get("AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB") == str(formal_db)
+    assert wenv.get("AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK") == str(formal_lock)
+    # Replay the generated watcher environment in a fresh process: config
+    # loading must succeed and resolve the explicit overrides, never the
+    # invalid unused default render-effect directory.
+    cp = subprocess.run(
+        [sys.executable, "-c",
+         "from aitelier.dev_preview.config import load_config; "
+         "c = load_config(); print(str(c.render_effect_lock)); "
+         "print(str(c.formal_owners_db)); print(str(c.deployment_lock))"],
+        cwd=str(REPO_ROOT), env=wenv, capture_output=True, text=True,
+        timeout=30)
+    assert cp.returncode == 0, (cp.returncode, cp.stdout, cp.stderr)
+    assert cp.stdout.strip().splitlines()[:3] == [
+        str(active_lock), str(formal_db), str(formal_lock)]
+    # The live watcher reaches its formal-demand check and parks the session.
+    formal_insert(formal_db, "active", owner_id="formal-watcher-render")
+    wait_until(lambda: read_state(harness, sid)["runtime"]["state"] == "parked",
+               timeout=8)
+    wait_until(lambda: not pid_alive(watcher_pid), timeout=8)
+    parked = read_state(harness, sid)
+    assert parked["runtime"]["processes"] == []
+    assert parked["generation"] == 1
+    formal_clear(formal_db)
+
+
+def test_stop_with_invalid_render_effect_lock_cleans_processes_and_skips_ledger(
+        harness, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+    from aitelier.dev_preview.config import load_config
+
+    _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "stop-render-lock",
+                     {"label.txt": "srl"})
+
+    def prep_session():
+        sid, _ = start_session(harness, repo)
+        pids = [p["pid"] for p in read_state(harness, sid)["runtime"]["processes"]]
+        assert pids and all(pid_alive(p) for p in pids)
+        assert cli(harness, "look", sid).returncode == 0
+        ledger = harness["state"] / "preview-slots.sqlite3"
+        assert ledger.is_file()
+        snap = (ledger.read_bytes(), stat.S_IMODE(ledger.stat().st_mode),
+                ledger.stat().st_mtime_ns)
+        return sid, pids, ledger, snap
+
+    def assert_ledger_untouched(ledger, snap):
+        assert ledger.read_bytes() == snap[0]
+        assert stat.S_IMODE(ledger.stat().st_mode) == snap[1]
+        assert ledger.stat().st_mtime_ns == snap[2]
+
+    bad_dir = tmp_path / "render-lock-directory"
+    bad_dir.mkdir()
+    # 1) Directory at GODOT_RENDER_EFFECT_LOCK path: CLI stop succeeds.
+    sid, pids, ledger, snap = prep_session()
+    cp = cli(harness, "health", env_override={
+        "GODOT_RENDER_EFFECT_LOCK": str(bad_dir)})
+    assert cp.returncode != 0 and parse_single(cp)["refusal"]["code"] == "config_invalid"
+    cp = cli(harness, "stop", sid, env_override={
+        "GODOT_RENDER_EFFECT_LOCK": str(bad_dir)})
+    stop_env = parse_single(cp)
+    assert cp.returncode == 0 and stop_env["ok"] is True
+    assert stop_env["status"] == "stopped"
+    assert stop_env["result"]["stopped"] is True
+    assert stop_env["result"]["residual_processes"] == []
+    assert stop_env["result"]["ledger_cleanup_ok"] is False
+    assert stop_env["result"]["ledger_refusal"]["code"] == "config_invalid"
+    assert all(not pid_alive(p) for p in pids)
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "stopped" and st["runtime"]["processes"] == []
+    assert_ledger_untouched(ledger, snap)
+
+    # 2) Directory render lock with mocked stop/save count verification.
+    sid2, pids2, ledger2, snap2 = prep_session()
+    monkeypatch.setenv("GODOT_RENDER_EFFECT_LOCK", str(bad_dir))
+    cfg_bad = load_config(allow_invalid_preview=True)
+    assert cfg_bad.preview_isolation_refusal is not None
+    ctx = sess.CommandContext(cfg_bad, "stop")
+    stop_calls = []
+    save_calls = []
+    real_stop = sess.stop_runtime
+    real_save = sess.save_state
+
+    def spy_stop(*a, **kw):
+        stop_calls.append(1)
+        return real_stop(*a, **kw)
+
+    def spy_save(*a, **kw):
+        save_calls.append(1)
+        return real_save(*a, **kw)
+
+    monkeypatch.setattr(sess, "stop_runtime", spy_stop)
+    monkeypatch.setattr(sess, "save_state", spy_save)
+    try:
+        env_mock = sess.cmd_stop(ctx, SimpleNamespace(session_id=sid2))
+    finally:
+        monkeypatch.setattr(sess, "stop_runtime", real_stop)
+        monkeypatch.setattr(sess, "save_state", real_save)
+        monkeypatch.delenv("GODOT_RENDER_EFFECT_LOCK", raising=False)
+    assert env_mock["ok"] is True and env_mock["status"] == "stopped"
+    assert len(stop_calls) == 1 and len(save_calls) == 1
+    assert env_mock["result"]["ledger_cleanup_ok"] is False
+    assert all(not pid_alive(p) for p in pids2)
+    assert read_state(harness, sid2)["runtime"]["state"] == "stopped"
+    assert_ledger_untouched(ledger2, snap2)
+
+    # 3) Inaccessible render-effect lock path (parent directory mode 000).
+    inacc_parent = tmp_path / "render-inaccessible-parent"
+    inacc_parent.mkdir()
+    inacc_lock = inacc_parent / "render-effect.lock"
+    inacc_lock.write_bytes(b"RENDER-LOCK\n")
+    inacc_lock.chmod(0o644)
+    lock_data = inacc_lock.read_bytes()
+    lock_mode = stat.S_IMODE(inacc_lock.stat().st_mode)
+    inacc_parent.chmod(0o000)
+    try:
+        sid3, pids3, ledger3, snap3 = prep_session()
+        cp = cli(harness, "health", env_override={
+            "GODOT_RENDER_EFFECT_LOCK": str(inacc_lock)})
+        assert cp.returncode != 0 and parse_single(cp)["refusal"]["code"] == "config_invalid"
+        cp = cli(harness, "stop", sid3, env_override={
+            "GODOT_RENDER_EFFECT_LOCK": str(inacc_lock)})
+        stop_env3 = parse_single(cp)
+        assert cp.returncode == 0 and stop_env3["ok"] is True
+        assert stop_env3["result"]["stopped"] is True
+        assert stop_env3["result"]["ledger_cleanup_ok"] is False
+        assert stop_env3["result"]["ledger_refusal"]["code"] == "config_invalid"
+        assert all(not pid_alive(p) for p in pids3)
+        assert read_state(harness, sid3)["runtime"]["state"] == "stopped"
+        assert_ledger_untouched(ledger3, snap3)
+
+        # Inaccessible path with mocked stop/save count verification.
+        sid4, pids4, ledger4, snap4 = prep_session()
+        monkeypatch.setenv("GODOT_RENDER_EFFECT_LOCK", str(inacc_lock))
+        cfg_bad2 = load_config(allow_invalid_preview=True)
+        assert cfg_bad2.preview_isolation_refusal is not None
+        ctx2 = sess.CommandContext(cfg_bad2, "stop")
+        stop_calls2 = []
+        save_calls2 = []
+
+        def spy_stop2(*a, **kw):
+            stop_calls2.append(1)
+            return real_stop(*a, **kw)
+
+        def spy_save2(*a, **kw):
+            save_calls2.append(1)
+            return real_save(*a, **kw)
+
+        monkeypatch.setattr(sess, "stop_runtime", spy_stop2)
+        monkeypatch.setattr(sess, "save_state", spy_save2)
+        try:
+            env_mock2 = sess.cmd_stop(ctx2, SimpleNamespace(session_id=sid4))
+        finally:
+            monkeypatch.setattr(sess, "stop_runtime", real_stop)
+            monkeypatch.setattr(sess, "save_state", real_save)
+            monkeypatch.delenv("GODOT_RENDER_EFFECT_LOCK", raising=False)
+        assert env_mock2["ok"] is True and len(stop_calls2) == 1 and len(save_calls2) == 1
+        assert env_mock2["result"]["ledger_cleanup_ok"] is False
+        assert all(not pid_alive(p) for p in pids4)
+        assert read_state(harness, sid4)["runtime"]["state"] == "stopped"
+        assert_ledger_untouched(ledger4, snap4)
+    finally:
+        inacc_parent.chmod(0o700)
+    assert inacc_lock.read_bytes() == lock_data
+    assert stat.S_IMODE(inacc_lock.stat().st_mode) == lock_mode

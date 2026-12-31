@@ -2727,8 +2727,14 @@ def cmd_stop(ctx: CommandContext, args) -> dict:
         try:
             save_state(sdir, session)
         finally:
-            released, ledger_refusal = _best_effort_ledger_cleanup(
-                ctx.ledger, session["session_id"], "stopped")
+            cfg_refusal = getattr(cfg, "preview_isolation_refusal", None)
+            if cfg_refusal is not None:
+                # Stop-safe config deferred a preview/formal-path refusal:
+                # owned processes and state are handled, ledger stays untouched.
+                released, ledger_refusal = 0, cfg_refusal
+            else:
+                released, ledger_refusal = _best_effort_ledger_cleanup(
+                    ctx.ledger, session["session_id"], "stopped")
     result = {
         "stopped": stop_res["stopped"],
         "already_stopped": bool(already_stopped),

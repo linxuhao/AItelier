@@ -7826,3 +7826,398 @@ def test_preview_ledger_formal_table_detection_is_case_insensitive(
             keeper.close()
         assert ei2.value.code == "config_invalid"
         assert tabs2 == {table}
+
+
+def test_preview_aux_and_sidecar_paths_never_alias_formal_lock(
+        tmp_path, harness, monkeypatch):
+    from dataclasses import replace
+    from aitelier.dev_preview import config as cfgmod
+    from aitelier.dev_preview.config import PreviewError
+    from aitelier.dev_preview.slots import SlotLedger
+
+    base = _inproc_cfg(monkeypatch, harness)
+    for k, v in harness["env"].items():
+        monkeypatch.setenv(k, str(v))
+
+    def no_open_unchanged(target: Path, data: bytes, mode: int, mtime: int):
+        opened = []
+        real_open = os.open
+
+        def spy(path, flags, *a, **kw):
+            if os.path.abspath(str(path)) == os.path.abspath(str(target)):
+                opened.append(str(path))
+            return real_open(path, flags, *a, **kw)
+
+        monkeypatch.setattr(os, "open", spy)
+        try:
+            with pytest.raises(PreviewError) as ei:
+                cfgmod.load_config()
+        finally:
+            monkeypatch.setattr(os, "open", real_open)
+        assert ei.value.code == "config_invalid"
+        assert ei.value.blocked_by == "not_authorized"
+        assert opened == []
+        assert target.read_bytes() == data
+        assert stat.S_IMODE(target.stat().st_mode) == mode
+        assert target.stat().st_mtime_ns == mtime
+
+    # Deployment lock configured as ledger SQLite aux path (-journal/-wal/-shm).
+    for idx, suffix in enumerate(("-journal", "-wal", "-shm")):
+        root = tmp_path / f"aux-journal-{idx}"
+        root.mkdir()
+        lock_path = Path(str(root / "preview-slots.sqlite3") + suffix)
+        lock_path.write_bytes(f"FORMAL-AUX-LOCK-{suffix}\n".encode())
+        lock_path.chmod(0o644)
+        data, mode = lock_path.read_bytes(), stat.S_IMODE(lock_path.stat().st_mode)
+        mtime = lock_path.stat().st_mtime_ns
+        monkeypatch.setenv("AITELIER_DEV_PREVIEW_STATE_ROOT", str(root))
+        monkeypatch.setenv("AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK", str(lock_path))
+        no_open_unchanged(lock_path, data, mode, mtime)
+        cfg_bad = replace(base, state_root=root, deployment_lock=lock_path)
+        opened = []
+        real_open = os.open
+
+        def spy2(path, flags, *a, **kw):
+            if os.path.abspath(str(path)) == os.path.abspath(str(lock_path)):
+                opened.append(str(path))
+            return real_open(path, flags, *a, **kw)
+
+        monkeypatch.setattr(os, "open", spy2)
+        try:
+            with pytest.raises(PreviewError) as eia:
+                SlotLedger(cfg_bad).acquire(
+                    session_id="dp_" + "8" * 16, generation=1, action="look",
+                    timeout=1, cancel_check=lambda: False,
+                    formal_check=lambda: {"formal_demand": False})
+        finally:
+            monkeypatch.setattr(os, "open", real_open)
+        assert eia.value.code == "config_invalid"
+        assert opened == []
+        assert lock_path.read_bytes() == data
+        assert stat.S_IMODE(lock_path.stat().st_mode) == mode
+        assert lock_path.stat().st_mtime_ns == mtime
+        cp = cli(harness, "health", env_override={
+            "AITELIER_DEV_PREVIEW_STATE_ROOT": str(root),
+            "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(lock_path)})
+        env = parse_single(cp)
+        assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+        assert lock_path.read_bytes() == data
+        assert stat.S_IMODE(lock_path.stat().st_mode) == mode
+        assert lock_path.stat().st_mtime_ns == mtime
+
+    # Deployment lock configured as fence lock sidecar path.
+    froot = tmp_path / "fence-sidecar-root"
+    froot.mkdir()
+    flock = froot / "preview-slots.lock-wal"
+    flock.write_bytes(b"FORMAL-FENCE-SIDECAR\n")
+    flock.chmod(0o644)
+    fdata, fmode = flock.read_bytes(), stat.S_IMODE(flock.stat().st_mode)
+    fmtime = flock.stat().st_mtime_ns
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_STATE_ROOT", str(froot))
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK", str(flock))
+    no_open_unchanged(flock, fdata, fmode, fmtime)
+
+    # Existing aux path symlinked to a formal lock outside state_root.
+    sroot = tmp_path / "aux-symlink-root"
+    sroot.mkdir()
+    ext_lock = tmp_path / "external-formal-lock"
+    ext_lock.write_bytes(b"EXTERNAL-FORMAL-LOCK\n")
+    ext_lock.chmod(0o644)
+    edata, emode = ext_lock.read_bytes(), stat.S_IMODE(ext_lock.stat().st_mode)
+    emtime = ext_lock.stat().st_mtime_ns
+    os.symlink(str(ext_lock), str(sroot / "preview-slots.sqlite3-journal"))
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_STATE_ROOT", str(sroot))
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK", str(ext_lock))
+    no_open_unchanged(ext_lock, edata, emode, emtime)
+
+    # Formal owners database configured as an auxiliary path.
+    oroot = tmp_path / "owners-aux-root"
+    oroot.mkdir()
+    owners_aux = Path(str(oroot / "preview-slots.sqlite3") + "-shm")
+    create_formal_db(owners_aux)
+    owners_aux.chmod(0o644)
+    odata, omode = owners_aux.read_bytes(), stat.S_IMODE(owners_aux.stat().st_mode)
+    omtime = owners_aux.stat().st_mtime_ns
+    other_lock = tmp_path / "other-deploy.lock"
+    other_lock.write_bytes(b"OTHER-LOCK")
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_STATE_ROOT", str(oroot))
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB", str(owners_aux))
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK", str(other_lock))
+    no_open_unchanged(owners_aux, odata, omode, omtime)
+
+
+def _write_mixed_case_formal_db(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(FORMAL_SCHEMA.replace("render_owners", "Render_Owners"))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_cli_stop_succeeds_for_invalid_preview_ledger_path_shapes(harness, tmp_path):
+    repo = make_repo(harness["authorized"], "stop-ledger-shapes",
+                     {"label.txt": "shapes"})
+    ledger = harness["state"] / "preview-slots.sqlite3"
+
+    def start_running():
+        sid, _ = start_session(harness, repo)
+        st = read_state(harness, sid)
+        pids = [p["pid"] for p in st["runtime"]["processes"]]
+        assert pids and all(pid_alive(p) for p in pids)
+        return sid, pids
+
+    def assert_stop_ok(sid, pids):
+        cp = cli(harness, "stop", sid)
+        env = parse_single(cp)
+        assert cp.returncode == 0 and env["ok"] is True
+        assert env["status"] == "stopped"
+        assert env["result"]["stopped"] is True
+        assert env["result"]["residual_processes"] == []
+        assert env["result"]["ledger_cleanup_ok"] is False
+        assert env["result"]["ledger_refusal"]["code"] == "config_invalid"
+        assert all(not pid_alive(p) for p in pids)
+        st = read_state(harness, sid)
+        assert st["runtime"]["state"] == "stopped"
+        assert st["runtime"]["processes"] == []
+
+    # 1) Directory at preview ledger path.
+    sid, pids = start_running()
+    if ledger.exists() or ledger.is_symlink():
+        if ledger.is_dir() and not ledger.is_symlink():
+            shutil.rmtree(ledger)
+        else:
+            ledger.unlink()
+    ledger.mkdir()
+    ledger.chmod(0o700)
+    dmode = stat.S_IMODE(ledger.stat().st_mode)
+    dmtime = ledger.stat().st_mtime_ns
+    cp = cli(harness, "health")
+    assert cp.returncode != 0 and parse_single(cp)["refusal"]["code"] == "config_invalid"
+    assert_stop_ok(sid, pids)
+    assert ledger.is_dir() and not ledger.is_symlink()
+    assert stat.S_IMODE(ledger.stat().st_mode) == dmode
+    assert ledger.stat().st_mtime_ns == dmtime
+    shutil.rmtree(ledger)
+
+    # 2) Symlink at preview ledger path.
+    sid, pids = start_running()
+    if ledger.exists() or ledger.is_symlink():
+        if ledger.is_dir() and not ledger.is_symlink():
+            shutil.rmtree(ledger)
+        else:
+            ledger.unlink()
+    target = tmp_path / "ledger-symlink-target"
+    target.write_bytes(b"SYMLINK-TARGET-DATA\n")
+    target.chmod(0o644)
+    tdata, tmode = target.read_bytes(), stat.S_IMODE(target.stat().st_mode)
+    tmtime = target.stat().st_mtime_ns
+    os.symlink(str(target), str(ledger))
+    cp = cli(harness, "health")
+    assert cp.returncode != 0 and parse_single(cp)["refusal"]["code"] == "config_invalid"
+    assert_stop_ok(sid, pids)
+    assert ledger.is_symlink() and os.readlink(str(ledger)) == str(target)
+    assert target.read_bytes() == tdata
+    assert stat.S_IMODE(target.stat().st_mode) == tmode
+    assert target.stat().st_mtime_ns == tmtime
+    ledger.unlink()
+
+    # 3) Hardlinked regular file at preview ledger path.
+    sid, pids = start_running()
+    if ledger.exists() or ledger.is_symlink():
+        if ledger.is_dir() and not ledger.is_symlink():
+            shutil.rmtree(ledger)
+        else:
+            ledger.unlink()
+    target2 = tmp_path / "ledger-hardlink-target"
+    target2.write_bytes(b"HARDLINK-TARGET-DATA\n")
+    target2.chmod(0o644)
+    hdata, hmode = target2.read_bytes(), stat.S_IMODE(target2.stat().st_mode)
+    hmtime = target2.stat().st_mtime_ns
+    os.link(str(target2), str(ledger))
+    cp = cli(harness, "health")
+    assert cp.returncode != 0 and parse_single(cp)["refusal"]["code"] == "config_invalid"
+    assert_stop_ok(sid, pids)
+    assert ledger.stat().st_ino == target2.stat().st_ino
+    assert target2.read_bytes() == hdata
+    assert stat.S_IMODE(target2.stat().st_mode) == hmode
+    assert target2.stat().st_mtime_ns == hmtime
+    ledger.unlink()
+
+
+def test_explicit_formal_park_ledger_failure_persists_stop_and_restores(
+        harness):
+    repo = make_repo(harness["authorized"], "formal-park-ledger",
+                     {"label.txt": "fp"})
+    sid, _ = start_session(harness, repo)
+    st0 = read_state(harness, sid)
+    pids = [p["pid"] for p in st0["runtime"]["processes"]]
+    assert pids and all(pid_alive(p) for p in pids)
+    ledger = harness["state"] / "preview-slots.sqlite3"
+    if ledger.exists():
+        ledger.unlink()
+    for suffix in ("-journal", "-wal", "-shm"):
+        p = Path(str(ledger) + suffix)
+        if p.exists():
+            p.unlink()
+    _write_mixed_case_formal_db(ledger)
+    ledger.chmod(0o644)
+    ldata = ledger.read_bytes()
+    lmode = stat.S_IMODE(ledger.stat().st_mode)
+    lmtime = ledger.stat().st_mtime_ns
+    formal_insert(harness["owners_db"], "active", owner_id="formal-park-ledger")
+    cp = cli(harness, "look", sid)
+    parked = parse_single(cp)
+    assert cp.returncode != 0 and parked["status"] == "parked"
+    assert parked["refusal"]["blocked_by"] == "formal_render_owner"
+    assert all(not pid_alive(p) for p in pids)
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "parked"
+    assert st["runtime"]["processes"] == []
+    assert st.get("ledger_cleanup_ok") is False
+    assert st.get("ledger_refusal", {}).get("code") == "config_invalid"
+    assert ledger.read_bytes() == ldata
+    assert stat.S_IMODE(ledger.stat().st_mode) == lmode
+    assert ledger.stat().st_mtime_ns == lmtime
+    formal_clear(harness["owners_db"])
+    ledger.unlink()
+    cp = cli(harness, "look", sid)
+    restored = parse_single(cp)
+    assert cp.returncode == 0 and restored["ok"] is True
+    assert restored["runtime"]["verified"] is True
+    assert restored["source"]["generation"] == 1
+    assert restored["evidence"]["state_snapshot"]["label"] == "fp"
+    st2 = read_state(harness, sid)
+    assert st2["runtime"]["state"] == "running"
+    assert any(pid_alive(p["pid"]) for p in st2["runtime"]["processes"])
+
+
+def test_watcher_formal_park_ledger_failure_persists_stop_and_restores(
+        harness):
+    repo = make_repo(harness["authorized"], "watcher-park-ledger",
+                     {"label.txt": "wp"})
+    sid, _ = start_session(harness, repo)
+    st0 = read_state(harness, sid)
+    pids = [p["pid"] for p in st0["runtime"]["processes"]]
+    assert pids and all(pid_alive(p) for p in pids)
+    ledger = harness["state"] / "preview-slots.sqlite3"
+    if ledger.exists():
+        ledger.unlink()
+    for suffix in ("-journal", "-wal", "-shm"):
+        p = Path(str(ledger) + suffix)
+        if p.exists():
+            p.unlink()
+    _write_mixed_case_formal_db(ledger)
+    ledger.chmod(0o644)
+    ldata = ledger.read_bytes()
+    lmode = stat.S_IMODE(ledger.stat().st_mode)
+    lmtime = ledger.stat().st_mtime_ns
+    formal_insert(harness["owners_db"], "active", owner_id="formal-watch-ledger")
+    wait_until(lambda: read_state(harness, sid)["runtime"]["state"] == "parked",
+               timeout=8)
+    wait_until(lambda: all(not pid_alive(p) for p in pids), timeout=8)
+    st = read_state(harness, sid)
+    assert st["runtime"]["state"] == "parked"
+    assert st["runtime"]["processes"] == []
+    assert st.get("ledger_cleanup_ok") is False
+    assert st.get("ledger_refusal", {}).get("code") == "config_invalid"
+    assert int(st["generation"]) == 1
+    assert ledger.read_bytes() == ldata
+    assert stat.S_IMODE(ledger.stat().st_mode) == lmode
+    assert ledger.stat().st_mtime_ns == lmtime
+    formal_clear(harness["owners_db"])
+    ledger.unlink()
+    cp = cli(harness, "look", sid)
+    restored = parse_single(cp)
+    assert cp.returncode == 0 and restored["ok"] is True
+    assert restored["runtime"]["verified"] is True
+    assert restored["source"]["generation"] == 1
+    assert restored["evidence"]["state_snapshot"]["label"] == "wp"
+    st2 = read_state(harness, sid)
+    assert st2["runtime"]["state"] == "running"
+    assert any(pid_alive(p["pid"]) for p in st2["runtime"]["processes"])
+
+
+def test_stop_save_failure_still_attempts_ledger_cleanup(harness, monkeypatch):
+    import errno
+    from types import SimpleNamespace
+    from aitelier.dev_preview import session as sess
+
+    cfg = _inproc_cfg(monkeypatch, harness)
+    repo = make_repo(harness["authorized"], "stop-enospc",
+                     {"label.txt": "enospc"})
+    sid, _ = start_session(harness, repo)
+    st0 = read_state(harness, sid)
+    pids = [p["pid"] for p in st0["runtime"]["processes"]]
+    assert pids and all(pid_alive(p) for p in pids)
+    ctx = sess.CommandContext(cfg, "stop")
+    calls = {"release": 0, "clear": 0}
+    real_rel = ctx.ledger.release_session_slots
+    real_clr = ctx.ledger.clear_session_queue
+
+    def spy_rel(*a, **kw):
+        calls["release"] += 1
+        return real_rel(*a, **kw)
+
+    def spy_clr(*a, **kw):
+        calls["clear"] += 1
+        return real_clr(*a, **kw)
+
+    monkeypatch.setattr(ctx.ledger, "release_session_slots", spy_rel)
+    monkeypatch.setattr(ctx.ledger, "clear_session_queue", spy_clr)
+    real_save = sess.save_state
+
+    def fail_save(sdir, session):
+        raise OSError(errno.ENOSPC, "injected ENOSPC during stop save")
+
+    monkeypatch.setattr(sess, "save_state", fail_save)
+    with pytest.raises(OSError) as ei:
+        sess.cmd_stop(ctx, SimpleNamespace(session_id=sid))
+    assert ei.value.errno == errno.ENOSPC
+    assert calls == {"release": 1, "clear": 1}
+    assert all(not pid_alive(p) for p in pids)
+    assert all(r["status"] != "active" for r in read_slots(harness))
+    # Restore save and persist final stopped state for clean fixture teardown.
+    monkeypatch.setattr(sess, "save_state", real_save)
+    cp = cli(harness, "stop", sid)
+    assert cp.returncode == 0 and parse_single(cp)["ok"] is True
+
+
+def test_health_reports_ledger_errors_instead_of_zero_counts(harness, tmp_path):
+    root = tmp_path / "health-formal-ledger"
+    root.mkdir()
+    ledger = root / "preview-slots.sqlite3"
+    _write_mixed_case_formal_db(ledger)
+    ledger.chmod(0o644)
+    data = ledger.read_bytes()
+    mode = stat.S_IMODE(ledger.stat().st_mode)
+    mtime = ledger.stat().st_mtime_ns
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(root)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["ok"] is False
+    assert env["refusal"]["code"] == "config_invalid"
+    assert env["result"]["ledger_error"]["code"] == "config_invalid"
+    assert "slots" not in env["result"]
+    assert ledger.read_bytes() == data
+    assert stat.S_IMODE(ledger.stat().st_mode) == mode
+    assert ledger.stat().st_mtime_ns == mtime
+
+    root2 = tmp_path / "health-corrupt-ledger"
+    root2.mkdir()
+    ledger2 = root2 / "preview-slots.sqlite3"
+    ledger2.write_bytes(b"not a sqlite ledger\n")
+    ledger2.chmod(0o644)
+    data2 = ledger2.read_bytes()
+    mode2 = stat.S_IMODE(ledger2.stat().st_mode)
+    mtime2 = ledger2.stat().st_mtime_ns
+    cp2 = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(root2)})
+    env2 = parse_single(cp2)
+    assert cp2.returncode != 0 and env2["ok"] is False
+    assert env2["refusal"]["code"] == "ledger_unreadable"
+    assert env2["result"]["ledger_error"]["code"] == "ledger_unreadable"
+    assert "slots" not in env2["result"]
+    assert ledger2.read_bytes() == data2
+    assert stat.S_IMODE(ledger2.stat().st_mode) == mode2
+    assert ledger2.stat().st_mtime_ns == mtime2

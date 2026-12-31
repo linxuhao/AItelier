@@ -212,12 +212,41 @@ def _preview_alias_error(preview_path: Path, formals: list[tuple[str, Path]],
                     blocked_by="not_authorized")
 
 
+def _preview_path_entries(ledger: Path, fence: Path) -> list[tuple[str, Path]]:
+    """All preview paths SQLite/fence may create/write/open, including aux."""
+    entries: list[tuple[str, Path]] = [("slot ledger", ledger),
+                                       ("slot fence", fence)]
+    for label, base in (("slot ledger", ledger), ("slot fence", fence)):
+        for suffix in ("-journal", "-wal", "-shm"):
+            entries.append((f"{label} auxiliary ({suffix})",
+                            Path(str(base) + suffix)))
+    return entries
+
+
+def _same_parent_sidecar(preview_base: Path, formal: Path) -> bool:
+    """True if formal is in the preview dir and named like its sidecar."""
+    try:
+        same_parent = (
+            os.path.abspath(str(preview_base.parent)) ==
+            os.path.abspath(str(formal.parent)) or
+            os.path.realpath(str(preview_base.parent)) ==
+            os.path.realpath(str(formal.parent)))
+        if not same_parent:
+            return False
+        base = preview_base.name
+        name = formal.name
+        return (name == base or name.startswith(base + "-") or
+                name.startswith(base + "."))
+    except OSError:
+        return False
+
+
 def validate_preview_ledger_isolation(state_root: Path,
                                       formal_owners_db: Path | None,
                                       deployment_lock: Path | None = None,
                                       fence_path: Path | None = None,
                                       ledger_path: Path | None = None) -> Path:
-    """Validate preview ledger/fence paths before any preview open/lock."""
+    """Validate preview ledger/fence/aux paths before any preview open/lock."""
     ledger = (Path(ledger_path) if ledger_path is not None
               else preview_ledger_path(state_root))
     fence = (Path(fence_path) if fence_path is not None
@@ -227,12 +256,43 @@ def validate_preview_ledger_isolation(state_root: Path,
         formals.append(("formal owners database", Path(formal_owners_db)))
     if deployment_lock is not None:
         formals.append(("formal deployment lock", Path(deployment_lock)))
+    entries = _preview_path_entries(ledger, fence)
     try:
         from .envelope import validate_no_symlink_ancestors
         validate_no_symlink_ancestors(ledger, include_self=False)
         validate_no_symlink_ancestors(fence, include_self=False)
-        _preview_alias_error(ledger, formals, "slot ledger")
-        _preview_alias_error(fence, formals, "slot fence")
+        for preview_label, preview_path in entries:
+            _preview_alias_error(preview_path, formals, preview_label)
+        # Catch any configured formal path named like a sidecar in the
+        # preview directory even if it is not one of the explicit suffixes.
+        for formal_label, formal_path in formals:
+            for base_label, base_path in (("slot ledger", ledger),
+                                          ("slot fence", fence)):
+                if _same_parent_sidecar(base_path, Path(formal_path)):
+                    raise PreviewError(
+                        "config_invalid",
+                        f"preview {base_label} auxiliary path aliases "
+                        f"{formal_label}",
+                        blocked_by="not_authorized")
+        # Existing auxiliary paths must be private regular files (no symlink
+        # or hardlink target redirection before SQLite can touch them).
+        for preview_label, preview_path in entries[2:]:
+            try:
+                ast = os.lstat(preview_path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise PreviewError(
+                    "config_invalid",
+                    f"preview {preview_label} path is unsafe: "
+                    f"{exc.strerror or exc}",
+                    blocked_by="not_authorized") from exc
+            if stat.S_ISLNK(ast.st_mode) or not stat.S_ISREG(ast.st_mode) or \
+                    ast.st_nlink != 1:
+                raise PreviewError(
+                    "config_invalid",
+                    f"preview {preview_label} path must be a private regular file",
+                    blocked_by="not_authorized")
         try:
             lst = os.lstat(ledger)
         except FileNotFoundError:
@@ -265,7 +325,7 @@ def validate_preview_ledger_isolation(state_root: Path,
     return ledger
 
 
-def load_config() -> Config:
+def load_config(*, allow_invalid_preview: bool = False) -> Config:
     # Verified caller identity is mandatory for every command: absent values
     # never mean "skip the check".  All four come from configuration, not from
     # request flags/body.
@@ -398,8 +458,12 @@ def load_config() -> Config:
         raise PreviewError("config_invalid", "log tail bytes must be >= 0",
                            blocked_by="not_authorized")
     deployment_lock = _formal_path(lock, "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK")
-    validate_preview_ledger_isolation(state_root, formal_owners_db,
-                                      deployment_lock)
+    try:
+        validate_preview_ledger_isolation(state_root, formal_owners_db,
+                                          deployment_lock)
+    except PreviewError:
+        if not allow_invalid_preview:
+            raise
     return Config(
         state_root=state_root,
         authorized_roots=roots,

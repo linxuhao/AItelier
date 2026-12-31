@@ -1013,10 +1013,30 @@ class SlotLedger:
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=1.0)
             conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT * FROM slots ORDER BY slot_id").fetchall()
-            qrows = conn.execute("SELECT * FROM queue ORDER BY id").fetchall()
-        except sqlite3.Error:
-            return out
+            try:
+                if _has_formal_owners_table(conn):
+                    raise PreviewError(
+                        "config_invalid",
+                        "preview slot ledger contains formal render_owners table; refusing alias",
+                        blocked_by="not_authorized")
+                rows = conn.execute(
+                    "SELECT * FROM slots ORDER BY slot_id").fetchall()
+                qrows = conn.execute(
+                    "SELECT * FROM queue ORDER BY id").fetchall()
+            except PreviewError:
+                raise
+            except sqlite3.Error as exc:
+                raise PreviewError(
+                    "ledger_unreadable",
+                    f"preview slot ledger is unreadable: {exc}",
+                    status="failed", blocked_by="preview_render_slot") from exc
+        except PreviewError:
+            raise
+        except sqlite3.Error as exc:
+            raise PreviewError(
+                "ledger_unreadable",
+                f"preview slot ledger is unreadable: {exc}",
+                status="failed", blocked_by="preview_render_slot") from exc
         finally:
             if conn is not None:
                 try:

@@ -131,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
     try:
-        cfg = load_config()
+        cfg = load_config(allow_invalid_preview=(args.command == "stop"))
     except PreviewError as exc:
         env = _error_envelope(_minimal_cfg(), args.command, op_id, exc)
         emit_envelope(env)

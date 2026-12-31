@@ -457,6 +457,33 @@ def _launch_runtime(cfg: Config, sdir: Path, session_id: str, generation: int,
     return runtime
 
 
+def _best_effort_ledger_cleanup(ledger, session_id: str, reason: str
+                                ) -> tuple[int, PreviewError | None]:
+    """Settle preview slots/queue without ever masking a confirmed stop."""
+    released = 0
+    refusal: PreviewError | None = None
+    try:
+        released = ledger.release_session_slots(session_id, reason)
+    except PreviewError as exc:
+        refusal = exc
+    except Exception as exc:
+        refusal = PreviewError(
+            "ledger_cleanup_failed",
+            f"preview ledger cleanup failed: {type(exc).__name__}",
+            status="failed", blocked_by="preview_render_slot")
+    if refusal is None:
+        try:
+            ledger.clear_session_queue(session_id)
+        except PreviewError as exc:
+            refusal = exc
+        except Exception as exc:
+            refusal = PreviewError(
+                "ledger_cleanup_failed",
+                f"preview ledger cleanup failed: {type(exc).__name__}",
+                status="failed", blocked_by="preview_render_slot")
+    return released, refusal
+
+
 def park_session(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
                  formal: dict, reason: str = "formal_demand_parked") -> dict:
     """Park a running session under formal demand; never resurrect stopped."""
@@ -472,18 +499,21 @@ def park_session(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
         # processes must have those owned processes stopped under formal demand.
         if state == "stopped" or (
                 state in ("failed", "parked") and not has_moved):
-            ledger.release_session_slots(sid, "formal_demand_parked")
-            ledger.clear_session_queue(sid)
-            return {"stopped": not has_residual_records(rt),
-                    "residual_processes": rt.get("residual_processes") or [],
-                    "residual_records": rt.get("residual_records") or [],
-                    "residual_groups": rt.get("residual_groups") or [],
-                    "killed": False, "state_unchanged": True}
+            released, refusal = _best_effort_ledger_cleanup(
+                ledger, sid, "formal_demand_parked")
+            out = {"stopped": not has_residual_records(rt),
+                   "residual_processes": rt.get("residual_processes") or [],
+                   "residual_records": rt.get("residual_records") or [],
+                   "residual_groups": rt.get("residual_groups") or [],
+                   "killed": False, "state_unchanged": True,
+                   "released_slots": released,
+                   "ledger_cleanup_ok": refusal is None}
+            if refusal is not None:
+                out["ledger_refusal"] = refusal.refusal()
+            return out
         stop_res = stop_runtime(cfg, rt, "formal_demand_parked",
                                 session_dir=sdir, session_id=sid,
                                 display=rt.get("display"))
-        ledger.release_session_slots(sid, "formal_demand_parked")
-        ledger.clear_session_queue(sid)
         park_reason = formal.get("blocked_by") or "formal_demand"
         desired = "parked" if state in ("running", "parked") else "failed"
         new_rt = apply_stop_result(rt, stop_res, park_reason, desired)
@@ -495,8 +525,26 @@ def park_session(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
                 new_rt["parked_owner_id"] = formal.get("owner_id")
         session["runtime"] = new_rt
         _bump_lifecycle(session)
+        # Persist confirmed process stop before any best-effort ledger cleanup.
         save_state(sdir, session)
-        return stop_res
+        released, refusal = _best_effort_ledger_cleanup(
+            ledger, sid, "formal_demand_parked")
+        session["ledger_cleanup_ok"] = refusal is None
+        if refusal is not None:
+            session["ledger_refusal"] = refusal.refusal()
+        else:
+            session.pop("ledger_refusal", None)
+        try:
+            save_state(sdir, session)
+        except OSError:
+            # The stopped/parked runtime state is already durable.
+            pass
+        out = dict(stop_res)
+        out["released_slots"] = released
+        out["ledger_cleanup_ok"] = refusal is None
+        if refusal is not None:
+            out["ledger_refusal"] = refusal.refusal()
+        return out
 
 
 def _stop_and_record(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
@@ -509,14 +557,29 @@ def _stop_and_record(cfg: Config, ledger: SlotLedger, session: dict, sdir: Path,
         stop_res = stop_runtime(cfg, rt, reason, session_dir=sdir,
                                 session_id=session["session_id"],
                                 display=rt.get("display"))
-        if release_slots:
-            ledger.release_session_slots(session["session_id"], reason)
-            ledger.clear_session_queue(session["session_id"])
         new_rt = apply_stop_result(rt, stop_res, reason, desired_state)
         new_rt["mode"] = rt.get("mode") or session.get("runtime_mode") or "windowed"
         session["runtime"] = new_rt
         _bump_lifecycle(session)
         save_state(sdir, session)
+        if release_slots:
+            released, refusal = _best_effort_ledger_cleanup(
+                ledger, session["session_id"], reason)
+            session["ledger_cleanup_ok"] = refusal is None
+            if refusal is not None:
+                session["ledger_refusal"] = refusal.refusal()
+            else:
+                session.pop("ledger_refusal", None)
+            try:
+                save_state(sdir, session)
+            except OSError:
+                pass
+            out = dict(stop_res)
+            out["released_slots"] = released
+            out["ledger_cleanup_ok"] = refusal is None
+            if refusal is not None:
+                out["ledger_refusal"] = refusal.refusal()
+            return out
         return stop_res
 
 
@@ -2651,30 +2714,16 @@ def cmd_stop(ctx: CommandContext, args) -> dict:
         new_rt["mode"] = rt.get("mode") or session.get("runtime_mode") or "windowed"
         session["runtime"] = new_rt
         _bump_lifecycle(session)
-        save_state(sdir, session)
         ctx.session = session
         # Stop cleanup must not be blocked by an invalid/refused preview ledger;
-        # process ownership and truthful persistent state come first.
+        # process ownership and truthful persistent state come first. Attempt
+        # ledger cleanup even if persisting stop state fails (original error
+        # propagates).
         try:
-            released = ctx.ledger.release_session_slots(session["session_id"],
-                                                         "stopped")
-        except PreviewError as exc:
-            ledger_refusal = exc
-        except Exception as exc:
-            ledger_refusal = PreviewError(
-                "ledger_cleanup_failed",
-                f"preview ledger cleanup failed: {type(exc).__name__}",
-                status="failed", blocked_by="preview_render_slot")
-        if ledger_refusal is None:
-            try:
-                ctx.ledger.clear_session_queue(session["session_id"])
-            except PreviewError as exc:
-                ledger_refusal = exc
-            except Exception as exc:
-                ledger_refusal = PreviewError(
-                    "ledger_cleanup_failed",
-                    f"preview ledger cleanup failed: {type(exc).__name__}",
-                    status="failed", blocked_by="preview_render_slot")
+            save_state(sdir, session)
+        finally:
+            released, ledger_refusal = _best_effort_ledger_cleanup(
+                ctx.ledger, session["session_id"], "stopped")
     result = {
         "stopped": stop_res["stopped"],
         "already_stopped": bool(already_stopped),
@@ -2705,7 +2754,27 @@ def cmd_health(ctx: CommandContext, args) -> dict:
         session, session_sdir = load_session(cfg, requested)
         ctx.requested_session = requested
         ctx.session = session
-    inspect = ctx.ledger.inspect()
+    ledger_error = None
+    try:
+        inspect = ctx.ledger.inspect()
+    except PreviewError as exc:
+        ledger_error = exc
+        inspect = None
+    if ledger_error is not None:
+        env = base_envelope(
+            cfg, "health", ctx.operation_id, session=session,
+            requested_session=(None if session is not None else requested),
+            status=ledger_error.status, ok=False)
+        env["refusal"] = ledger_error.refusal()
+        env["result"] = {
+            "ledger_error": {
+                "code": ledger_error.code,
+                "blocked_by": ledger_error.blocked_by,
+                "status": ledger_error.status,
+                "detail": bounded_text(ledger_error.detail, 512),
+            },
+        }
+        return env
     own_ids: set[str] = set()
     summaries: list[dict] = []
     if session:
@@ -2961,9 +3030,6 @@ def watch_main(argv: list[str]) -> int:
                         cfg, stoppable, "formal_demand_parked",
                         session_dir=sdir, session_id=sid,
                         display=rt.get("display"))
-                    ledger = SlotLedger(cfg)
-                    ledger.release_session_slots(sid, "formal_demand_parked")
-                    ledger.clear_session_queue(sid)
                     park_reason = formal.get("blocked_by") or "formal_demand"
                     desired = "parked" if state in ("running", "parked") else "failed"
                     new_rt = apply_stop_result(rt, stop_res, park_reason, desired)
@@ -2974,7 +3040,21 @@ def watch_main(argv: list[str]) -> int:
                         new_rt["parked_owner_id"] = formal.get("owner_id")
                     fresh["runtime"] = new_rt
                     _bump_lifecycle(fresh)
+                    # Persist confirmed process stop before best-effort ledger
+                    # cleanup; a ledger refusal must never lose the stop state.
                     save_state(sdir, fresh)
+                    ledger = SlotLedger(cfg)
+                    _rel, refusal = _best_effort_ledger_cleanup(
+                        ledger, sid, "formal_demand_parked")
+                    fresh["ledger_cleanup_ok"] = refusal is None
+                    if refusal is not None:
+                        fresh["ledger_refusal"] = refusal.refusal()
+                    else:
+                        fresh.pop("ledger_refusal", None)
+                    try:
+                        save_state(sdir, fresh)
+                    except OSError:
+                        pass
                 return 0
             if not os.path.lexists(sdir / "state.json"):
                 return 0

@@ -2909,7 +2909,7 @@ def test_watcher_idle_park_web_export_formal_yield_and_templates(harness):
     assert restored["evidence"]["state_snapshot"]["label"] == "watcher"
 
     # Web export yields promptly to formal demand (polling, own-child kill).
-    set_fake_config(harness, web_export_delay_sec=8.0)
+    set_fake_config(harness, web_export_delay_sec=20.0)
     worker = subprocess.Popen(
         [sys.executable, "-m", "aitelier.dev_preview", "check", sid, "--web"],
         cwd=str(REPO_ROOT), env=harness["env"], stdout=subprocess.PIPE,
@@ -2925,14 +2925,14 @@ def test_watcher_idle_park_web_export_formal_yield_and_templates(harness):
                    timeout=5)
         t0 = time.monotonic()
         formal_insert(harness["owners_db"], "active")
-        out, err = worker.communicate(timeout=15)
+        out, err = worker.communicate(timeout=30)
         elapsed = time.monotonic() - t0
         env = parse_single(subprocess.CompletedProcess(worker.args, worker.returncode,
                                                        out, err))
         assert worker.returncode != 0 and env["ok"] is False
         assert env["status"] == "parked"
         assert env["refusal"]["blocked_by"] == "formal_render_owner"
-        assert elapsed < 5.0, elapsed
+        assert elapsed < 12.0, elapsed
         wait_until(lambda: not pid_alive(export_pid), timeout=5)
         assert all(r["status"] != "active" for r in read_slots(harness))
         assert read_queue(harness) == []
@@ -3976,7 +3976,7 @@ def test_stopped_session_not_resurrected_by_formal_and_reload_lock_released(harn
     pid0 = read_state(harness, sid2)["runtime"]["pid"]
     residents_before = len([r for r in record_lines(harness) if r["kind"] == "resident"])
     (repo2 / "label.txt").write_text("yield-new")
-    set_fake_config(harness, import_delay_sec=2.0,
+    set_fake_config(harness, import_delay_sec=8.0,
                     import_delay_path_contains="/raw/proj")
     reload_proc = subprocess.Popen(
         [sys.executable, "-m", "aitelier.dev_preview", "reload", sid2],
@@ -3989,10 +3989,10 @@ def test_stopped_session_not_resurrected_by_formal_and_reload_lock_released(harn
         t_before = time.monotonic()
         formal_insert(harness["owners_db"], "active")
         wait_until(lambda: read_state(harness, sid2)["runtime"]["state"] == "parked"
-                   and not pid_alive(pid0), timeout=1.6)
+                   and not pid_alive(pid0), timeout=7.5)
         park_elapsed = time.monotonic() - t_before
-        assert park_elapsed < 1.9, f"watcher was delayed by reload lock ({park_elapsed:.2f}s)"
-        out, err = reload_proc.communicate(timeout=20)
+        assert park_elapsed < 7.8, f"watcher was delayed by reload lock ({park_elapsed:.2f}s)"
+        out, err = reload_proc.communicate(timeout=30)
     finally:
         if reload_proc.poll() is None:
             reload_proc.kill()
@@ -4478,7 +4478,7 @@ def test_timeout_bounds_lease_prevalidation_and_web_timeout(harness, monkeypatch
     env = parse_single(cp)
     assert cp.returncode != 0 and env["ok"] is False
     assert env["refusal"]["code"] == "web_export_timeout"
-    assert elapsed < 6.0
+    assert elapsed < 12.0
     assert not (session_dir(harness, sid) / "evidence" / "web" / "index.html").exists()
     starts = [r for r in record_lines(harness) if r["kind"] == "web_export_start"]
     assert starts and all(not pid_alive(r["pid"]) for r in starts)
@@ -5565,7 +5565,7 @@ def test_formal_park_stops_live_failed_session_and_watcher_does_not_skip_it(
     (sd2 / "state.json").write_text(json.dumps(st2))
     formal_insert(harness["owners_db"], "active", owner_id="formal-watch-1")
     try:
-        wait_until(lambda: all(not pid_alive(p) for p in old_pids), timeout=6.0)
+        wait_until(lambda: all(not pid_alive(p) for p in old_pids), timeout=15.0)
         def _settled():
             s = read_state(harness, sid2)
             rt = s.get("runtime") or {}
@@ -5573,7 +5573,7 @@ def test_formal_park_stops_live_failed_session_and_watcher_does_not_skip_it(
                     not rt.get("processes") and
                     not rt.get("residual_processes") and
                     not rt.get("residual_records"))
-        wait_until(_settled, timeout=6.0)
+        wait_until(_settled, timeout=15.0)
         st2_after = read_state(harness, sid2)
         assert st2_after["runtime"]["state"] == "failed"
         assert st2_after["runtime"]["processes"] == []

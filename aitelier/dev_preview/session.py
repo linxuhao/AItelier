@@ -2985,8 +2985,9 @@ def watch_main(argv: list[str]) -> int:
         return _watch_emit_error("not_authorized",
                                  "watcher registration token is missing",
                                  "not_authorized", exit_code=1)
-    # Wait briefly for the parent to publish our registered watcher record.
-    deadline = time.monotonic() + min(float(cfg.start_wait_sec), 1.5)
+    # Wait for the parent to publish our registered watcher record; under
+    # host load the state save after launch can take well over a second.
+    deadline = time.monotonic() + min(float(cfg.start_wait_sec), 10.0)
     fresh = _watch_load_registered(cfg, sid, token)
     while fresh is None and time.monotonic() < deadline:
         time.sleep(0.02)

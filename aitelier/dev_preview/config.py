@@ -117,6 +117,30 @@ def data_home() -> Path:
     return Path(home) / ".AItelier"
 
 
+def _canonical_path(raw) -> Path:
+    """Resolve an absolute physical path like open()/flock() would."""
+    return Path(os.path.realpath(os.fspath(raw), strict=False))
+
+
+def _path_with_physical_parent(raw) -> Path:
+    """Resolve symlink/.. ancestors physically, keeping the final component.
+
+    The parent chain follows existing symlinks and ``..`` exactly as kernel
+    path resolution does, while the final component stays visible to endpoint
+    O_NOFOLLOW/lstat checks (e.g. refusal of a symlinked state root/fence).
+    """
+    text = os.fspath(raw)
+    stripped = text.rstrip("/")
+    if not stripped:
+        return _canonical_path(text or ".")
+    if stripped == "/":
+        return Path("/")
+    parent, name = os.path.split(stripped)
+    if name in ("", ".", ".."):
+        return _canonical_path(stripped)
+    return Path(os.path.join(os.path.realpath(parent or ".", strict=False), name))
+
+
 @dataclass(frozen=True)
 class Config:
     state_root: Path
@@ -179,24 +203,15 @@ def preview_fence_path(state_root: Path) -> Path:
 
 def _preview_alias_error(preview_path: Path, formals: list[tuple[str, Path]],
                          preview_label: str) -> None:
-    """Refuse preview path aliases of formal files by text/path/inode."""
-    preview_pairs = (
-        str(preview_path),
-        os.path.abspath(str(preview_path)),
-        os.path.realpath(str(preview_path)),
-    )
+    """Refuse preview path aliases of formal files by canonical path/inode."""
+    preview_canonical = _canonical_path(preview_path)
     try:
         pst = os.stat(preview_path)
     except OSError:
         pst = None
     for formal_label, formal_path in formals:
         formal = Path(formal_path)
-        formal_pairs = (
-            str(formal),
-            os.path.abspath(str(formal)),
-            os.path.realpath(str(formal)),
-        )
-        if any(a == b for a, b in zip(preview_pairs, formal_pairs)):
+        if preview_canonical == _canonical_path(formal):
             raise PreviewError(
                 "config_invalid",
                 f"preview {preview_label} path aliases {formal_label}",
@@ -228,15 +243,12 @@ def _preview_path_entries(ledger: Path, fence: Path) -> list[tuple[str, Path]]:
 def _same_parent_sidecar(preview_base: Path, formal: Path) -> bool:
     """True if formal is in the preview dir and named like its sidecar."""
     try:
-        same_parent = (
-            os.path.abspath(str(preview_base.parent)) ==
-            os.path.abspath(str(formal.parent)) or
-            os.path.realpath(str(preview_base.parent)) ==
-            os.path.realpath(str(formal.parent)))
-        if not same_parent:
+        preview_canonical = _canonical_path(preview_base)
+        formal_canonical = _canonical_path(formal)
+        if preview_canonical.parent != formal_canonical.parent:
             return False
-        base = preview_base.name
-        name = formal.name
+        base = preview_canonical.name
+        name = formal_canonical.name
         return (name == base or name.startswith(base + "-") or
                 name.startswith(base + "."))
     except OSError:
@@ -357,11 +369,11 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
             "not_authorized",
             "missing verified caller identity configuration: " + ", ".join(missing),
             blocked_by="not_authorized")
-    home = Path(os.path.abspath(str(data_home())))
+    home = _canonical_path(data_home())
     state_raw = os.environ.get("AITELIER_DEV_PREVIEW_STATE_ROOT")
-    state_root = Path(os.path.abspath(
-        str(Path(state_raw)) if state_raw else str(home / "dev-preview")))
-    roots = [Path(os.path.realpath(p)) for p in
+    state_root = _path_with_physical_parent(
+        state_raw if state_raw else str(home / "dev-preview"))
+    roots = [_canonical_path(p) for p in
              _split_env_list(os.environ.get("AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS", ""))]
     owners_db = os.environ.get("AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB") or \
         os.environ.get("GODOT_LIFECYCLE_DB") or str(home / "godot-control" / "owners.sqlite3")
@@ -373,7 +385,7 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
                                f"{name} must be a valid file path",
                                blocked_by="not_authorized")
         try:
-            p = Path(os.path.abspath(text))
+            p = _canonical_path(text)
             from .envelope import validate_no_symlink_ancestors
             try:
                 st = os.stat(p)
@@ -410,8 +422,8 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
             text = str(raw)
             if text.strip() and "\x00" not in text:
                 try:
-                    return Path(text)
-                except (TypeError, ValueError):
+                    return _canonical_path(text)
+                except (TypeError, ValueError, OSError):
                     pass
             return Path("/nonexistent-preview-formal-path")
 
@@ -530,11 +542,11 @@ def load_config(*, allow_invalid_preview: bool = False) -> Config:
     def _exec_value(raw: str | None, default: str) -> str:
         text = raw or default
         if os.path.isabs(text) or "/" in text or os.sep in text:
-            return os.path.abspath(text)
+            return str(_canonical_path(text))
         return text
-    export_templates_dir = os.path.abspath(
+    export_templates_dir = str(_path_with_physical_parent(
         os.environ.get("AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR")
-        or "/tmp/godot-home/.local/share/godot/export_templates")
+        or "/tmp/godot-home/.local/share/godot/export_templates"))
     try:
         validate_preview_ledger_isolation(
             state_root, formal_owners_db, deployment_lock, render_effect_lock)

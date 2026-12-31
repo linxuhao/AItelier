@@ -2869,6 +2869,8 @@ def test_watcher_idle_park_web_export_formal_yield_and_templates(harness):
         "AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS",
         "AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC",
         "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC",
+        "AITELIER_DEV_PREVIEW_START_WAIT_SEC",
+        "AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE",
         "AITELIER_PREVIEW_SLOTS", "AITELIER_PREVIEW_LEASE_SEC",
         "AITELIER_PREVIEW_HEARTBEAT_SEC", "GODOT_BIN",
         "AITELIER_DEV_PREVIEW_XVFB_BIN")
@@ -8860,3 +8862,386 @@ def test_relative_configured_paths_resolve_against_parent_cwd_for_watcher(
     formal_clear(Path(expected_owners))
     cp, stopped = run_cli("stop", sid)
     assert cp.returncode == 0 and stopped["ok"] is True
+
+
+def test_symlink_dotdot_overrides_canonicalize_and_refuse_formal_aliases(
+        harness, monkeypatch, tmp_path):
+    from dataclasses import replace
+    from aitelier.dev_preview import slots as slots_mod
+    from aitelier.dev_preview.config import PreviewError, load_config
+    from aitelier.dev_preview.slots import SlotLedger
+
+    root = tmp_path / "symdotdot"
+    deep = root / "real" / "deep"
+    deep.mkdir(parents=True)
+    real_target = root / "real" / "target"
+    real_target.mkdir()
+    lexical_target = root / "target"
+    (root / "link").symlink_to(deep)
+    tricky_root = root / "link" / ".." / "target"
+    # Same lexical vs physical divergence as /var/run/../tmp: abspath sees
+    # the decoy lexical target while kernel open/flock resolves real/target.
+    assert os.path.abspath(str(tricky_root)) == str(lexical_target)
+    assert os.path.realpath(str(tricky_root)) == str(real_target)
+
+    def snap(path: Path):
+        return (path.read_bytes(), stat.S_IMODE(path.stat().st_mode),
+                path.stat().st_mtime_ns)
+
+    def assert_snap(path: Path, before):
+        assert snap(path) == before
+
+    # 1) Explicit render-effect lock through symlink+.. resolving to the
+    # preview fence is refused before any fence open/flock.
+    state1 = real_target / "state1"
+    state1.mkdir()
+    fence1 = state1 / "preview-slots.lock"
+    fence1.write_bytes(b"FORMAL-RENDER-DOTDOT-LOCK\n")
+    fence1.chmod(0o644)
+    snap1 = snap(fence1)
+    alias_render = root / "link" / ".." / "target" / "state1" / "preview-slots.lock"
+    assert os.path.realpath(str(alias_render)) == str(fence1)
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(state1),
+        "GODOT_RENDER_EFFECT_LOCK": str(alias_render)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert_snap(fence1, snap1)
+
+    base_cfg = _inproc_cfg(monkeypatch, harness)
+    bad_cfg = replace(base_cfg, state_root=state1,
+                      render_effect_lock=Path(str(alias_render)))
+    flock_calls = []
+    real_flock = slots_mod.fcntl.flock
+
+    def spy_flock(fd, op):
+        flock_calls.append(op)
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(slots_mod.fcntl, "flock", spy_flock)
+    try:
+        with pytest.raises(PreviewError) as ei:
+            SlotLedger(bad_cfg).acquire(
+                session_id="dp_" + "d" * 16, generation=1, action="look",
+                timeout=1, cancel_check=lambda: False,
+                formal_check=lambda: {"formal_demand": False})
+    finally:
+        monkeypatch.setattr(slots_mod.fcntl, "flock", real_flock)
+    assert ei.value.code == "config_invalid"
+    assert flock_calls == []
+    assert_snap(fence1, snap1)
+
+    # 2) State root configured through symlink+.. uses its physical fence;
+    # an explicit render-effect lock at that physical fence is refused.
+    state2 = real_target / "state2"
+    state2.mkdir()
+    fence2 = state2 / "preview-slots.lock"
+    fence2.write_bytes(b"FORMAL-RENDER-DOTDOT-STATE\n")
+    fence2.chmod(0o644)
+    snap2 = snap(fence2)
+    alias_state = root / "link" / ".." / "target" / "state2"
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(alias_state),
+        "GODOT_RENDER_EFFECT_LOCK": str(fence2)})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert_snap(fence2, snap2)
+
+    # Clean overrides through symlink+.. load canonical physical paths.
+    other_lock = real_target / "other-active.lock"
+    other_lock.write_bytes(b"OTHER-ACTIVE-LOCK\n")
+    templates = real_target / "templates"
+    templates.mkdir()
+    (templates / "version.txt").write_text("4.7.2.stable")
+    (templates / "web_release.zip").write_bytes(b"fake-template")
+    authorized = real_target / "authorized"
+    authorized.mkdir()
+    for k, v in harness["env"].items():
+        monkeypatch.setenv(k, str(v))
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_STATE_ROOT", str(alias_state))
+    monkeypatch.setenv("GODOT_RENDER_EFFECT_LOCK", str(other_lock))
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR",
+                       str(root / "link" / ".." / "target" / "templates"))
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS",
+                       str(root / "link" / ".." / "target" / "authorized"))
+    cfg = load_config()
+    assert cfg.state_root == state2
+    assert cfg.fence_path == fence2
+    assert cfg.render_effect_lock == other_lock
+    assert cfg.export_templates_dir == str(templates)
+    assert cfg.authorized_roots == [authorized]
+
+    # 3) Nonexistent formal owners DB path through symlink+.. still collides
+    # canonically with the nonexistent preview ledger path.
+    state3 = real_target / "state3"
+    state3.mkdir()
+    alias_owners = root / "link" / ".." / "target" / "state3" / "preview-slots.sqlite3"
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(state3),
+        "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB": str(alias_owners),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": None,
+        "GODOT_RENDER_EFFECT_LOCK": None})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+    assert not (state3 / "preview-slots.sqlite3").exists()
+    assert not (state3 / "preview-slots.lock").exists()
+
+    # 4) Nonexistent deployment lock through symlink+.. collides with the
+    # physical preview fence path.
+    (real_target / "deploy-target").mkdir()
+    alias_deploy = root / "link" / ".." / "target" / "deploy-target" / "preview-slots.lock"
+    cp = cli(harness, "health", env_override={
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(real_target / "deploy-target"),
+        "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK": str(alias_deploy),
+        "GODOT_RENDER_EFFECT_LOCK": None})
+    env = parse_single(cp)
+    assert cp.returncode != 0 and env["refusal"]["code"] == "config_invalid"
+
+
+def test_symlink_dotdot_overrides_match_parent_and_watcher_snapshot(
+        harness, tmp_path):
+    root = tmp_path / "symdotdot-watch"
+    real = root / "real"
+    deep = real / "deep"
+    deep.mkdir(parents=True)
+    (root / "link").symlink_to(deep)
+    tricky = lambda *parts: root / "link" / ".." / Path(*parts)
+    formal_dir = real / "formal"
+    formal_dir.mkdir()
+    formal_db = formal_dir / "owners.sqlite3"
+    create_formal_db(formal_db)
+    formal_lock = formal_dir / "deployment-admission.lock"
+    formal_lock.write_bytes(b"SYMDOTDOT-FORMAL-DEPLOY-LOCK\n")
+    active_render = real / "active-render.lock"
+    active_render.write_bytes(b"SYMDOTDOT-ACTIVE-RENDER-LOCK\n")
+    templates = real / "templates"
+    templates.mkdir()
+    (templates / "version.txt").write_text("4.7.2.stable")
+    (templates / "web_release.zip").write_bytes(b"fake-template")
+    repo = make_repo(real / "authorized", "game", {"label.txt": "symwatch"})
+
+    parent_env = dict(harness["env"])
+    for key in ("AITELIER_DEV_PREVIEW_STATE_ROOT",
+                "AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB",
+                "AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK",
+                "GODOT_LIFECYCLE_DB", "GODOT_DEPLOYMENT_LOCK",
+                "GODOT_RENDER_EFFECT_LOCK",
+                "AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS",
+                "AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR"):
+        parent_env.pop(key, None)
+    parent_env.update({
+        "PYTHONPATH": str(REPO_ROOT),
+        "AITELIER_DEV_PREVIEW_STATE_ROOT": str(tricky("state")),
+        "GODOT_LIFECYCLE_DB": str(tricky("formal", "owners.sqlite3")),
+        "GODOT_DEPLOYMENT_LOCK": str(tricky("formal", "deployment-admission.lock")),
+        "GODOT_RENDER_EFFECT_LOCK": str(tricky("active-render.lock")),
+        "AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS": str(tricky("authorized")),
+        "AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR": str(tricky("templates")),
+    })
+    cp = subprocess.run(
+        [sys.executable, "-m", "aitelier.dev_preview", "start",
+         "--project", "project-a", "--attempt", "attempt-a",
+         "--worktree", str(repo)],
+        cwd=str(root), env=parent_env, capture_output=True, text=True,
+        timeout=30, stdin=subprocess.DEVNULL)
+    started = parse_single(cp)
+    assert cp.returncode == 0 and started["ok"] is True, (cp.returncode, cp.stderr)
+    sid = started["identity"]["session_id"]
+    expected_state = os.path.realpath(str(tricky("state")))
+    expected_sessions = os.path.realpath(str(tricky("state", "sessions")))
+    sdir = Path(expected_state) / "sessions" / sid
+    assert (sdir / "state.json").is_file()
+    st = json.loads((sdir / "state.json").read_text())
+    watcher = next(p for p in st["runtime"]["processes"]
+                   if p["role"] == "watcher")
+    watcher_pid = watcher["pid"]
+    assert pid_alive(watcher_pid)
+    raw = Path(f"/proc/{watcher_pid}/environ").read_bytes()
+    wenv = {}
+    for part in raw.split(b"\x00"):
+        if b"=" in part:
+            k, v = part.split(b"=", 1)
+            wenv[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+    expected_owners = os.path.realpath(str(formal_db))
+    expected_lock = os.path.realpath(str(formal_lock))
+    expected_render = os.path.realpath(str(active_render))
+    expected_templates = os.path.realpath(str(templates))
+    expected_roots = [os.path.realpath(str(real / "authorized"))]
+    assert wenv["AITELIER_DEV_PREVIEW_STATE_ROOT"] == expected_state
+    assert wenv["AITELIER_DEV_PREVIEW_FORMAL_OWNERS_DB"] == expected_owners
+    assert wenv["GODOT_LIFECYCLE_DB"] == expected_owners
+    assert wenv["AITELIER_DEV_PREVIEW_DEPLOYMENT_LOCK"] == expected_lock
+    assert wenv["GODOT_DEPLOYMENT_LOCK"] == expected_lock
+    assert wenv["GODOT_RENDER_EFFECT_LOCK"] == expected_render
+    assert wenv["AITELIER_DEV_PREVIEW_EXPORT_TEMPLATES_DIR"] == expected_templates
+    assert wenv["AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS"].splitlines() == expected_roots
+    assert wenv["AITELIER_DEV_PREVIEW_START_WAIT_SEC"] == "5.0"
+    # Forwarded values are physical canonical, not lexical abspath decoys.
+    assert expected_state != os.path.abspath(str(tricky("state")))
+    assert wenv["AITELIER_DEV_PREVIEW_STATE_ROOT"] != os.path.abspath(
+        str(tricky("state")))
+    assert wenv["GODOT_RENDER_EFFECT_LOCK"] != os.path.abspath(
+        str(tricky("active-render.lock")))
+
+    probe = (
+        "import json; from aitelier.dev_preview.config import load_config; "
+        "c = load_config(); print(json.dumps({"
+        "'state_root': str(c.state_root), 'sessions_dir': str(c.sessions_dir), "
+        "'ledger_path': str(c.ledger_path), 'fence_path': str(c.fence_path), "
+        "'formal_owners_db': str(c.formal_owners_db), "
+        "'deployment_lock': str(c.deployment_lock), "
+        "'render_effect_lock': str(c.render_effect_lock), "
+        "'export_templates_dir': str(c.export_templates_dir), "
+        "'authorized_roots': [str(r) for r in c.authorized_roots]}, sort_keys=True))")
+
+    def snapshot(cwd, env):
+        cp2 = subprocess.run(
+            [sys.executable, "-c", probe], cwd=str(cwd), env=env,
+            capture_output=True, text=True, timeout=30)
+        assert cp2.returncode == 0, (cp2.returncode, cp2.stdout, cp2.stderr)
+        return json.loads(cp2.stdout.strip())
+
+    parent_snapshot = snapshot(root, parent_env)
+    watcher_snapshot = snapshot(sdir / "tmp", wenv)
+    assert watcher_snapshot == parent_snapshot
+    assert parent_snapshot["state_root"] == expected_state
+    assert parent_snapshot["sessions_dir"] == expected_sessions
+    assert parent_snapshot["fence_path"] == os.path.join(
+        expected_state, "preview-slots.lock")
+    assert parent_snapshot["formal_owners_db"] == expected_owners
+    assert parent_snapshot["deployment_lock"] == expected_lock
+    assert parent_snapshot["render_effect_lock"] == expected_render
+    assert parent_snapshot["export_templates_dir"] == expected_templates
+    assert parent_snapshot["authorized_roots"] == expected_roots
+
+    formal_insert(Path(expected_owners), "active", owner_id="formal-symdotdot")
+    wait_until(lambda: json.loads(
+        (sdir / "state.json").read_text())["runtime"]["state"] == "parked",
+        timeout=8)
+    wait_until(lambda: not pid_alive(watcher_pid), timeout=8)
+    formal_clear(Path(expected_owners))
+    cp = subprocess.run(
+        [sys.executable, "-m", "aitelier.dev_preview", "stop", sid],
+        cwd=str(root), env=parent_env, capture_output=True, text=True,
+        timeout=30, stdin=subprocess.DEVNULL)
+    stopped = parse_single(cp)
+    assert cp.returncode == 0 and stopped["ok"] is True
+
+
+def test_watcher_env_forwards_start_wait_and_short_registration_deadline(
+        harness, monkeypatch, tmp_path):
+    from aitelier.dev_preview import runtime as rt
+
+    cfg = _inproc_cfg(monkeypatch, harness,
+                      AITELIER_DEV_PREVIEW_START_WAIT_SEC="0.25")
+    sdir = tmp_path / "short-watch-registration"
+    sdir.mkdir()
+    (sdir / "tmp").mkdir()
+    (sdir / "home").mkdir()
+    captured = {}
+    real_popen = rt.subprocess.Popen
+
+    def spy_popen(cmd, *args, **kwargs):
+        captured["env"] = dict(kwargs.get("env") or {})
+        captured["cwd"] = kwargs.get("cwd")
+        return real_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(rt.subprocess, "Popen", spy_popen)
+    sid = "dp_" + "a" * 16
+    t0 = time.monotonic()
+    rec = rt.start_watcher(cfg, sdir, sid)
+    try:
+        assert captured["env"]["AITELIER_DEV_PREVIEW_START_WAIT_SEC"] == "0.25"
+        assert captured["cwd"] == str(sdir / "tmp")
+        deadline = time.monotonic() + 5.0
+        while pid_alive(rec["pid"]) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        elapsed = time.monotonic() - t0
+        assert not pid_alive(rec["pid"])
+        # Must honor the parent's 0.25s setting, not the child default 15s/10s.
+        assert elapsed < 5.0, elapsed
+    finally:
+        if pid_alive(rec["pid"]):
+            try:
+                os.kill(rec["pid"], signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def test_watcher_registration_deadline_rejects_delayed_wakeup_and_slow_load(
+        harness, monkeypatch, capsys):
+    from aitelier.dev_preview import session as sess
+
+    _inproc_cfg(monkeypatch, harness,
+                AITELIER_DEV_PREVIEW_WATCH_TOKEN="w" * 32)
+    sid = "dp_" + "b" * 16
+
+    class Clock:
+        def __init__(self, start=100.0):
+            self.t = start
+            self.jump_to = None
+
+        def monotonic(self):
+            return self.t
+
+        def sleep(self, _dt):
+            self.t += _dt
+            if self.jump_to is not None and self.t < self.jump_to:
+                self.t = self.jump_to
+
+    # Simulated registration failure honors both short and 5s parent bounds.
+    for raw_wait in ("0.25", "5"):
+        monkeypatch.setenv("AITELIER_DEV_PREVIEW_START_WAIT_SEC", raw_wait)
+        clock = Clock(200.0)
+        monkeypatch.setattr(sess.time, "monotonic", clock.monotonic)
+        monkeypatch.setattr(sess.time, "sleep", clock.sleep)
+        monkeypatch.setattr(sess, "_watch_load_registered",
+                            lambda *a, **kw: None)
+        rc = sess.watch_main([sid])
+        out = capsys.readouterr().out
+        assert rc != 0
+        refusal = json.loads(out.strip().splitlines()[-1])["refusal"]
+        assert refusal["code"] == "not_authorized"
+        elapsed = clock.t - 200.0
+        assert float(raw_wait) - 0.001 <= elapsed <= float(raw_wait) + 0.03
+        assert elapsed < 9.0
+
+    # A sleep that wakes past the deadline cannot accept registration.
+    monkeypatch.setenv("AITELIER_DEV_PREVIEW_START_WAIT_SEC", "5")
+    clock = Clock(300.0)
+    clock.jump_to = 311.0
+    monkeypatch.setattr(sess.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(sess.time, "sleep", clock.sleep)
+    calls = []
+    state = {"n": 0}
+
+    def load_after_wakeup(*a, **kw):
+        calls.append(clock.t)
+        state["n"] += 1
+        if state["n"] == 1:
+            return None
+        return {"registered": True}
+
+    monkeypatch.setattr(sess, "_watch_load_registered", load_after_wakeup)
+    rc = sess.watch_main([sid])
+    out = capsys.readouterr().out
+    assert rc != 0
+    assert json.loads(out.strip().splitlines()[-1])["refusal"]["code"] == \
+        "not_authorized"
+    assert len(calls) == 1  # never loaded/accepted after the delayed wakeup
+
+    # A slow registration read that completes past the deadline is rejected.
+    clock = Clock(400.0)
+    monkeypatch.setattr(sess.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(sess.time, "sleep", clock.sleep)
+
+    def slow_load(*a, **kw):
+        clock.t = 411.0
+        return {"registered": True}
+
+    monkeypatch.setattr(sess, "_watch_load_registered", slow_load)
+    rc = sess.watch_main([sid])
+    out = capsys.readouterr().out
+    assert rc != 0
+    assert json.loads(out.strip().splitlines()[-1])["refusal"]["code"] == \
+        "not_authorized"

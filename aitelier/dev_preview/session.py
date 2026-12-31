@@ -5,6 +5,7 @@ import copy
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -2958,6 +2959,45 @@ def _watch_load_registered(cfg: Config, sid: str, token: str) -> dict | None:
     return fresh
 
 
+def _watch_registration_deadline(cfg: Config) -> float:
+    """Absolute registration deadline from parent start/config."""
+    deadline = time.monotonic() + float(cfg.start_wait_sec)
+    raw = os.environ.get("AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE")
+    if raw:
+        try:
+            parent_deadline = float(raw)
+        except ValueError:
+            parent_deadline = None
+        if parent_deadline is not None and math.isfinite(parent_deadline):
+            deadline = min(deadline, parent_deadline)
+    return deadline
+
+
+def _await_watch_registration(cfg: Config, sid: str, token: str) -> dict | None:
+    """Wait for registration using the configured absolute start deadline.
+
+    The deadline is checked before sleeping, immediately after waking, and
+    again immediately before accepting a loaded registration record so a
+    delayed wakeup or slow read can never authorize past the deadline.
+    """
+    deadline = _watch_registration_deadline(cfg)
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            return None
+        fresh = _watch_load_registered(cfg, sid, token)
+        if fresh is not None:
+            if time.monotonic() >= deadline:
+                return None
+            return fresh
+        now = time.monotonic()
+        if now >= deadline:
+            return None
+        time.sleep(min(0.02, max(0.0, deadline - now)))
+        if time.monotonic() >= deadline:
+            return None
+
+
 def watch_main(argv: list[str]) -> int:
     """Internal registered watcher: authorized, JSON on refusal, no blind paths."""
     try:
@@ -2985,13 +3025,9 @@ def watch_main(argv: list[str]) -> int:
         return _watch_emit_error("not_authorized",
                                  "watcher registration token is missing",
                                  "not_authorized", exit_code=1)
-    # Wait for the parent to publish our registered watcher record; under
-    # host load the state save after launch can take well over a second.
-    deadline = time.monotonic() + min(float(cfg.start_wait_sec), 10.0)
-    fresh = _watch_load_registered(cfg, sid, token)
-    while fresh is None and time.monotonic() < deadline:
-        time.sleep(0.02)
-        fresh = _watch_load_registered(cfg, sid, token)
+    # Wait for the parent to publish our registered watcher record within the
+    # forwarded configured start_wait_sec deadline.
+    fresh = _await_watch_registration(cfg, sid, token)
     if fresh is None:
         return _watch_emit_error(
             "not_authorized",

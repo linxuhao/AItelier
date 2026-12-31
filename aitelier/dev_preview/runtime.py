@@ -21,7 +21,8 @@ import zlib
 from pathlib import Path
 
 from . import (CACHE_FORMAT_VERSION, PROBE_AUTOLOAD_LINE, PROBE_FILENAME)
-from .config import MAX_TIMEOUT_SEC, Config, PreviewError
+from .config import (MAX_TIMEOUT_SEC, Config, PreviewError, _canonical_path,
+                     _path_with_physical_parent)
 from .envelope import (bounded_text, json_bytes, sha256_bytes, sha256_file, utc_iso,
                        validate_no_symlink_ancestors, write_private_dir,
                        write_private_file)
@@ -1943,10 +1944,13 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
     Minimal allowlisted env + verified identity + one-session watcher token;
     no render slot/GPU/formal lock. Caller records/authorizes it in session state.
     """
-    session_dir = Path(os.path.abspath(str(session_dir)))
+    session_dir = _canonical_path(session_dir)
 
     def _abs_str(value) -> str:
-        return str(Path(os.path.abspath(str(value))))
+        return str(_path_with_physical_parent(value))
+
+    def _canon_str(value) -> str:
+        return str(_canonical_path(value))
 
     logs = session_dir / "logs"
     write_private_dir(logs)
@@ -1958,18 +1962,19 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
                 "render-effect.lock")
         except ValueError:
             render_effect_lock = None
-    owners_abs = _abs_str(cfg.formal_owners_db)
-    deploy_abs = _abs_str(cfg.deployment_lock)
+    owners_abs = _canon_str(cfg.formal_owners_db)
+    deploy_abs = _canon_str(cfg.deployment_lock)
     state_abs = _abs_str(cfg.state_root)
-    render_abs = _abs_str(render_effect_lock) if render_effect_lock is not None else None
-    home_abs = _abs_str(session_dir / "home")
-    tmp_abs = _abs_str(session_dir / "tmp")
+    render_abs = _canon_str(render_effect_lock) if render_effect_lock is not None else None
+    home_abs = str(session_dir / "home")
+    tmp_abs = str(session_dir / "tmp")
     godot_bin = str(cfg.godot_bin)
     if os.path.isabs(godot_bin) or "/" in godot_bin or os.sep in godot_bin:
-        godot_bin = _abs_str(godot_bin)
+        godot_bin = _canon_str(godot_bin)
     xvfb_bin = str(cfg.xvfb_bin)
     if os.path.isabs(xvfb_bin) or "/" in xvfb_bin or os.sep in xvfb_bin:
-        xvfb_bin = _abs_str(xvfb_bin)
+        xvfb_bin = _canon_str(xvfb_bin)
+    registration_deadline = time.monotonic() + float(cfg.start_wait_sec)
     wenv = minimal_base_env()
     wenv.update({
         "AITELIER_DEV_PREVIEW_OWNER": cfg.owner,
@@ -1984,6 +1989,8 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
         "GODOT_DEPLOYMENT_LOCK": deploy_abs,
         "AITELIER_DEV_PREVIEW_FORMAL_POLL_SEC": str(cfg.formal_poll_sec),
         "AITELIER_DEV_PREVIEW_STOP_WAIT_SEC": str(cfg.stop_wait_sec),
+        "AITELIER_DEV_PREVIEW_START_WAIT_SEC": str(cfg.start_wait_sec),
+        "AITELIER_DEV_PREVIEW_REGISTRATION_DEADLINE": str(registration_deadline),
         "AITELIER_PREVIEW_SLOTS": str(cfg.slots),
         "AITELIER_PREVIEW_LEASE_SEC": str(cfg.lease_sec),
         "AITELIER_PREVIEW_HEARTBEAT_SEC": str(cfg.heartbeat_sec),
@@ -2001,7 +2008,7 @@ def start_watcher(cfg: Config, session_dir: Path, session_id: str) -> dict:
             cfg.export_templates_dir)
     if getattr(cfg, "authorized_roots", None):
         wenv["AITELIER_DEV_PREVIEW_AUTHORIZED_ROOTS"] = "\n".join(
-            _abs_str(root) for root in cfg.authorized_roots)
+            _canon_str(root) for root in cfg.authorized_roots)
     try:
         wlog = os.fdopen(_open_log_append(session_dir, "watcher.log"),
                          "ab", buffering=0)

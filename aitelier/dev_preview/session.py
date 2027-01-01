@@ -1623,7 +1623,8 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
                            manifest: Manifest, mode: str, *, old_gen: int,
                            target_gen: int, bump_generation: bool,
                            reuse_requested: bool, old_entries: list[dict],
-                           raw_root: Path, run_root: Path,
+                           candidate_root: Path,
+                           pristine_project: bytes | None,
                            cache_new_dir: Path, cache_report: dict,
                            stage: Path) -> dict:
     """Apply/stop/swap/start/commit inside the session lock with full rollback."""
@@ -1893,8 +1894,22 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
 
     try:
         try:
-            diff = apply_sync(source_dir, old_entries, manifest.entries, raw_root,
-                              backups_out=backups)
+            # The single candidate tree has the preview probe installed (which
+            # rewrites project.godot). Restore its pristine manifest bytes only
+            # for apply_sync so the committed source gets exact manifest content
+            # before install_probe(source_dir) injects the probe there; cache_new
+            # and candidate_root/.godot are already built from the probed tree.
+            if pristine_project is not None:
+                pg = candidate_root / "project.godot"
+                try:
+                    current = (pg.read_bytes() if pg.is_file() and
+                               not pg.is_symlink() else None)
+                except OSError:
+                    current = None
+                if current != pristine_project:
+                    write_private_file(pg, pristine_project)
+            diff = apply_sync(source_dir, old_entries, manifest.entries,
+                              candidate_root, backups_out=backups)
         except BaseException as apply_exc:
             if getattr(apply_exc, "partial_apply", False) or backups:
                 partial_apply = True
@@ -1942,7 +1957,7 @@ def _perform_reload_commit(ctx: CommandContext, session: dict, sdir: Path,
         if os.path.lexists(source_godot):
             shutil.move(str(source_godot), str(old_godot_path))
             old_godot_moved = old_godot_path
-        candidate_godot = run_root / ".godot"
+        candidate_godot = candidate_root / ".godot"
         if candidate_godot.is_dir() and not candidate_godot.is_symlink():
             shutil.move(str(candidate_godot), str(source_godot))
         else:
@@ -2237,30 +2252,21 @@ def cmd_reload(ctx: CommandContext, args) -> dict:
             err.extra.setdefault("generation", old_gen)
             err.extra.setdefault("previous_generation_preserved", True)
             raise err
-        raw_stage = stage / "raw"
-        write_private_dir(raw_stage)
-        raw_root = stage_manifest(manifest, raw_stage)
-        compile_res = compile_staged(cfg, stage, raw_root)
-        if not compile_res["compile_ok"]:
-            first = compile_res["errors"][0] if compile_res["errors"] else {}
-            loc = f" at {first['file']}:{first.get('line')}" if first.get("file") else ""
-            raise PreviewError(
-                "compile_failed",
-                f"reload refused{loc}: {first.get('msg', 'unknown error')}",
-                status="failed", blocked_by="compile_failed",
-                extra={"compile_ok": False, "errors": compile_res["errors"],
-                       "phases": compile_res.get("phases"),
-                       "generation": old_gen,
-                       "previous_generation_preserved": True})
-        run_root = stage / "run" / "proj"
-        run_root.parent.mkdir(parents=True, mode=0o700)
-        shutil.copytree(raw_root, run_root,
-                        ignore=shutil.ignore_patterns(".godot", ".git"))
-        install_probe(run_root)
+        # One staged candidate tree: probe installed and (on cache reuse) the
+        # old sealed session cache copied into its .godot before the single
+        # authoritative gating import + explicit gating reparse.
+        candidate_stage = stage / "run"
+        write_private_dir(candidate_stage)
+        candidate_root = stage_manifest(manifest, candidate_stage)
+        pristine_project = None
+        pg_path = candidate_root / "project.godot"
+        if pg_path.is_file() and not pg_path.is_symlink():
+            pristine_project = pg_path.read_bytes()
+        install_probe(candidate_root)
         try:
             cache_report = prepare_candidate_cache(
-                cfg, sdir, manifest, run_root, stage, stage / "cache_new",
-                reuse_requested=reuse)
+                cfg, sdir, manifest, candidate_root, stage,
+                stage / "cache_new", reuse_requested=reuse)
         except PreviewError as exc:
             exc.extra.setdefault("generation", old_gen)
             exc.extra.setdefault("previous_generation_preserved", True)
@@ -2311,7 +2317,8 @@ def cmd_reload(ctx: CommandContext, args) -> dict:
                 ctx, session, sdir, manifest, mode, old_gen=old_gen,
                 target_gen=old_gen + 1 if changed else old_gen,
                 bump_generation=changed, reuse_requested=reuse,
-                old_entries=old_entries, raw_root=raw_root, run_root=run_root,
+                old_entries=old_entries, candidate_root=candidate_root,
+                pristine_project=pristine_project,
                 cache_new_dir=stage / "cache_new", cache_report=cache_report,
                 stage=stage)
         return env

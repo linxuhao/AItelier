@@ -92,6 +92,31 @@ def scan(store, project_id, after, node_keys, attempt_ids, note_after_revision,
 
 
 RIDE_ALONG = 5
+# A wait read refused by a held SQLite lock is retried inside the wait's own
+# deadline. The pause is short so a released lock is noticed promptly; the
+# transaction itself already waited out its busy_timeout off the event loop.
+_READ_LOCK_RETRY_SECONDS = 0.2
+
+
+def _is_read_lock_error(error):
+    """True only for SQLite's held-lock refusal, never a permanent SQL error."""
+    from core.state_graph import _is_write_lock_error
+    return _is_write_lock_error(error)
+
+
+def _read_lock_busy():
+    """The retryable refusal for a wait whose reads stayed locked through its deadline.
+
+    Nothing was observed, so no idle/timeout decision may be returned; the same
+    wait is worth repeating. ``StateWriteBusy`` is the repository's typed busy
+    refusal, so every transport already answers it as 503 + Retry-After.
+    """
+    from core.state_graph import (STATE_WRITE_BUSY_CODE, STATE_WRITE_BUSY_RETRY_AFTER,
+                                  StateWriteBusy)
+    return StateWriteBusy(
+        f"{STATE_WRITE_BUSY_CODE}: another writer held the State database lock "
+        f"for the whole wait; nothing was observed, so retry the same wait after "
+        f"{STATE_WRITE_BUSY_RETRY_AFTER} s")
 
 
 def _inbox_fields(include, inbox_after, inbox, riding):
@@ -174,92 +199,121 @@ async def _wait_for_state_change(service, project_id, after=0, node_keys=None, a
     with subscribe(service.db.db_path) as signal:
         while True:
             signal.clear()
-            # Lease expiry is noticed lazily: each wait iteration (about once a
-            # second while idle) emits any lease_expired event that came due.
-            await asyncio.to_thread(_sweep_leases, service, project_id)
-            events, cursor = await asyncio.to_thread(
-                scan, service.store, project_id, cursor, node_keys, attempt_ids,
-                note_after_revision, filter_mode, actionable_only, limit, include_lease_events)
-            inbox = None
-            if include_driver_inbox:
-                try:
-                    inbox = await asyncio.to_thread(_wait_inbox, service, 0 if riding else inbox_after, min(limit, RIDE_ALONG if riding else 100))
-                except (StateGraphError, sqlite3.OperationalError):
-                    # A defaulted inbox never fails a wait: a caller that cannot read one (not an
-                    # active recipient, or a store without the driver registry) waits as before.
-                    if not defaulted:
-                        raise
-                    include_driver_inbox, inbox = False, None
-                else:
-                    inbox_after = inbox["next_after"]
-                    # A caller that did not ask for the inbox and holds no cursor (it never sends
-                    # inbox_after back) is woken only by a letter that arrives during this wait:
-                    # what was already unread rides along in the answer but does not end the wait,
-                    # or every wait of such a caller would return at once until it read them all.
-                    if wake_floor is None and defaulted and initial_inbox_after == 0:
-                        wake_floor = inbox["next_after"]
-            inbox_wakes = bool(inbox and inbox["messages"]) and (
-                wake_floor is None or any(m["seq"] > wake_floor for m in inbox["messages"]))
-            if events or inbox_wakes:
-                return {"events": events, "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": False}
-            recovery_ok = True
-            if timeout_seconds > 0 and (service.sf is not None or service.runtime_factory is not None):
-                # One bounded page per observation cycle; rotated to prevent
-                # starvation. No executor is composed for State-only deployments.
-                recovery_ok = None  # Pending until this wait observes a recovery page.
-                if not observed:
-                    # Not bounded by the deadline: a stored paused status must be
-                    # refreshed before any idle decision, however small the budget.
-                    recovery_after, recovery_ok = await asyncio.to_thread(
-                        recover_page, service, project_id, recovery_after, node_keys,
-                        attempt_ids, filter_mode)
-                else:
-                    remaining = deadline - loop.time()
-                    if remaining > 0:
-                        try:
-                            recovery_after, recovery_ok = await asyncio.wait_for(asyncio.to_thread(
-                                recover_page, service, project_id, recovery_after, node_keys,
-                                attempt_ids, filter_mode), timeout=remaining)
-                        except asyncio.TimeoutError:
-                            return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": True}
-            observed = True
-
-            if args.return_when_idle and recovery_ok is False:
-                # Recovery failures cannot authorize a decision from cached state.
-                # Preserve actionable events committed by other rows in the page.
+            cycle_cursor = cursor
+            try:
+                # Lease expiry is noticed lazily: each wait iteration (about once a
+                # second while idle) emits any lease_expired event that came due.
+                await asyncio.to_thread(_sweep_leases, service, project_id)
                 events, cursor = await asyncio.to_thread(
                     scan, service.store, project_id, cursor, node_keys, attempt_ids,
                     note_after_revision, filter_mode, actionable_only, limit, include_lease_events)
-                if events:
+                inbox = None
+                if include_driver_inbox:
+                    try:
+                        inbox = await asyncio.to_thread(_wait_inbox, service, 0 if riding else inbox_after, min(limit, RIDE_ALONG if riding else 100))
+                    except sqlite3.OperationalError as exc:
+                        if _is_read_lock_error(exc):
+                            # A held lock is transient contention, not a reason to drop
+                            # a real inbox wake: retry the whole cycle below.
+                            raise
+                        if not defaulted:
+                            raise
+                        # A defaulted inbox never fails a wait on a non-lock failure: a
+                        # caller that cannot read one (not an active recipient, or a
+                        # store without the driver registry) waits as before.
+                        include_driver_inbox, inbox = False, None
+                    except StateGraphError:
+                        # A defaulted inbox never fails a wait: a caller that cannot read one (not an
+                        # active recipient, or a store without the driver registry) waits as before.
+                        if not defaulted:
+                            raise
+                        include_driver_inbox, inbox = False, None
+                    else:
+                        inbox_after = inbox["next_after"]
+                        # A caller that did not ask for the inbox and holds no cursor (it never sends
+                        # inbox_after back) is woken only by a letter that arrives during this wait:
+                        # what was already unread rides along in the answer but does not end the wait,
+                        # or every wait of such a caller would return at once until it read them all.
+                        if wake_floor is None and defaulted and initial_inbox_after == 0:
+                            wake_floor = inbox["next_after"]
+                inbox_wakes = bool(inbox and inbox["messages"]) and (
+                    wake_floor is None or any(m["seq"] > wake_floor for m in inbox["messages"]))
+                if events or inbox_wakes:
                     return {"events": events, "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": False}
-                return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": False,
-                        "reason": "observation_unavailable"}
-            # Recovery may have committed an actionable event; read it before sleeping.
-            if signal.is_set():
-                continue
-            # Finish a bounded recovery sweep before interpreting cached status.
-            # In particular a resumed checkpoint may still be projected paused.
-            if recovery_after and recovery_ok is not None:
-                if loop.time() >= deadline:
-                    return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": True}
-                continue
-            if args.return_when_idle and recovery_ok is not None:
-                outcome = await asyncio.to_thread(
-                    wait_disposition, service.store, project_id, cursor, node_keys,
-                    attempt_ids, note_after_revision, filter_mode, include_lease_events)
-                if outcome == "rescan":
+                recovery_ok = True
+                if timeout_seconds > 0 and (service.sf is not None or service.runtime_factory is not None):
+                    # One bounded page per observation cycle; rotated to prevent
+                    # starvation. No executor is composed for State-only deployments.
+                    recovery_ok = None  # Pending until this wait observes a recovery page.
+                    if not observed:
+                        # Not bounded by the deadline: a stored paused status must be
+                        # refreshed before any idle decision, however small the budget.
+                        recovery_after, recovery_ok = await asyncio.to_thread(
+                            recover_page, service, project_id, recovery_after, node_keys,
+                            attempt_ids, filter_mode)
+                    else:
+                        remaining = deadline - loop.time()
+                        if remaining > 0:
+                            try:
+                                recovery_after, recovery_ok = await asyncio.wait_for(asyncio.to_thread(
+                                    recover_page, service, project_id, recovery_after, node_keys,
+                                    attempt_ids, filter_mode), timeout=remaining)
+                            except asyncio.TimeoutError:
+                                return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": True}
+                observed = True
+
+                if args.return_when_idle and recovery_ok is False:
+                    # Recovery failures cannot authorize a decision from cached state.
+                    # Preserve actionable events committed by other rows in the page.
+                    events, cursor = await asyncio.to_thread(
+                        scan, service.store, project_id, cursor, node_keys, attempt_ids,
+                        note_after_revision, filter_mode, actionable_only, limit, include_lease_events)
+                    if events:
+                        return {"events": events, "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": False}
+                    return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": False,
+                            "reason": "observation_unavailable"}
+                # Recovery may have committed an actionable event; read it before sleeping.
+                if signal.is_set():
                     continue
-                if outcome is not None:
-                    return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": False, **outcome}
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": True}
-            try:
-                # Other processes do not share the notification registry. This
-                # bounded server-side fallback also replays commits after restart.
-                await asyncio.wait_for(signal.wait(), timeout=min(1.0, remaining))
-            except asyncio.TimeoutError:
-                pass
+                # Finish a bounded recovery sweep before interpreting cached status.
+                # In particular a resumed checkpoint may still be projected paused.
+                if recovery_after and recovery_ok is not None:
+                    if loop.time() >= deadline:
+                        return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": True}
+                    continue
+                if args.return_when_idle and recovery_ok is not None:
+                    outcome = await asyncio.to_thread(
+                        wait_disposition, service.store, project_id, cursor, node_keys,
+                        attempt_ids, note_after_revision, filter_mode, include_lease_events)
+                    if outcome == "rescan":
+                        continue
+                    if outcome is not None:
+                        return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": False, **outcome}
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return {"events": [], "next_after": cursor, **_inbox_fields(include_driver_inbox, inbox_after, inbox, riding), "timed_out": True}
+                try:
+                    # Other processes do not share the notification registry. This
+                    # bounded server-side fallback also replays commits after restart.
+                    await asyncio.wait_for(signal.wait(), timeout=min(1.0, remaining))
+                except asyncio.TimeoutError:
+                    pass
+            except sqlite3.OperationalError as exc:
+                if not _is_read_lock_error(exc):
+                    raise
+                # A locked read observed nothing: keep the cursor where it was so
+                # the retry re-reads the same window, and never decide idle/timeout
+                # from a failed observation.
+                cursor = cycle_cursor
+                if loop.time() >= deadline:
+                    raise _read_lock_busy() from exc
+                remaining = deadline - loop.time()
+                try:
+                    await asyncio.wait_for(signal.wait(),
+                                           timeout=min(_READ_LOCK_RETRY_SECONDS, remaining))
+                except asyncio.TimeoutError:
+                    pass
+                continue
 
 
 def _sweep_leases(service, project_id):

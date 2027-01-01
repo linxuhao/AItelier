@@ -278,7 +278,14 @@ def main():
             existing = (proj / "__parse_all.gd").read_text(encoding="utf-8")
         except Exception:
             existing = None
-        record("reparse", {"project": str(proj), "existing_parse_all": existing})
+        pg_text = ""
+        try:
+            pg_text = (proj / "project.godot").read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+        record("reparse", {"project": str(proj), "existing_parse_all": existing,
+                           "probe_file": (proj / "_aitelier_preview_probe.gd").is_file(),
+                           "probe_autoload": "_aitelier_preview_probe.gd" in pg_text})
         errs = []
         if proj is not None:
             errs = scan_broken(proj, skip_preload_only=False)
@@ -301,7 +308,33 @@ def main():
         sys.stdout.flush()
         return 0
     if "--import" in argv:
-        record("import", {"project": str(proj)})
+        pre_godot = {}
+        if proj is not None and (proj / ".godot").is_dir():
+            for p in sorted((proj / ".godot").rglob("*")):
+                if p.is_file():
+                    try:
+                        pre_godot[p.relative_to(proj / ".godot").as_posix()] = \
+                            p.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        pass
+        pg_text = ""
+        if proj is not None:
+            try:
+                pg_text = (proj / "project.godot").read_text(
+                    encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+        try:
+            seen_now = json.loads(STATE_PATH.read_text())
+        except Exception:
+            seen_now = {}
+        would_noise = bool(cfg.get("cold_parse_noise")) and \
+            str(proj) not in seen_now
+        record("import", {"project": str(proj), "pre_godot": pre_godot,
+                          "probe_file": proj is not None and
+                          (proj / "_aitelier_preview_probe.gd").is_file(),
+                          "probe_autoload": "_aitelier_preview_probe.gd" in pg_text,
+                          "cold_noise": would_noise})
         delay = float(cfg.get("import_delay_sec", 0.0) or 0.0)
         delay_sub = cfg.get("import_delay_path_contains")
         if delay > 0 and (not delay_sub or delay_sub in str(proj)):
@@ -1405,7 +1438,9 @@ def test_godot_cache_identity_reuse_and_mismatch(harness):
     assert cache["cache_key"] != old_key
     assert "cache_identity_mismatch" not in rel.get("warnings", [])
     assert len(imports_on_source()) == base_imports
-    assert len(imports_on_run_stage()) == base_run + 2
+    # Fresh-cache path runs cold diagnostic + authoritative import + reparse
+    # on the single candidate tree, so two imports land on /run/proj.
+    assert len(imports_on_run_stage()) == base_run + 3
     ident2 = json.loads((sd / "cache" / "identity.json").read_text())
     assert ident2["cache_key"] == cache["cache_key"]
     assert ident2["project_config_sha256"] != ident["project_config_sha256"]
@@ -1427,7 +1462,7 @@ def test_godot_cache_identity_reuse_and_mismatch(harness):
     assert (sd / "cache" / "identity.json").read_bytes() == cache_before
     assert (sd / "source" / "project.godot").read_bytes() == source_before
     assert len(imports_on_source()) == base_imports
-    assert len(imports_on_run_stage()) == base_run + 2
+    assert len(imports_on_run_stage()) == base_run + 3
 
     # Without explicit reuse: fresh import replaces cache and restarts runtime.
     cp = cli(harness, "reload", sid)
@@ -1440,7 +1475,7 @@ def test_godot_cache_identity_reuse_and_mismatch(harness):
     assert cache["identity_mismatch"] is False and cache["code"] is None
     assert cache["engine_version"] == "4.9.0.stable"
     assert cache["cache_key"] != ident2["cache_key"]
-    assert len(imports_on_run_stage()) == base_run + 3
+    assert len(imports_on_run_stage()) == base_run + 5
     assert rel["result"]["restarted"] is True
     ident3 = json.loads((sd / "cache" / "identity.json").read_text())
     assert ident3["cache_key"] == cache["cache_key"]
@@ -1454,7 +1489,7 @@ def test_godot_cache_identity_reuse_and_mismatch(harness):
     assert rel["source"]["generation"] == 3
     assert (rel["result"]["cache"] or {}).get("reused") is True
     assert rel["result"]["cache"]["identity_mismatch"] is False
-    assert len(imports_on_run_stage()) == base_run + 3
+    assert len(imports_on_run_stage()) == base_run + 5
 
 
 # ── 6. two-session private isolation ────────────────────────────────────────
@@ -2476,6 +2511,176 @@ def test_compile_explicit_reparse_and_cold_noise_non_gating(harness):
     fixed = parse_single(cp)
     assert cp.returncode == 0 and fixed["result"]["compile_ok"] is True
     assert fixed["result"]["errors"] == []
+
+
+def _headless_records(recs):
+    return [r for r in recs if r["kind"] in ("import", "reparse")]
+
+
+def _godot_tree_digests(root: Path) -> dict:
+    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob("*") if p.is_file()}
+
+
+def test_reload_reuse_single_candidate_tree_two_headless_calls(harness):
+    repo = make_repo(harness["authorized"], "game", {
+        "label.txt": "one", "assets/hero.bin": b"asset-1"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    old_digest = fake_assets_digest(sd / "source")
+    assert (sd / "source" / ".godot" / "assets.sha").read_text() == old_digest
+    rec_before = len(record_lines(harness))
+    # Benign visual/asset edit with unchanged project.godot -> cache reuse.
+    (repo / "label.txt").write_text("two")
+    (repo / "assets" / "hero.bin").write_bytes(b"asset-2")
+    cp = cli(harness, "reload", sid)
+    rel = parse_single(cp)
+    assert cp.returncode == 0 and rel["ok"] is True, rel.get("refusal")
+    assert rel["source"]["generation"] == 2
+    cache = rel["result"]["cache"]
+    assert cache["reused"] is True and cache["fresh_import"] is False
+    assert cache["import_ran"] is True
+    assert cache["requested_reuse"] is False
+    assert cache["identity_mismatch"] is False and cache["code"] is None
+    headless = _headless_records(record_lines(harness)[rec_before:])
+    # Exactly two headless invocations: authoritative gating import + reparse.
+    assert [r["kind"] for r in headless] == ["import", "reparse"], headless
+    paths = [r["project"] for r in headless]
+    assert all("/run/proj" in p for p in paths), paths
+    assert all("/raw/" not in p for p in paths), paths
+    assert paths[0] == paths[1], paths
+    imp, rep = headless
+    # Probe installed in the candidate tree before both gating phases.
+    assert imp["probe_file"] is True and imp["probe_autoload"] is True
+    assert rep["probe_file"] is True and rep["probe_autoload"] is True
+    # Old sealed session cache was copied into candidate .godot BEFORE import.
+    assert imp["pre_godot"].get("imported") == "fake-import"
+    assert imp["pre_godot"].get("assets.sha") == old_digest
+    # Candidate import refreshed the asset digest on that same tree; cache_new
+    # and the committed source/.godot derive from the same tree.
+    new_digest = fake_assets_digest(sd / "source")
+    assert new_digest != old_digest
+    assert (sd / "source" / ".godot" / "assets.sha").read_text() == new_digest
+    assert (sd / "cache" / "godot_cache" / "assets.sha").read_text() == new_digest
+    assert _godot_tree_digests(sd / "source" / ".godot") == \
+        _godot_tree_digests(sd / "cache" / "godot_cache")
+
+
+def test_reload_fresh_cache_three_calls_cold_noise_non_gating(harness):
+    repo = make_repo(harness["authorized"], "game", {
+        "label.txt": "fresh-1", "assets/hero.bin": b"asset-1"})
+    sid, env1 = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    old_key = env1["result"]["cache"]["cache_key"]
+    old_digest = fake_assets_digest(sd / "source")
+    set_fake_config(harness, cold_parse_noise=True)
+    rec_before = len(record_lines(harness))
+    # project.godot change forces a fresh cache identity (no reuse).
+    pg = repo / "project.godot"
+    pg.write_text(pg.read_text() + "\n; fresh cache\n")
+    (repo / "assets" / "hero.bin").write_bytes(b"asset-2")
+    cp = cli(harness, "reload", sid)
+    rel = parse_single(cp)
+    assert cp.returncode == 0 and rel["ok"] is True, rel.get("refusal")
+    assert rel["source"]["generation"] == 2
+    cache = rel["result"]["cache"]
+    assert cache["reused"] is False and cache["fresh_import"] is True
+    assert cache["import_ran"] is True
+    assert cache["identity_mismatch"] is False and cache["code"] is None
+    assert cache["cache_key"] != old_key
+    headless = _headless_records(record_lines(harness)[rec_before:])
+    # Fresh-cache path: cold diagnostic + authoritative import + reparse on the
+    # same candidate tree (three headless calls, no fourth import).
+    assert [r["kind"] for r in headless] == ["import", "import", "reparse"], headless
+    paths = [r["project"] for r in headless]
+    assert all("/run/proj" in p for p in paths), paths
+    assert all("/raw/" not in p for p in paths), paths
+    assert len(set(paths)) == 1, paths
+    cold, warm, rep = headless
+    # Cold diagnostic phantom parse noise is emitted and does not gate.
+    assert cold["cold_noise"] is True and warm["cold_noise"] is False
+    assert all(r["probe_file"] is True and r["probe_autoload"] is True
+               for r in headless)
+    # Identity changed: old sealed cache was NOT copied before cold import.
+    assert cold["pre_godot"] == {}
+    assert warm["pre_godot"].get("imported") == "fake-import"
+    new_digest = fake_assets_digest(sd / "source")
+    assert new_digest != old_digest
+    assert (sd / "source" / ".godot" / "assets.sha").read_text() == new_digest
+    assert (sd / "cache" / "godot_cache" / "assets.sha").read_text() == new_digest
+    assert _godot_tree_digests(sd / "source" / ".godot") == \
+        _godot_tree_digests(sd / "cache" / "godot_cache")
+    ident = json.loads((sd / "cache" / "identity.json").read_text())
+    assert ident["cache_key"] == cache["cache_key"]
+
+
+def test_reload_reparse_and_import_gates_preserve_old_generation(harness):
+    repo = make_repo(harness["authorized"], "game", {"label.txt": "v1"})
+    sid, _ = start_session(harness, repo)
+    sd = session_dir(harness, sid)
+    st0 = read_state(harness, sid)
+    pid0 = st0["runtime"]["pid"]
+    manifest0 = (sd / "manifest.json").read_bytes()
+    ident0 = (sd / "cache" / "identity.json").read_bytes()
+    assets0 = (sd / "cache" / "godot_cache" / "assets.sha").read_bytes()
+    # Preload-only syntax error passes --import but gates via explicit reparse.
+    (repo / "preload_only.gd").write_text(
+        "# preload-only\nvar ok := 1\nvar broken = BROKEN_SYNTAX\n")
+    cp = cli(harness, "reload", sid)
+    bad = parse_single(cp)
+    assert cp.returncode != 0 and bad["ok"] is False
+    assert bad["refusal"]["code"] == "compile_failed"
+    assert bad["refusal"]["blocked_by"] == "compile_failed"
+    assert bad["result"]["generation"] == 1
+    assert bad["result"]["previous_generation_preserved"] is True
+    assert bad["result"]["phases"]["warm_import"]["returncode"] == 0
+    assert any(e["kind"] == "parse" and e["file"] == "res://preload_only.gd" and
+               e["line"] == 3 for e in bad["result"]["errors"]), bad["result"]
+    assert "res://preload_only.gd" in bad["refusal"]["detail"]
+    assert read_state(harness, sid)["generation"] == 1 and pid_alive(pid0)
+    assert (sd / "source" / "label.txt").read_text() == "v1"
+    assert not (sd / "source" / "preload_only.gd").exists()
+    assert (sd / "manifest.json").read_bytes() == manifest0
+    assert (sd / "cache" / "identity.json").read_bytes() == ident0
+    assert (sd / "cache" / "godot_cache" / "assets.sha").read_bytes() == assets0
+    (repo / "preload_only.gd").unlink()
+    # Reparse faults carry the existing execution-error compile refusal shape.
+    for fault in ("no_marker", "exit_1", "killed"):
+        set_fake_config(harness, reparse_fault=fault)
+        (repo / "label.txt").write_text("bad-" + fault)
+        cp = cli(harness, "reload", sid)
+        env = parse_single(cp)
+        assert cp.returncode != 0 and env["ok"] is False, fault
+        assert env["refusal"]["code"] == "compile_failed", fault
+        assert env["refusal"]["blocked_by"] == "compile_failed", fault
+        assert env["result"]["generation"] == 1, fault
+        assert env["result"]["previous_generation_preserved"] is True, fault
+        errs = env["result"]["errors"]
+        assert any(e.get("kind") == "execution" for e in errs), (fault, errs)
+        assert "reparse" in " ".join(
+            e.get("msg", "") for e in errs).lower(), (fault, errs)
+        assert read_state(harness, sid)["generation"] == 1, fault
+        assert pid_alive(pid0), fault
+        assert (sd / "source" / "label.txt").read_text() == "v1", fault
+        assert (sd / "manifest.json").read_bytes() == manifest0, fault
+        assert (sd / "cache" / "identity.json").read_bytes() == ident0, fault
+    set_fake_config(harness, reparse_fault=None)
+    # Pure import failure on the candidate run tree stays import_failed with
+    # source_boundary and zero effect on the committed generation.
+    set_fake_config(harness, fail_import_path_contains="/run/proj")
+    (repo / "label.txt").write_text("import-fail")
+    cp = cli(harness, "reload", sid)
+    imp = parse_single(cp)
+    assert cp.returncode != 0 and imp["ok"] is False
+    assert imp["refusal"]["code"] == "import_failed"
+    assert imp["refusal"]["blocked_by"] == "source_boundary"
+    assert imp["result"]["generation"] == 1
+    assert imp["result"]["previous_generation_preserved"] is True
+    assert read_state(harness, sid)["generation"] == 1 and pid_alive(pid0)
+    assert (sd / "source" / "label.txt").read_text() == "v1"
+    assert (sd / "manifest.json").read_bytes() == manifest0
+    assert (sd / "cache" / "identity.json").read_bytes() == ident0
+    assert (sd / "cache" / "godot_cache" / "assets.sha").read_bytes() == assets0
 
 
 # ── 15. transactional reload rollback on import and restart failure ──────────
@@ -3985,14 +4190,14 @@ def test_stopped_session_not_resurrected_by_formal_and_reload_lock_released(harn
     residents_before = len([r for r in record_lines(harness) if r["kind"] == "resident"])
     (repo2 / "label.txt").write_text("yield-new")
     set_fake_config(harness, import_delay_sec=8.0,
-                    import_delay_path_contains="/raw/proj")
+                    import_delay_path_contains="/run/proj")
     reload_proc = subprocess.Popen(
         [sys.executable, "-m", "aitelier.dev_preview", "reload", sid2],
         cwd=str(REPO_ROOT), env={**harness["env"]}, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     try:
         wait_until(lambda: any(r["kind"] == "import" and
-                               "/raw/proj" in (r.get("project") or "")
+                               "/run/proj" in (r.get("project") or "")
                                for r in record_lines(harness)), timeout=5)
         t_before = time.monotonic()
         formal_insert(harness["owners_db"], "active")
@@ -5134,14 +5339,14 @@ def test_reload_aborts_on_concurrent_stop_and_detects_cache_watcher_conflict(har
     residents_before = len([r for r in record_lines(harness) if r["kind"] == "resident"])
     (repo / "label.txt").write_text("stop-new")
     set_fake_config(harness, import_delay_sec=1.5,
-                    import_delay_path_contains="/raw/proj")
+                    import_delay_path_contains="/run/proj")
     reload_proc = subprocess.Popen(
         [sys.executable, "-m", "aitelier.dev_preview", "reload", sid],
         cwd=str(REPO_ROOT), env={**harness["env"]}, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     try:
         wait_until(lambda: any(r["kind"] == "import" and
-                               "/raw/proj" in (r.get("project") or "")
+                               "/run/proj" in (r.get("project") or "")
                                for r in record_lines(harness)), timeout=5)
         cp = cli(harness, "stop", sid)
         stopped = parse_single(cp)

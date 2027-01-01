@@ -643,25 +643,8 @@ def _dedupe_errors(errors: list[dict]) -> list[dict]:
     return out
 
 
-def compile_staged(cfg: Config, stage_dir: Path, proj_root: Path,
-                   timeout: float | None = None) -> dict:
-    """Cold diagnostic import + authoritative warm import + explicit reparse.
-
-    Mirrors godot_harness.compile_project: the cold import is diagnostic only
-    and never gates; warm import parse/load errors and explicit ``--script``
-    parse errors (load failures ignored) gate; explicit reparse must exit 0 and
-    print the PARSE_ALL_LOADED completion marker; deduped res:// file+line.
-    """
-    timeout = timeout or _import_timeout(cfg)
-    timeout = _validate_timeout(timeout, "import timeout")
-    home = stage_dir / "home"
-    env = private_session_env(cfg, stage_dir)
-    env.update(_private_home_env(home))
-    env.pop("DISPLAY", None)
-    cold = _run_engine(cfg, ["--headless", "--path", str(proj_root), "--import"],
-                       env, timeout)
-    warm = _run_engine(cfg, ["--headless", "--path", str(proj_root), "--import"],
-                       env, timeout)
+def _run_explicit_reparse(cfg: Config, env: dict, proj_root: Path,
+                          timeout: float) -> subprocess.CompletedProcess:
     # Never clobber an existing project file named __parse_all.gd: use a
     # unique probe filename and remove only the probe we created.
     for _ in range(20):
@@ -674,7 +657,7 @@ def compile_staged(cfg: Config, stage_dir: Path, proj_root: Path,
                            status="failed", blocked_by="compile_failed")
     probe.write_text(_parse_all_source(probe_name), encoding="utf-8")
     try:
-        reparse = _run_engine(
+        return _run_engine(
             cfg, ["--headless", "--path", str(proj_root), "--script",
                   "res://" + probe_name], env, timeout)
     finally:
@@ -683,23 +666,49 @@ def compile_staged(cfg: Config, stage_dir: Path, proj_root: Path,
                 probe.unlink()
         except OSError:
             pass
+
+
+def _run_compile_phases(cfg: Config, stage_dir: Path, proj_root: Path,
+                        timeout: float | None = None, *,
+                        cold_diagnostic: bool = True) -> dict:
+    """Run headless engine phases on one staged tree with a private HOME.
+
+    The cold import is diagnostic only and never gates; the authoritative
+    ``--import`` and the explicit ``--script`` reparse gate compile/import
+    results.  A cache-reuse reload skips the cold diagnostic entirely.
+    """
+    timeout = timeout or _import_timeout(cfg)
+    timeout = _validate_timeout(timeout, "import timeout")
+    home = stage_dir / "home"
+    env = private_session_env(cfg, stage_dir)
+    env.update(_private_home_env(home))
+    env.pop("DISPLAY", None)
+    cold = None
+    if cold_diagnostic:
+        cold = _run_engine(
+            cfg, ["--headless", "--path", str(proj_root), "--import"],
+            env, timeout)
+    warm = _run_engine(cfg, ["--headless", "--path", str(proj_root), "--import"],
+                       env, timeout)
+    reparse = _run_explicit_reparse(cfg, env, proj_root, timeout)
     warm_err = (warm.stderr or b"").decode("utf-8", "replace")
-    cold_err = (cold.stderr or b"").decode("utf-8", "replace")
+    cold_err = ((cold.stderr or b"").decode("utf-8", "replace")
+                if cold is not None else "")
     reparse_err = (reparse.stderr or b"").decode("utf-8", "replace")
     reparse_out = (reparse.stdout or b"").decode("utf-8", "replace")
     warm_errors = [e for e in parse_errors(warm_err)
                    if e.get("kind") in ("parse", "load")]
-    errors = list(warm_errors)
+    warm_exec_errors: list[dict] = []
     if warm.returncode < 0:
-        errors.append({"kind": "execution", "file": None, "line": None,
-                       "msg": f"warm import was killed by signal {-warm.returncode}"})
+        warm_exec_errors.append({
+            "kind": "execution", "file": None, "line": None,
+            "msg": f"warm import was killed by signal {-warm.returncode}"})
     elif warm.returncode != 0 and not warm_errors:
-        errors.append({"kind": "engine", "file": None, "line": None,
-                       "msg": f"godot --import exited {warm.returncode}"})
+        warm_exec_errors.append({
+            "kind": "engine", "file": None, "line": None,
+            "msg": f"godot --import exited {warm.returncode}"})
     reparse_parse = [e for e in parse_errors(reparse_err)
                      if e.get("kind") == "parse"]
-    errors += reparse_parse
-    errors = _dedupe_errors(errors)
     loaded_ok = -1
     loaded_total = -1
     marker_re = re.compile(r"^PARSE_ALL_LOADED=(\d+)/(\d+)\s*$")
@@ -709,39 +718,132 @@ def compile_staged(cfg: Config, stage_dir: Path, proj_root: Path,
             loaded_ok = int(m.group(1))
             loaded_total = int(m.group(2))
     reparse_exit = "exited" if reparse.returncode >= 0 else "signaled"
+    reparse_exec_errors: list[dict] = []
     if reparse.returncode != 0:
         msg = (f"explicit reparse was killed by signal {-reparse.returncode}"
                if reparse.returncode < 0 else
                f"explicit reparse exited with code {reparse.returncode}")
-        errors.append({"kind": "execution", "file": None, "line": None, "msg": msg})
+        reparse_exec_errors.append({"kind": "execution", "file": None,
+                                    "line": None, "msg": msg})
     if loaded_ok < 0:
-        errors.append({"kind": "execution", "file": None, "line": None,
-                       "msg": "explicit reparse never reported PARSE_ALL_LOADED"})
-    errors = _dedupe_errors(errors)
+        reparse_exec_errors.append({
+            "kind": "execution", "file": None, "line": None,
+            "msg": "explicit reparse never reported PARSE_ALL_LOADED"})
     reparse_complete = (reparse.returncode == 0 and loaded_ok >= 0)
     warm_complete = warm.returncode == 0
-    passed = bool(not errors and warm_complete and reparse_complete)
+    if cold is not None:
+        cold_phase = {
+            "returncode": cold.returncode,
+            "outcome": "exited" if cold.returncode >= 0 else "signaled",
+            "diagnostic_errors_ignored":
+                len([e for e in parse_errors(cold_err)
+                     if e.get("kind") in ("parse", "load")])}
+    else:
+        cold_phase = {"returncode": None, "outcome": "skipped",
+                      "diagnostic_errors_ignored": 0}
+    phases = {
+        "cold_import": cold_phase,
+        "warm_import": {"returncode": warm.returncode,
+                        "outcome": "exited" if warm.returncode >= 0 else "signaled",
+                        "complete": warm_complete},
+        "explicit_reparse": {"returncode": reparse.returncode,
+                             "outcome": reparse_exit,
+                             "scripts_loaded": loaded_ok,
+                             "scripts_total": loaded_total,
+                             "complete": reparse_complete},
+    }
+    return {
+        "cold": cold, "warm": warm, "reparse": reparse,
+        "warm_err": warm_err, "warm_errors": warm_errors,
+        "warm_exec_errors": warm_exec_errors,
+        "reparse_parse": reparse_parse,
+        "reparse_exec_errors": reparse_exec_errors,
+        "reparse_complete": reparse_complete,
+        "warm_complete": warm_complete,
+        "phases": phases,
+    }
+
+
+def compile_staged(cfg: Config, stage_dir: Path, proj_root: Path,
+                   timeout: float | None = None) -> dict:
+    """Cold diagnostic import + authoritative warm import + explicit reparse.
+
+    Mirrors godot_harness.compile_project: the cold import is diagnostic only
+    and never gates; warm import parse/load errors and explicit ``--script``
+    parse errors (load failures ignored) gate; explicit reparse must exit 0 and
+    print the PARSE_ALL_LOADED completion marker; deduped res:// file+line.
+    """
+    core = _run_compile_phases(cfg, stage_dir, proj_root, timeout,
+                               cold_diagnostic=True)
+    errors = list(core["warm_errors"]) + list(core["warm_exec_errors"])
+    errors += core["reparse_parse"]
+    errors = _dedupe_errors(errors)
+    errors += core["reparse_exec_errors"]
+    errors = _dedupe_errors(errors)
+    passed = bool(not errors and core["warm"].returncode == 0 and
+                  core["reparse_complete"])
     return {
         "compile_ok": passed,
         "errors": errors[:32],
-        "returncode": warm.returncode,
-        "phases": {
-            "cold_import": {"returncode": cold.returncode,
-                            "outcome": "exited" if cold.returncode >= 0 else "signaled",
-                            "diagnostic_errors_ignored":
-                                len([e for e in parse_errors(cold_err)
-                                     if e.get("kind") in ("parse", "load")])},
-            "warm_import": {"returncode": warm.returncode,
-                            "outcome": "exited" if warm.returncode >= 0 else "signaled",
-                            "complete": warm_complete},
-            "explicit_reparse": {"returncode": reparse.returncode,
-                                 "outcome": reparse_exit,
-                                 "scripts_loaded": loaded_ok,
-                                 "scripts_total": loaded_total,
-                                 "complete": reparse_complete},
-        },
-        "stderr_tail": bounded_text(warm_err, 1024),
-        "stdout_tail": bounded_text((warm.stdout or b"").decode("utf-8", "replace"), 512),
+        "returncode": core["warm"].returncode,
+        "phases": core["phases"],
+        "stderr_tail": bounded_text(core["warm_err"], 1024),
+        "stdout_tail": bounded_text(
+            (core["warm"].stdout or b"").decode("utf-8", "replace"), 512),
+    }
+
+
+def compile_candidate_tree(cfg: Config, stage_dir: Path, proj_root: Path,
+                           *, include_cold: bool,
+                           timeout: float | None = None) -> dict:
+    """Authoritative gating import + explicit reparse on one candidate tree.
+
+    A cache-reuse reload skips the cold diagnostic import (include_cold=False)
+    so only two headless calls run; the fresh-cache path keeps the cold
+    diagnostic non-gating in front of the same authoritative phases.  Parse,
+    preload-only and reparse faults are compile failures; a non-zero import
+    with no parse/load errors stays an import failure (source_boundary).
+    """
+    core = _run_compile_phases(cfg, stage_dir, proj_root, timeout,
+                               cold_diagnostic=include_cold)
+    compile_errors = _dedupe_errors(
+        list(core["warm_errors"]) + list(core["reparse_parse"]) +
+        list(core["reparse_exec_errors"]))
+    stdout_tail = bounded_text(
+        (core["warm"].stdout or b"").decode("utf-8", "replace"), 512)
+    if compile_errors:
+        return {
+            "ok": False, "kind": "compile_failed",
+            "errors": compile_errors[:32],
+            "import_returncode": core["warm"].returncode,
+            "phases": core["phases"],
+            "stderr_tail": bounded_text(core["warm_err"], 1024),
+            "stdout_tail": stdout_tail,
+        }
+    if core["warm"].returncode != 0:
+        return {
+            "ok": False, "kind": "import_failed",
+            "errors": [],
+            "import_returncode": core["warm"].returncode,
+            "phases": core["phases"],
+            "stderr_tail": bounded_text(core["warm_err"], 1024),
+        }
+    if not core["reparse_complete"]:
+        err = {"kind": "execution", "file": None, "line": None,
+               "msg": "explicit reparse did not complete"}
+        return {
+            "ok": False, "kind": "compile_failed", "errors": [err],
+            "import_returncode": core["warm"].returncode,
+            "phases": core["phases"],
+            "stderr_tail": bounded_text(core["warm_err"], 1024),
+            "stdout_tail": stdout_tail,
+        }
+    return {
+        "ok": True, "kind": "ok", "errors": [],
+        "import_returncode": core["warm"].returncode,
+        "phases": core["phases"],
+        "stderr_tail": bounded_text(core["warm_err"], 1024),
+        "stdout_tail": stdout_tail,
     }
 
 
@@ -1088,13 +1190,19 @@ def resolve_session_cache(cfg: Config, session_dir: Path, manifest: Manifest,
 
 
 def prepare_candidate_cache(cfg: Config, session_dir: Path, manifest: Manifest,
-                            run_tree_root: Path, stage_dir: Path,
+                            candidate_root: Path, stage_dir: Path,
                             cache_new_dir: Path, *, reuse_requested: bool) -> dict:
-    """Resolve + refresh the cache for a staged candidate tree.
+    """Resolve the cache, gate one staged candidate tree, and seal cache_new.
 
-    Explicit reuse with a differing key refuses before any copy/import/cache
-    build.  Otherwise candidate import always runs after a manifest change so
-    changed imported assets refresh even when identity is unchanged.
+    The candidate tree already has the preview probe installed.  A reusable
+    sealed cache is copied into ``candidate_root/.godot`` BEFORE the
+    authoritative import, so the reuse path runs only two headless calls
+    (authoritative gating ``--import`` + explicit gating reparse) and skips the
+    cold diagnostic import.  Without a reusable cache the cold diagnostic import
+    stays non-gating before the authoritative import + reparse on the same tree
+    (three calls).  ``cache_new`` and the committed ``source/.godot`` both derive
+    from this one candidate tree's ``.godot``; explicit reuse with a differing
+    key refuses before any copy/import/cache build.
     """
     target = cache_identity(cfg, manifest.project_config_sha256)
     prev = read_cache_identity(session_dir)
@@ -1106,11 +1214,33 @@ def prepare_candidate_cache(cfg: Config, session_dir: Path, manifest: Manifest,
     reuse = bool(prev_key and prev_key == target["cache_key"] and
                  old_entry.is_dir() and not old_entry.is_symlink())
     if reuse:
-        _copy_cache_tree(old_entry, run_tree_root / ".godot")
+        _copy_cache_tree(old_entry, candidate_root / ".godot")
     else:
-        _unseal_and_remove(run_tree_root / ".godot")
-    import_tree(cfg, run_tree_root, stage_dir, stage_dir / "home")
-    populate_cache_tree(cache_new_dir, run_tree_root, target)
+        _unseal_and_remove(candidate_root / ".godot")
+    res = compile_candidate_tree(cfg, stage_dir, candidate_root,
+                                 include_cold=not reuse)
+    if res["kind"] == "compile_failed":
+        first = res["errors"][0] if res["errors"] else {}
+        loc = f" at {first['file']}:{first.get('line')}" if first.get("file") else ""
+        raise PreviewError(
+            "compile_failed",
+            f"reload refused{loc}: {first.get('msg', 'unknown error')}",
+            status="failed", blocked_by="compile_failed",
+            extra={"compile_ok": False, "errors": res["errors"],
+                   "phases": res.get("phases"),
+                   "cache_reused": reuse, "fresh_import": not reuse,
+                   "import_ran": True})
+    if res["kind"] == "import_failed":
+        raise PreviewError(
+            "import_failed",
+            "candidate import failed: exited "
+            f"{res.get('import_returncode')}",
+            status="failed", blocked_by="source_boundary",
+            extra={"errors": res.get("errors") or [],
+                   "phases": res.get("phases"),
+                   "cache_reused": reuse, "fresh_import": not reuse,
+                   "import_ran": True})
+    populate_cache_tree(cache_new_dir, candidate_root, target)
     return {"cache_key": target["cache_key"], "reused": reuse,
             "fresh_import": not reuse, "import_ran": True,
             "requested_reuse": bool(reuse_requested),
